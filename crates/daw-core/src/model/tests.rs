@@ -6989,6 +6989,69 @@ fn humanize_zero_strength_and_nonzero_never_clamp_hidden_notes() {
 }
 
 #[test]
+fn humanize_pressure_preserves_source_and_partial_repeat_occurrences() {
+    use MidiControlKind::PolyPressure;
+    for (length, start, duration, audible, hidden, number) in [
+        // Near the cycle end, do not delay a point out of the cycle.
+        (7680, 3200, 1200, 3825, 3895, 2),
+        // Pressure after a partial cutoff should not play in the last repeat.
+        (5200, 400, 2400, 1375, 3905, 1),
+    ] {
+        let mut p = Project::default();
+        let t = p.add_track("Held reed").unwrap();
+        let c = p.add_clip(t, "Pulse", 0, 3840).unwrap();
+        p.set_clip_looped(t, c, true);
+        p.resize_clip(t, c, length);
+        let id = p.add_note(t, c, 67, 100, start, duration).unwrap();
+        let ap = p
+            .add_control_point(t, c, PolyPressure(67), audible, 78)
+            .unwrap();
+        // In this test fixture a source-hidden point is kept for later extension.
+        let hp = p.allocate_id();
+        p.clip_mut(t, c)
+            .unwrap()
+            .control_events
+            .push(MidiControlPoint {
+                id: hp,
+                tick: hidden,
+                kind: PolyPressure(67),
+                value: 11,
+                channel: None,
+            });
+        for seed in 0..32 {
+            let mut q = p.clone();
+            q.humanize_notes(t, c, &[id], 220, 0, seed);
+            let clip = q.clip(t, c).unwrap();
+            let at = clip.notes.iter().find(|n| n.id == id).unwrap().start_tick;
+            assert_eq!(
+                clip.control_events
+                    .iter()
+                    .find(|x| x.id == ap)
+                    .unwrap()
+                    .tick
+                    - at,
+                audible - start
+            );
+            assert_eq!(
+                clip.control_events
+                    .iter()
+                    .find(|x| x.id == hp)
+                    .unwrap()
+                    .tick,
+                hidden
+            );
+            assert_eq!(
+                clip.effective_control_occurrences()
+                    .iter()
+                    .filter(|(p, _)| p.id == ap)
+                    .count(),
+                number
+            );
+        }
+    }
+}
+
+#[test]
 fn humanize_and_quantize_respect_cropped_last_loop_repeat_boundary() {
     let mut project = Project::demo_4bar();
     let track = project.tracks[0].id;
