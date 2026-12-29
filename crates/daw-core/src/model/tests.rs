@@ -7573,3 +7573,77 @@ fn ripple_delete_pending_only_bank_change_precedes_authored_boundary_program() {
         .collect();
     assert_eq!(at, vec![(C(0), 1), (P, 8)]);
 }
+
+#[test]
+fn deleting_section_keeps_held_track_mixer_automation_when_all_points_are_cut() {
+    let (mut project, track) = ramp_project();
+    let ret = project.add_return_track("Room").unwrap();
+    assert!(project.set_send_level(track, ret, 0.6));
+    let view = project.track_mut(track).unwrap();
+    view.volume = 0.75;
+    view.pan = -0.68;
+    view.volume_automation = active_lane(vec![point(1_100, 0.18)]);
+    view.pan_automation = active_lane(vec![point(1_100, 0.81), point(1_700, 0.81)]);
+    view.send_automation = vec![SendLane {
+        return_id: ret,
+        lane: active_lane(vec![point(1_400, 0.0)]),
+    }];
+    assert!(project.delete_time(960, 1920));
+    let actual = project.track(track).unwrap();
+    for (lane, expected) in [
+        (&actual.volume_automation, 0.18),
+        (&actual.pan_automation, 0.81),
+        (&actual.send_automation[0].lane, 0.0),
+    ] {
+        assert!(lane.is_active());
+        for tick in [0, 959, 960, 3840, 100_000] {
+            assert_eq!(lane.value_at(tick), Some(expected));
+        }
+    }
+}
+
+#[test]
+fn deleting_section_keeps_held_effect_and_master_automation_including_at_song_start() {
+    let (mut project, track) = ramp_project();
+    project.master_volume_automation = active_lane(vec![point(400, 0.4)]);
+    let lane = ParamLane {
+        lane: active_lane(vec![point(100, 0.06), point(800, 0.06)]),
+        ..Default::default()
+    };
+    project.master_param_automation.push(lane.clone());
+    project
+        .track_mut(track)
+        .unwrap()
+        .param_automation
+        .push(lane);
+    assert!(project.delete_time(0, 960));
+    let effect = &project.track(track).unwrap().param_automation[0].lane;
+    for (lane, expected) in [
+        (&project.master_volume_automation, 0.4),
+        (&project.master_param_automation[0].lane, 0.06),
+        (effect, 0.06),
+    ] {
+        assert!(lane.is_active());
+        assert_eq!(lane.points[0].tick, 0);
+        for tick in [0, 960, 3840, 100_000] {
+            assert_eq!(lane.value_at(tick), Some(expected));
+        }
+    }
+}
+
+#[test]
+fn constant_lane_anchors_only_when_the_cut_would_remove_every_point() {
+    let (mut project, track) = ramp_project();
+    let view = project.track_mut(track).unwrap();
+    view.volume_automation = active_lane(vec![point(100, 0.5), point(1_200, 0.5)]);
+    view.pan_automation = AutomationLane {
+        enabled: false,
+        points: vec![point(1_200, -0.4)],
+    };
+    assert!(project.delete_time(960, 1920));
+    let view = project.track(track).unwrap();
+    assert_eq!(view.volume_automation.points, vec![point(100, 0.5)]);
+    assert!(!view.pan_automation.enabled);
+    assert_eq!(view.pan_automation.value_at(0), Some(-0.4));
+    assert_eq!(view.pan_automation.value_at(3840), Some(-0.4));
+}

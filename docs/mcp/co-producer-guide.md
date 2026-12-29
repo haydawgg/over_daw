@@ -343,6 +343,12 @@ the musician wants to change that state. This is active-playback state for the
 track, not a replay of arbitrary MIDI messages or a guarantee about alternate
 takes, third-party effect tails, or shared external MIDI receivers.
 
+A ripple deletion also retains the held value of a mixer or plug-in automation
+lane when all its equal-valued breakpoints would otherwise disappear with the
+section. Removing a verse should not silently reset the surviving mix to its
+static faders, pans, sends or plug-in knobs. A deliberately disabled lane stays
+disabled. Use an explicit automation edit to change that mix.
+
 **Musical goals.** On desktop, translate essential requests into the optional
 `intent` array on each dry-run batch. For a sparser hook on track 1 and a new
 drum rhythm on track 86, include

@@ -78,15 +78,18 @@ impl AutomationLane {
 
     /// Whether removing, shifting or copying `[start, end)` can change what the
     /// lane plays outside that span: a point lies inside it or a sloped segment
-    /// crosses it. A lane holding one value everywhere is never reshaped. For an
-    /// insertion pass `start == end`.
+    /// crosses it. A lane holding one value everywhere is reshaped only if
+    /// every breakpoint would be removed. For an insertion pass `start == end`.
     #[must_use]
     pub fn reshaped_by_span(&self, start: u64, end: u64) -> bool {
         let Some(first) = self.points.first() else {
             return false;
         };
         if self.points.iter().all(|p| p.value == first.value) {
-            return false;
+            // A lone (or repeated equal) value holds across the entire song.
+            // Losing its last point disables playback of that lane and falls
+            // back to the static fader/knob. Anchor a survivor in that case.
+            return self.points.iter().all(|p| (start..end).contains(&p.tick));
         }
         let inside = self.points.iter().any(|p| (start..end).contains(&p.tick));
         let before = first.tick < start;
