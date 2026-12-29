@@ -1150,9 +1150,6 @@ impl DawApp {
                     Some(Ok(audio)) => {
                         ui.checkbox(&mut a.matched, "Match loudness");
                         matched = a.matched;
-                        let stats=&audio.render_stats;
-                        ui.small(format!("{:.2} s · {} renders reused",stats["elapsed_ms"].as_f64().unwrap_or_default()/1000.,stats["reused"]))
-                            .on_hover_text("Time for the comparison, including verification. Reused renders still go through the same checks.");
                         if audio.protected {
                             ui.label(format!(
                                 "Editable bars {}–{}",
@@ -1199,10 +1196,28 @@ impl DawApp {
                 });
             }
         });
-        if let Some((_, audio)) = ready {
-            ui.horizontal_wrapped(|ui| {
-                ui.weak("Original");
-                show_peak(ui, &audio.versions[0].mix);
+        if let Some((ids, audio)) = ready {
+            ui.collapsing("Technical details", |ui| {
+                let stats = &audio.render_stats;
+                ui.small(format!(
+                    "{:.2} s · {} renders reused",
+                    stats["elapsed_ms"].as_f64().unwrap_or_default() / 1000.,
+                    stats["reused"]
+                ));
+                for (i, v) in audio.versions.iter().enumerate() {
+                    ui.horizontal_wrapped(|ui| {
+                        if i == 0 {
+                            ui.weak("Original");
+                        } else if multiple
+                            && let Some(p) = directions.iter().find(|p| p.id() == ids[i - 1])
+                        {
+                            ui.weak(format!("Version {}", p.direction()));
+                        } else {
+                            ui.weak("Proposed");
+                        }
+                        show_peak(ui, &v.mix);
+                    });
+                }
             });
         }
         for p in &directions {
@@ -1214,21 +1229,17 @@ impl DawApp {
                     if let Some((ids, audio)) = ready
                         && let Some(index) = ids.iter().position(|x| x == p.id())
                     {
-                        if multiple {
-                            if ui
+                        if multiple
+                            && ui
                                 .add_enabled(
                                     enabled && current,
                                     egui::Button::new(format!("▶ {letter}"))
                                         .selected(playing == Some(index + 1)),
                                 )
                                 .clicked()
-                            {
-                                action = Some(("proposed", p.id()));
-                            }
-                        } else {
-                            ui.weak("Proposed");
+                        {
+                            action = Some(("proposed", p.id()));
                         }
-                        show_peak(ui, &audio.versions[index + 1].mix);
                         if audio.versions[index + 1].replaced_id.is_some() {
                             ui.colored_label(theme::role::ONLINE, "Repaired · rechecked");
                         }

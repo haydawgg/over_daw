@@ -328,6 +328,14 @@ impl DawApp {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn stage_first_idea_for_test(&mut self, ctx: &egui::Context) {
+        self.stage_idea(ctx, self.idea_focus(), 0, |job, _| {
+            daw_mcp::analysis::bounce_and_analyze_project(&job.project, None, &job.args)
+        })
+        .unwrap();
+    }
+
     fn stage_idea(
         &mut self,
         ctx: &egui::Context,
@@ -570,6 +578,30 @@ mod tests {
             }
             assert_eq!(app.project, before);
         }
+        let mut frame = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1920., 1080.),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.draw_batch_preview(ui));
+            },
+        );
+        frame.textures_delta.clear();
+        let labels = frame
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .filter_map(|(_, n)| n.label().or(n.value()).map(str::to_owned))
+            .collect::<Vec<_>>();
+        assert!(labels.iter().any(|n| n == "Technical details"));
+        assert!(!labels.iter().any(|n| n.contains("renders reused")));
+        assert!(labels.iter().any(|n| n == "▶ Original"));
         assert_eq!(app.verification_status(&id).unwrap()["state"], "verified");
         let mut host = DawAppMcpAdapter {
             app: &mut app,

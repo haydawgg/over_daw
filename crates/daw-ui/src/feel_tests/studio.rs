@@ -1,0 +1,192 @@
+//! Fullscreen workflows on a busy project.
+use super::*;
+use crate::app_state::Panes;
+
+fn tap(w: &mut Window, label: &str) {
+    let rect = w.find(label);
+    assert!(w.screen.contains_rect(rect), "{label} {rect:?}");
+    w.click_at(rect.center());
+    w.settle();
+}
+
+#[test]
+fn perform_pages_follow_navigation_but_allow_browsing() {
+    let mut w = Window::new(1920., 1080.);
+    w.app.project.markers.clear();
+    for i in 0..16 {
+        let id = w.app.project.add_marker(i * 3840);
+        w.app.project.rename_marker(id, &format!("Part {}", i + 1));
+    }
+    w.settle();
+    w.choose_segment("Perform");
+    let range =
+        |w: &Window, expected: &str| assert!(w.nodes.iter().any(|n| n.0 == expected), "{expected}");
+    range(&w, "1–14 of 16");
+    tap(&mut w, "More pads");
+    range(&w, "15–16 of 16");
+    assert_eq!(w.app.transport.playhead_tick, 0);
+    tap(&mut w, "Earlier pads");
+    let pad = w.find("14  Part 14\nbar 14");
+    assert!(
+        pad.bottom() <= w.find("Cue Desk").top(),
+        "last pad outside the cue desk: {pad:?}"
+    );
+    tap(&mut w, "14  Part 14\nbar 14");
+    tap(&mut w, "Next section");
+    range(&w, "15–16 of 16");
+    assert_eq!(w.app.transport.playhead_tick, 14 * 3840);
+    assert!(w.nodes.iter().any(|n| n.0.contains("Part 15  ·  NOW")));
+    tap(&mut w, "Previous section");
+    range(&w, "1–14 of 16");
+}
+
+#[test]
+fn perform_exits_restore_the_original_pane() {
+    let mut w = Window::new(1920., 1080.);
+    for pane in [Panes::Editor, Panes::Timeline, Panes::Split] {
+        for close in [true, false] {
+            w.app.set_panes(pane);
+            w.settle();
+            w.choose_segment("Perform");
+            if close {
+                tap(&mut w, "Close Cue Desk");
+            } else {
+                w.choose_segment("Arrange");
+            }
+            assert!(!w.app.timeline.cue_panel_open);
+            assert_eq!(w.app.layout.panes, pane);
+        }
+    }
+}
+
+fn mix() -> Window {
+    let mut w = Window::new(1920., 1080.);
+    w.app.project.tracks.clear();
+    for i in 1..=24 {
+        w.app.project.add_track(format!("Channel {i:02}")).unwrap();
+    }
+    w.app.selected_track_id = Some(w.app.project.tracks[0].id);
+    w.app.selected_clip = None;
+    w.settle();
+    w.choose_segment("Mixer");
+    w
+}
+
+#[test]
+fn field_selection_reveals_the_level_and_fader() {
+    let mut w = mix();
+    tap(&mut w, "Field");
+    let last = w.app.project.tracks[23].id;
+    w.app.selected_track_id = Some(last);
+    w.settle();
+    let shown = |name: &str| {
+        w.nodes
+            .iter()
+            .any(|n| n.0 == name && w.screen.contains_rect(n.2) && n.2.top() > 900.)
+    };
+    assert!(shown("Channel 24"));
+    assert!(
+        w.nodes
+            .iter()
+            .any(|n| n.0 == "24  Channel 24" && n.2.top() > 165. && n.2.bottom() < 290.)
+    );
+    tap(&mut w, "Faders");
+    assert!(
+        w.app
+            .mixer
+            .strip_drop_rects
+            .iter()
+            .any(|(id, rect)| *id == last && rect.width() > 130.)
+    );
+}
+
+#[test]
+fn compact_mixer_fits_twelve_full_channels() {
+    let mut w = mix();
+    for name in ["Standard", "Compact"] {
+        let at = w.nodes.iter().find(|n| n.0 == name).unwrap().2.center();
+        w.click_at(at);
+        w.settle();
+    }
+    let strips = &w.app.mixer.strip_drop_rects;
+    let full = strips[0].1.width();
+    assert!(full >= 100.);
+    assert!(
+        strips.iter().take(12).all(|(_, r)| r.width() >= full - 1.),
+        "{strips:?}"
+    );
+    assert!(strips.len() >= 12);
+    assert!(
+        w.nodes
+            .iter()
+            .filter(|n| n.0 == "S" && n.2.right() < 1700. && n.2.left() > 0.)
+            .count()
+            >= 12
+    );
+}
+
+#[test]
+fn search_is_labeled_and_clear_of_workspace_navigation() {
+    let w = Window::new(1920., 1080.);
+    let search = w.find("Search commands…");
+    assert!(search.width() >= 150.);
+    assert!(
+        search.left()
+            > w.nodes
+                .iter()
+                .find(|n| n.0 == "Perform" && n.1 == Role::RadioButton)
+                .unwrap()
+                .2
+                .right()
+    );
+}
+
+#[test]
+fn rack_identifies_the_voice_next_to_the_shift_controls() {
+    let mut w = Window::new(1920., 1080.);
+    w.app.set_desk_open(true);
+    w.app.new_drum_track();
+    w.settle();
+    for name in ["Kick", "Snare"] {
+        tap(&mut w, &format!("Show {name} velocities"));
+        let target = w
+            .nodes
+            .iter()
+            .find(|n| n.0 == format!("Shift {name}"))
+            .unwrap()
+            .2;
+        assert!((target.center().y - w.find("Shift left").center().y).abs() < 8.);
+    }
+}
+
+#[test]
+fn review_keeps_the_target_when_another_clip_is_selected() {
+    let mut w = Window::new(1920., 1080.);
+    w.app.project = crate::Project::from_json(include_str!(
+        "../../../../docs/live-views/glass-transit.overdaw.json"
+    ))
+    .unwrap();
+    w.app.selected_track_id = Some(43);
+    w.app.selected_clip = Some(crate::SelectedClip::Midi(44));
+    w.settle();
+    tap(&mut w, "Co-Producer");
+    // The test executable cannot relaunch itself as the desktop bounce worker.
+    w.app.stage_first_idea_for_test(&w.ctx);
+    w.settle();
+    let rim = &w.app.project.tracks[1];
+    w.app.selected_track_id = Some(rim.id);
+    w.app.selected_clip = Some(crate::SelectedClip::Midi(rim.clips[0].id));
+    w.settle();
+    let apply = w.find("Apply to Kick · Wake");
+    assert!(w.screen.contains_rect(apply));
+    let title = w.nodes.iter().find(|n| n.0 == "Lift the pickup").unwrap().2;
+    assert!(title.top() < w.find("Show first note change").top());
+    assert!(title.height() >= 20.);
+    assert!(w.find("Discard").left() > apply.right());
+    let undo = w.app.edits.undo_len();
+    tap(&mut w, "Show first note change");
+    assert_eq!(w.app.selected_track_id, Some(43));
+    assert_eq!(w.app.selected_clip, Some(crate::SelectedClip::Midi(44)));
+    assert_eq!(w.app.edits.undo_len(), undo);
+    assert!(w.nodes.iter().any(|n| n.0 == "Apply to Kick · Wake"));
+}

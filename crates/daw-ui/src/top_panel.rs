@@ -16,6 +16,9 @@ impl DawApp {
         }
         if workspace != Workspace::Perform {
             self.timeline.cue_panel_open = false;
+            if self.leave_perform() && workspace == Workspace::Arrange {
+                return;
+            }
         }
         if workspace == Workspace::Mix {
             self.bottom_tab = BottomTab::Mixer;
@@ -30,10 +33,10 @@ impl DawApp {
             return;
         }
         self.set_desk_open(false);
-        self.reveal_timeline();
-        self.timeline.cue_panel_open = workspace == Workspace::Perform;
-        if self.timeline.cue_panel_open {
-            self.set_panes(crate::app_state::Panes::Timeline);
+        if workspace == Workspace::Perform {
+            self.enter_perform();
+        } else {
+            self.reveal_timeline();
         }
     }
 
@@ -507,6 +510,8 @@ impl DawApp {
                     let search_room = (row.width() - view_w) * 0.5 - actions_w - icons_w - 24.;
                     let search_w = if search_room >= 220.0 {
                         220.0
+                    } else if search_room >= 150.0 {
+                        search_room.floor()
                     } else if row.width() >= 1120.0 {
                         24.0
                     } else {

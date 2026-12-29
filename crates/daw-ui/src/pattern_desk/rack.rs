@@ -269,6 +269,7 @@ impl DawApp {
                         }
                     }
                     let lane = self.desk.lane.min(15);
+                    ui.label(RichText::new(format!("Shift {}",name(usize::from(lane)))).strong().color(BRASS));
                     let can_shift = !locked
                         && p.grid(lane) == daw_core::steps::StepGrid::Sixteenth
                         && (0..p.length).any(|step| p.hit(bank, lane, step).is_some());
@@ -349,7 +350,7 @@ impl DawApp {
                             }
                         });
                         for lane in 0..16 {
-                            ui.horizontal(|ui| {
+                            let row = ui.horizontal(|ui| {
                                 let chosen = self.desk.lane == lane as u8;
                                 let voice = ui
                                     .add_sized(
@@ -459,6 +460,10 @@ impl DawApp {
                                     }
                                 }
                             });
+                            if self.desk.lane == lane as u8 {
+                                ui.painter().rect_stroke(row.response.rect.expand(1.), 4.,
+                                    (1., BRASS.gamma_multiply(0.75)), egui::StrokeKind::Inside);
+                            }
                         }
                     });
                 let lane = self.desk.lane.min(15);

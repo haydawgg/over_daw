@@ -1356,7 +1356,7 @@ pub fn search_trigger(ui: &mut Ui, placeholder: &str, shortcut: &str, width: f32
                     mix(palette::TEXT_FAINT, palette::TEXT_MUTED, hover),
                 );
             }
-            if !shortcut.is_empty() && width >= 92.0 {
+            if !shortcut.is_empty() && width >= 216.0 {
                 let galley = painter.layout_no_wrap(
                     shortcut.to_owned(),
                     typography::micro_mono(),
@@ -2215,6 +2215,19 @@ pub fn dashed_button(ui: &mut Ui, text: &str) -> Response {
     let galley = painter.layout_no_wrap(format!("+  {text}"), typography::label_regular(), ink);
     painter.galley(rect.center() - galley.size() / 2.0, galley, ink);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Elide one line before combining it with a second, independently readable line.
+pub(crate) fn fit_label(ui: &Ui, text: &str, font: FontId, width: f32) -> String {
+    let mut job =
+        egui::text::LayoutJob::simple_singleline(text.to_owned(), font, Color32::PLACEHOLDER);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.));
+    let layout = ui.painter().layout_job(job);
+    layout
+        .rows
+        .iter()
+        .flat_map(|row| row.glyphs.iter().map(|g| g.chr))
+        .collect()
 }
 
 /// Section heading in semibold (15 pt Title).

@@ -157,7 +157,7 @@ impl DawApp {
         ui.add(
             egui::Label::new(
                 RichText::new(current)
-                    .size(if slim { 15. } else { 18. })
+                    .size(if slim { 15. } else { 20. })
                     .strong(),
             )
             .truncate(),
@@ -167,7 +167,14 @@ impl DawApp {
         }
         if let Some(s) = queued {
             eyebrow(ui, "NEXT DOWNBEAT", DESK);
-            ui.add(egui::Label::new(RichText::new(&s.name).strong()).truncate());
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&s.name)
+                        .size(if slim { 13. } else { 15. })
+                        .strong(),
+                )
+                .truncate(),
+            );
         } else {
             ui.label(
                 RichText::new("NEXT  /  none queued")
@@ -311,9 +318,35 @@ impl DawApp {
         });
         let key = key.flatten();
         let meter = self.project.signature_map();
-        let mut pick = None;
+        let mut pick = key.and_then(|i| sections.get(i)).filter(|s| {
+            !locked
+                && (!project_loop.enabled
+                    || (project_loop.start_tick..project_loop.end_tick).contains(&s.start_tick))
+        });
         let large = ui.available_height() >= 142. && ui.available_width() >= 420.;
+        // Keep large launch targets, but expose every page without a hidden scroll gesture.
+        let gap = ui.spacing().item_spacing.x;
+        let columns = ((ui.available_width() / (148. + gap)).floor() as usize).max(1);
+        let per_page = if large { columns * 2 } else { sections.len() };
+        let last_page = (sections.len() - 1) / per_page;
+        let page = &mut self.live_views.pad_page;
+        *page = (*page).min(last_page);
         if large {
+            let focus = self
+                .live_views
+                .pending
+                .as_ref()
+                .map(|q| q.marker)
+                .or_else(|| current.map(|s| s.marker_id))
+                .map(|id| (id, per_page));
+            if self.live_views.pad_focus != focus {
+                self.live_views.pad_focus = focus;
+                if let Some((marker, _)) = focus
+                    && let Some(index) = sections.iter().position(|s| s.marker_id == marker)
+                {
+                    *page = index / per_page;
+                }
+            }
             let anchor = self
                 .live_views
                 .pending
@@ -345,7 +378,32 @@ impl DawApp {
                         pick = target;
                     }
                 }
-                if let Some(section) = current {
+                if last_page > 0 {
+                    ui.separator();
+                    if ui
+                        .add_enabled(*page > 0, egui::Button::new("Earlier pads"))
+                        .clicked()
+                    {
+                        *page -= 1;
+                    }
+                    let first = *page * per_page;
+                    ui.label(
+                        RichText::new(format!(
+                            "{}–{} of {}",
+                            first + 1,
+                            (first + per_page).min(sections.len()),
+                            sections.len()
+                        ))
+                        .strong(),
+                    );
+                    if ui
+                        .add_enabled(*page < last_page, egui::Button::new("More pads"))
+                        .clicked()
+                    {
+                        *page += 1;
+                    }
+                }
+                if let Some(section) = current.filter(|_| ui.available_width() >= 90.) {
                     let fraction =
                         self.transport
                             .playhead_tick
@@ -365,16 +423,8 @@ impl DawApp {
         }
         let pads_h = ui.available_height().max(44.);
         let pad_size = if large {
-            let width = (ui.available_width() / sections.len() as f32
-                - ui.spacing().item_spacing.x)
-                .clamp(148., 224.);
-            let rows = if sections.len() as f32 * (width + ui.spacing().item_spacing.x)
-                <= ui.available_width() + 1.
-            {
-                1.
-            } else {
-                2.
-            };
+            let width = (ui.available_width() / columns.min(sections.len()) as f32 - gap).min(224.);
+            let rows = if sections.len() <= columns { 1. } else { 2. };
             vec2(width, (pads_h / rows - 5.).clamp(45., 98.))
         } else {
             vec2(112., 40.)
@@ -385,7 +435,12 @@ impl DawApp {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    for (i, s) in sections.iter().enumerate() {
+                    for (i, s) in sections
+                        .iter()
+                        .enumerate()
+                        .skip(*page * per_page)
+                        .take(per_page)
+                    {
                         let queued = self
                             .live_views
                             .pending
@@ -403,23 +458,34 @@ impl DawApp {
                             || (project_loop.start_tick..project_loop.end_tick)
                                 .contains(&s.start_tick);
                         let span = crate::timeline::bar_span(&meter, s);
-                        let label = format!(
-                            "{}  {}{}\n{} {span}",
-                            i + 1,
-                            s.name,
-                            state,
-                            if span.contains('–') { "bars" } else { "bar" },
-                        );
+                        let title = format!("{}  {}{}", i + 1, s.name, state);
+                        let unit = if span.contains('–') { "bars" } else { "bar" };
+                        let position = format!("{unit} {span}");
+                        let label = format!("{title}\n{position}");
+                        let text_width = pad_size.x - 2. * ui.spacing().button_padding.x - 6.;
+                        let line = |text| {
+                            theme::fit_label(ui, text, theme::typography::body(), text_width)
+                        };
+                        let display = format!("{}\n{}", line(&title), line(&position));
                         let pad = ui
                             .add_enabled(
                                 !locked && in_loop,
-                                egui::Button::selectable(queued, label).min_size(pad_size),
+                                egui::Button::selectable(queued, display).min_size(pad_size),
                             )
+                            .on_hover_text(&label)
                             .on_disabled_hover_text(if locked {
                                 "Finish recording first"
                             } else {
                                 "Outside the active project loop"
                             });
+                        pad.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::Button,
+                                !locked && in_loop,
+                                queued,
+                                &label,
+                            )
+                        });
                         let color = crate::timeline::section_color(&s.name);
                         ui.painter().rect_filled(
                             egui::Rect::from_min_size(
@@ -437,13 +503,21 @@ impl DawApp {
                                 egui::StrokeKind::Inside,
                             );
                         }
-                        if !locked && in_loop && (pad.clicked() || key == Some(i)) {
+                        if !locked && in_loop && pad.clicked() {
                             pick = Some(s);
                         }
                     }
                 });
             });
         if let Some(s) = pick {
+            // Even reselecting the current section with a hotkey reveals its page.
+            if large
+                && let Some(index) = sections
+                    .iter()
+                    .position(|section| section.marker_id == s.marker_id)
+            {
+                *page = index / per_page;
+            }
             self.choose_cue(s);
         }
     }

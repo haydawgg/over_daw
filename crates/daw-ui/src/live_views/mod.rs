@@ -21,6 +21,11 @@ pub(super) enum View {
 #[derive(Default)]
 pub(super) struct LiveViews {
     score: desk::ScoreDial,
+    perform_return: Option<crate::app_state::Panes>,
+    pad_page: usize,
+    // Follow changes, without snapping back while the user browses another page.
+    pad_focus: Option<(u64, usize)>,
+    field_selection: Option<u64>,
     serial: u64,
     pending: Option<Cue>,
     holding: bool,
@@ -86,6 +91,28 @@ impl DawApp {
     pub(super) fn reset_live_views(&mut self) {
         self.clear_live_cues();
         self.live_views.score = Default::default();
+        self.live_views.perform_return = None;
+        self.live_views.pad_focus = None;
+        self.live_views.pad_page = 0;
+        self.live_views.field_selection = None;
+    }
+
+    pub(super) fn enter_perform(&mut self) {
+        let previous = self.layout.panes;
+        self.timeline.cue_panel_open = true;
+        self.set_panes(crate::app_state::Panes::Timeline);
+        self.live_views.perform_return = Some(previous);
+    }
+
+    pub(super) fn leave_perform(&mut self) -> bool {
+        if let Some(panes) = self.live_views.perform_return.take()
+            && self.layout.panes == crate::app_state::Panes::Timeline
+        {
+            self.timeline.cue_panel_open = false;
+            self.set_panes(panes);
+            return true;
+        }
+        false
     }
 
     /// Closing the Cue panel cancels its pending cue and hold, so nothing
@@ -94,6 +121,12 @@ impl DawApp {
         let open = self.timeline.cue_panel_open;
         if self.live_views.cue_was_open && !open {
             self.clear_live_cues();
+            self.leave_perform();
+        }
+        if !open || self.layout.panes != crate::app_state::Panes::Timeline {
+            self.live_views.pad_focus = None;
+            self.live_views.pad_page = 0;
+            self.live_views.perform_return = None;
         }
         self.live_views.cue_was_open = open;
     }

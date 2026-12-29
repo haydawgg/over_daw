@@ -289,7 +289,7 @@ impl DawApp {
                 Scenario::CueDesk | Scenario::Perform => {
                     self.open_live_view(crate::live_views::View::Desk);
                     if scenario == Scenario::Perform {
-                        self.set_panes(crate::app_state::Panes::Timeline);
+                        self.enter_perform();
                     }
                     self.focus.editor = EditorFocus::Timeline;
                 }

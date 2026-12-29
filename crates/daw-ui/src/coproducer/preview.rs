@@ -19,24 +19,36 @@ impl DawApp {
             }
             return;
         };
+        if review.id != preview.id() {
+            self.timeline.review_clips = preview
+                .changes()
+                .iter()
+                .filter_map(|r| r.track_id.zip(r.clip_id))
+                .collect();
+        }
+        // A selection elsewhere must not lose the way back to a staged note.
+        // The painter still checks the clip key, so marks cannot leak onto another clip.
         let key = match (self.selected_track_id, self.selected_clip) {
             (Some(t), Some(crate::SelectedClip::Midi(c))) => Some((t, c)),
             _ => None,
-        };
+        }
+        .filter(|key| self.timeline.review_clips.contains(key))
+        .or_else(|| {
+            preview
+                .changes()
+                .iter()
+                .filter_map(|r| r.track_id.zip(r.clip_id))
+                .find(|&(t, c)| self.project.clip(t, c).is_some())
+        });
         if review.id == preview.id() && review.clip == key {
             return;
         }
-        self.timeline.review_clips = preview
-            .changes()
-            .iter()
-            .filter_map(|r| r.track_id.zip(r.clip_id))
-            .collect();
         *review = crate::piano_roll::NoteReview {
             id: preview.id().to_owned(),
             clip: key,
             ..Default::default()
         };
-        let Some((track, clip)) = key.filter(|key| self.timeline.review_clips.contains(key)) else {
+        let Some((track, clip)) = key else {
             return;
         };
         let (before, after) = preview.projects();
@@ -85,9 +97,41 @@ impl DawApp {
     }
 
     pub(super) fn draw_batch_preview(&mut self, ui: &mut egui::Ui) {
-        let Some(expected) = self.coproducer.preview.as_ref().map(|p| p.id().to_owned()) else {
+        let Some(preview) = self.coproducer.preview.as_ref() else {
             return;
         };
+        let expected = preview.id().to_owned();
+        ui.add(
+            egui::Label::new(
+                theme::heading(preview.label().trim_start_matches("Co-Producer: ")).size(20.),
+            )
+            .truncate(),
+        );
+        ui.add_space(3.);
+        let marks = &self.piano_roll.review;
+        let target = (self.timeline.review_clips.len() == 1 && marks.id == expected)
+            .then(|| self.timeline.review_clips.iter().next().copied())
+            .flatten()
+            .filter(|(track, _)| preview.changes().iter().all(|c| c.track_id == Some(*track)))
+            .and_then(|(track, id)| {
+                let (clip, name) = if let Some(c) = self.project.clip(track, id) {
+                    (crate::SelectedClip::Midi(id), &c.name)
+                } else {
+                    (
+                        crate::SelectedClip::Audio(id),
+                        &self.project.audio_clip(track, id)?.name,
+                    )
+                };
+                let track_name = &self.project.track(track)?.name;
+                let label = if name.is_empty() {
+                    track_name.clone()
+                } else if name.starts_with(track_name) {
+                    name.clone()
+                } else {
+                    format!("{track_name} · {name}")
+                };
+                Some((track, clip, label))
+            });
         let mut reviewed = false;
         self.audition_transport(ui);
         let marks = &self.piano_roll.review;
@@ -114,12 +158,29 @@ impl DawApp {
                 .chain(&marks.removed)
                 .map(|n| n.start_tick)
                 .min();
-            if let (Some(key), Some(tick)) = (marks.clip, first)
+            let mut jump = None;
+            if let Some((track, clip, name)) = &target
+                && ui
+                    .add(egui::Button::new(name).truncate())
+                    .on_hover_text(format!("Show {name}"))
+                    .clicked()
+            {
+                jump = Some((*track, *clip));
+            }
+            let note = marks.clip.zip(first);
+            if let Some(((track, clip), _)) = note
                 && ui.small_button("Show first note change").clicked()
             {
+                jump = Some((track, crate::SelectedClip::Midi(clip)));
+            }
+            if let Some((track, clip)) = jump {
+                self.selected_track_id = Some(track);
+                self.selected_clip = Some(clip);
+                self.timeline.selection = vec![(track, clip)];
+                self.set_desk_open(false);
                 self.reveal_timeline();
                 self.bottom_tab = crate::BottomTab::PianoRoll;
-                self.piano_roll.reveal = Some((key, tick));
+                self.piano_roll.reveal = note;
             }
         }
         // Details may be long. Leave a stable, always-visible decision row.
@@ -130,6 +191,9 @@ impl DawApp {
             .show(ui, |ui| {
                 if let Some(err) = &self.coproducer.last_error {
                     ui.colored_label(theme::role::DANGER, err);
+                }
+                if let Some(p) = self.coproducer.preview.as_ref() && !p.description().is_empty() {
+                    ui.label(p.description());
                 }
                 self.draw_endings(ui);
                 self.draw_audition(ui);
@@ -146,13 +210,6 @@ impl DawApp {
 
                 ui.push_id(&id, |ui| {
                     ui.separator();
-                    ui.label(theme::micro_heading("Pending edit"));
-                    ui.label(theme::heading(
-                        preview.label().trim_start_matches("Co-Producer: "),
-                    ));
-                    if !preview.description().is_empty() {
-                        ui.label(preview.description());
-                    }
                     if let Some(check) = preview.beat_check() {
                         let partial = check["coverage"] == "partial";
                         ui.label(theme::micro_heading("Musical advisories"));
@@ -267,7 +324,11 @@ impl DawApp {
         let overrides = preview.required_overrides();
         let blocked = self.preview_blocker(preview);
         let apply_label = if self.coproducer.memory.alternatives().is_empty() {
-            "Apply".to_string()
+            if let Some((_, _, name)) = target {
+                format!("Apply to {name}")
+            } else {
+                "Apply".to_owned()
+            }
         } else {
             format!("Apply {}", preview.direction())
         };
@@ -275,14 +336,20 @@ impl DawApp {
         ui.separator();
         ui.push_id(("decision", &id), |ui| {
             ui.horizontal_wrapped(|ui| {
+                let shown = theme::fit_label(
+                    ui,
+                    &apply_label,
+                    theme::typography::body_medium(),
+                    (ui.available_width() - 110.).max(72.),
+                );
+                let button = theme::Button::primary(shown)
+                    .accessible_label(&apply_label)
+                    .tooltip(format!("{apply_label} · One undo step"));
                 apply = ui
-                    .add_enabled(
-                        blocked.is_none() && reviewed,
-                        theme::Button::primary(apply_label),
-                    )
+                    .add_enabled(blocked.is_none() && reviewed, button)
                     .clicked();
                 discard = ui.add(theme::Button::new("Discard")).clicked();
-                if blocked.is_none() {
+                if blocked.is_none() && ui.available_size_before_wrap().x >= 100. {
                     ui.weak("One undo step");
                 }
             });

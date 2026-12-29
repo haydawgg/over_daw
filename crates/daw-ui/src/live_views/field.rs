@@ -144,6 +144,9 @@ impl DawApp {
             ui.label("Add a track to place it in the stereo field.");
             return;
         }
+        let selected = self.field_source(&sources);
+        let reveal = self.live_views.field_selection != selected;
+        self.live_views.field_selection = selected;
         let available = ui.available_height().min(ui.clip_rect().height());
         let bank = available >= 430. && ui.available_width() >= 620.;
         let height = (available - if bank { 126. } else { 0. }).clamp(170., 920.);
@@ -159,17 +162,17 @@ impl DawApp {
                 ui.add_space(12.);
                 ui.allocate_ui_with_layout(vec2(controls_w, height), column, |ui| {
                     ui.set_width(controls_w);
-                    self.field_controls(ui, &sources, time, edits);
+                    self.field_controls(ui, &sources, time, edits, reveal);
                 });
             });
         } else {
             self.field_plot(ui, &sources, height.min(240.), time, edits);
             ui.add_space(6.);
-            self.field_controls(ui, &sources, time, edits);
+            self.field_controls(ui, &sources, time, edits, reveal);
         }
         if bank {
             ui.add_space(8.);
-            self.field_bank(ui, &sources, time, edits);
+            self.field_bank(ui, &sources, time, edits, reveal);
         }
     }
 
@@ -179,6 +182,7 @@ impl DawApp {
         sources: &[Source],
         time: f64,
         edits: &mut FrameEdits,
+        reveal: bool,
     ) {
         let selected = self.field_source(sources);
         egui::ScrollArea::horizontal()
@@ -187,7 +191,7 @@ impl DawApp {
                 ui.horizontal_top(|ui| {
                     for s in sources {
                         ui.push_id(s.id, |ui| {
-                            egui::Frame::new()
+                            let card = egui::Frame::new()
                                 .fill(theme::palette::CARD)
                                 .corner_radius(5.)
                                 .inner_margin(7.)
@@ -231,8 +235,14 @@ impl DawApp {
                                                     mixer::format_pan(s.pan)
                                                 }
                                             ))
-                                            .size(12.0)
-                                            .color(MUTED),
+                                            .size(13.0)
+                                            .color(
+                                                if selected == Some(s.id) {
+                                                    FIELD
+                                                } else {
+                                                    theme::palette::TEXT
+                                                },
+                                            ),
                                         );
                                         let mut level = mixer::gain_to_fader(s.gain);
                                         ui.spacing_mut().slider_width = ui.available_width();
@@ -258,6 +268,9 @@ impl DawApp {
                                         );
                                     });
                                 });
+                            if reveal && selected == Some(s.id) {
+                                card.response.scroll_to_me(None);
+                            }
                         });
                     }
                 });
@@ -481,6 +494,7 @@ impl DawApp {
         sources: &[Source],
         time: f64,
         edits: &mut FrameEdits,
+        reveal: bool,
     ) {
         let source = self.field_source(sources);
         eyebrow(ui, "SOUND FIELD  /  TRACKS", FIELD);
@@ -490,13 +504,14 @@ impl DawApp {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for (i, s) in sources.iter().enumerate() {
-                        if ui
-                            .selectable_label(
-                                Some(s.id) == source,
-                                format!("{:02}  {}", i + 1, s.name),
-                            )
-                            .clicked()
-                        {
+                        let row = ui.selectable_label(
+                            Some(s.id) == source,
+                            format!("{:02}  {}", i + 1, s.name),
+                        );
+                        if reveal && source == Some(s.id) {
+                            row.scroll_to_me(None);
+                        }
+                        if row.clicked() {
                             self.selected_track_id = Some(s.id);
                         }
                     }
@@ -508,7 +523,7 @@ impl DawApp {
         };
         {
             ui.separator();
-            ui.label(RichText::new(&s.name).size(15.0).strong());
+            ui.label(RichText::new(&s.name).size(20.0).strong());
             if s.vca {
                 ui.label("VCA · scales its tracks' level; they keep their own positions");
             } else if let Some(vca) = &s.under_vca {

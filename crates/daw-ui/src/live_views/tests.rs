@@ -203,6 +203,46 @@ fn field_write_mode_records_level_like_the_fader() {
 }
 
 #[test]
+fn queued_section_reveals_its_page_without_seeking() {
+    let mut app = DawApp::new();
+    app.project = crate::demo::Starter::Song.project();
+    app.project.markers.clear();
+    for i in 0..32 {
+        app.project.add_marker(i * 3840);
+    }
+    app.project.transport.loop_region.enabled = false;
+    let _engine = attach_engine(&mut app);
+    app.enter_perform();
+    app.project.transport.playing = true;
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let draw = |app: &mut DawApp| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1920., 1080.),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                ui.allocate_ui(egui::vec2(1600., 216.), |ui| app.draw_cue_panel(ui));
+            },
+        );
+        output.textures_delta.clear();
+    };
+    draw(&mut app);
+    let target = app.project.sections()[15].clone();
+    app.choose_cue(&target);
+    draw(&mut app);
+    assert_eq!(app.live_views.pad_page, 1);
+    assert_eq!(app.transport.playhead_tick, 0);
+    app.choose_cue(&target);
+    draw(&mut app);
+    assert_eq!(app.live_views.pad_page, 0);
+}
+
+#[test]
 fn closing_the_cue_panel_cancels_its_pending_cue() {
     let mut app = DawApp::new();
     app.project = crate::demo::Starter::Song.project();

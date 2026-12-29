@@ -14,6 +14,7 @@ mod plugin_picker;
 mod sample_library;
 mod section_move;
 mod short_window;
+mod studio;
 mod submix;
 mod take_compare;
 mod vca_mixer;

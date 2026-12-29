@@ -154,7 +154,7 @@ enum StripSize {
 impl StripSize {
     fn width(self, narrow: bool) -> f32 {
         match self {
-            Self::Compact => 116.,
+            Self::Compact => 108.,
             Self::Standard if narrow => 126.,
             Self::Standard => 138.,
             Self::Expanded => 196.,
@@ -354,6 +354,7 @@ impl MixerView {
         // the faders drop below about 140 px; the Effects toggle brings them back.
         let fx_overhead = self.strip_overhead[1].unwrap_or(205.0) + 44.0;
         let short = ui.available_height() - 40.0 - fx_overhead < 140.0;
+        let was_field = self.field_mode;
         let fold_fx = compact || short || self.strip_size == StripSize::Compact;
         let show_fx = !fold_fx || self.show_fx_in_compact;
         let any_clipped =
@@ -447,7 +448,18 @@ impl MixerView {
             return out;
         }
 
-        let reveal_track = self.reveal_track.take();
+        // Only follow the selection when returning from Field. Leave subsequent
+        // user scrolling alone, including while a control is being dragged.
+        let reveal_track = self
+            .reveal_track
+            .take()
+            .or_else(|| was_field.then_some(*selected_track_id).flatten());
+        let dense = self.strip_size == StripSize::Compact;
+        let button_size = if dense {
+            theme::Size::Small
+        } else {
+            theme::Size::Medium
+        };
         let master_strip_w = if compact { 156.0_f32 } else { 184.0_f32 };
         let strip_h = ui.available_height().max(210.0);
         // Strip content (measured) plus the frame's margins and the outer gap.
@@ -649,6 +661,9 @@ impl MixerView {
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             ui.horizontal_top(|ui| {
+                                if dense {
+                                    ui.spacing_mut().item_spacing.x = 4.;
+                                }
                                 let mut prev_kind: Option<daw_core::TrackKind> = None;
                                 for (strip_index, track) in project.tracks.iter_mut().enumerate() {
                                     // Visual divider where the strip kind changes
@@ -664,7 +679,7 @@ impl MixerView {
                                             .iter()
                                             .find(|(id, _)| *id == track.id)
                                             .map_or(&[][..], |(_, names)| names.as_slice());
-                                        self.vca_strip(
+                                        let response = self.vca_strip(
                                             ui,
                                             track,
                                             members,
@@ -675,6 +690,9 @@ impl MixerView {
                                             &mut mute_request,
                                             &mut out,
                                         );
+                                        if reveal_track == Some(track.id) {
+                                            response.scroll_to_me(None);
+                                        }
                                         continue;
                                     }
                                     let selected = *selected_track_id == Some(track.id);
@@ -692,13 +710,13 @@ impl MixerView {
                                             },
                                         ))
                                         .corner_radius(4.0)
-                                        .inner_margin(egui::Margin::symmetric(8, 6))
+                                        .inner_margin(egui::Margin::symmetric(if dense { 5 } else { 8 }, 6))
                                         .show(ui, |ui| {
                                             ui.vertical(|ui| {
                                                 let strip_w = self.strip_size.width(compact);
                                                 ui.set_width(strip_w);
                                                 ui.set_max_width(strip_w);
-                                                ui.spacing_mut().slider_width = (strip_w-76.).clamp(50.,118.);
+                                                ui.spacing_mut().slider_width = if dense { 48. } else { (strip_w - 76.).clamp(50., 118.) };
                                                 ui.set_min_height((strip_h - 18.0).max(190.0));
                                                 let content_top = ui.cursor().top();
 
@@ -1245,7 +1263,7 @@ impl MixerView {
                                                             theme::value_box_sized(
                                                                 ui,
                                                                 egui::vec2(
-                                                                    theme::VALUE_WIDTH,
+                                                                    if dense { 54. } else { theme::VALUE_WIDTH },
                                                                     ui.spacing().interact_size.y,
                                                                 ),
                                                                 pan_drag_value(&mut percent),
@@ -1348,17 +1366,18 @@ impl MixerView {
 
                                                 // Record arm / Monitor / Mute / Solo row, matching the
                                                 // arrangement's track headers.
-                                                let btn_w = ((strip_w - 18.0) * 0.25).max(26.0);
+                                                let gap = if dense { 3. } else { 6. };
+                                                let btn_w = (strip_w - 3. * gap) * 0.25;
                                                 ui.horizontal(|ui| {
-                                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                                    ui.spacing_mut().item_spacing.x = gap;
                                                     // Returns have no input: keep M / S where they sit on other strips.
                                                     if !track.accepts_clips() {
-                                                        ui.add_space(2.0 * btn_w + 6.0);
+                                                        ui.add_space(2.0 * btn_w + gap);
                                                     } else {
                                                     if ui
                                                         .add(
                                                             Button::icon(Icon::Record)
-                                                                .min_width(btn_w)
+                                                                .size(button_size).min_width(btn_w)
                                                                 .toggled(track.armed, role::RECORD, OnStyle::Solid)
                                                                 .tooltip("Arm this track to record its selected MIDI or audio input"),
                                                         )
@@ -1370,7 +1389,7 @@ impl MixerView {
                                                     if ui
                                                         .add(
                                                             Button::icon(Icon::Monitor)
-                                                                .min_width(btn_w)
+                                                                .size(button_size).min_width(btn_w)
                                                                 .toggled(track.monitor_input, role::MONITOR, OnStyle::Tint)
                                                                 .tooltip("Hear this armed track. For audio, enable Monitor input in Recording options."),
                                                         )
@@ -1382,7 +1401,7 @@ impl MixerView {
                                                     }
                                                     let mute_resp = ui.add(
                                                         Button::new("M")
-                                                            .min_width(btn_w)
+                                                            .size(button_size).min_width(btn_w)
                                                             .toggled(track.muted, role::MUTE, OnStyle::Solid)
                                                             .tooltip("Mute · Alt-click: unmute all"),
                                                     );
@@ -1406,7 +1425,7 @@ impl MixerView {
                                                     let solo_resp = (!track.is_return()).then(|| {
                                                         ui.add(
                                                             Button::new("S")
-                                                                .min_width(btn_w)
+                                                                .size(button_size).min_width(btn_w)
                                                                 .toggled(track.solo, role::SOLO, OnStyle::Solid)
                                                                 .tooltip("Solo · Alt-click: solo only this track"),
                                                         )
@@ -2114,7 +2133,7 @@ for (text, name, tip, on) in [
                                         } else {
                                             ui.style().scroll_animation
                                         };
-                                        ui.scroll_to_rect_animation(strip_rect, Some(egui::Align::Min), animation);
+                                        ui.scroll_to_rect_animation(strip_rect, if was_field { None } else { Some(egui::Align::Min) }, animation);
                                     }
                                     if ui.input(|i| {
                                         i.pointer.any_pressed()
