@@ -167,7 +167,7 @@ pub fn refuse_occupied(destination: &Path) -> Result<(), String> {
 /// Holds the destination against cooperating journal writers until Save As
 /// finishes. On normal failure, only the bytes created here are rolled back.
 pub struct ForkGuard {
-    _lock: fs::File,
+    lock: fs::File,
     rollback: Option<(PathBuf, Vec<u8>)>,
 }
 
@@ -208,10 +208,7 @@ impl ForkGuard {
         } else {
             None
         };
-        Ok(Self {
-            _lock: lock,
-            rollback,
-        })
+        Ok(Self { lock, rollback })
     }
 
     pub fn commit(mut self) {
@@ -230,6 +227,9 @@ impl Drop for ForkGuard {
                 daw_core::file_io::sync_parent_dir(&dest);
             }
         }
+        // A concurrent fork can keep a duplicate descriptor alive until exec.
+        // Release the lock after rollback instead of waiting for the last close.
+        let _ = self.lock.unlock();
     }
 }
 
@@ -456,6 +456,26 @@ mod recovery_tests {
         let j = update(&p, &j, Change::Add("key", "D minor"), true).unwrap();
         update(&p, &j, Change::Add("style", "sparse"), true).unwrap();
         assert_eq!(read(&p, ID).unwrap().entries.len(), 2);
+    }
+
+    #[test]
+    fn save_as_releases_the_writer_even_with_a_duplicate_handle() {
+        let (dir, source) = song(Some(ID));
+        for commit in [true, false] {
+            let destination = dir.path().join(format!("copy-{commit}.overdaw.json"));
+            let guard = ForkGuard::prepare(&source, ID, &destination, true).unwrap();
+            let duplicate = guard.lock.try_clone().unwrap();
+            assert!(writer_lock(&destination).is_err());
+            if commit {
+                guard.commit();
+            } else {
+                drop(guard);
+            }
+            assert_eq!(sidecar(&destination).exists(), commit);
+            let acquired = writer_lock(&destination).unwrap();
+            acquired.unlock().unwrap();
+            drop(duplicate);
+        }
     }
 
     #[test]
