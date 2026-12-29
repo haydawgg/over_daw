@@ -2302,7 +2302,9 @@ impl SilentSuffix {
             .saturating_sub(written.saturating_add(self.pending_frames))
             .min(frames as u64) as usize;
         let last = stereo[keep * 2..]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .rposition(|f| f[0].to_bits() != 0 || f[1].to_bits() != 0);
         let end = keep + last.map_or(0, |i| i + 1);
         let flush = if end > 0 {
