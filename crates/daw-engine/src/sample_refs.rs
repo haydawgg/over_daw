@@ -895,16 +895,34 @@ pub fn sampler_sample_ref(state: &[u8]) -> Option<SampleRef> {
 /// (the reference form stores no PCM, so the rack alone reports 0).
 #[must_use]
 pub fn pad_metas(state: &[u8]) -> [daw_plugins::DrumPadMeta; daw_plugins::PAD_COUNT] {
-    let (rack, refs) = split_pad_refs(state);
-    let mut metas = daw_plugins::parse_pad_metas(&rack);
+    pad_metas_with_references(state).0
+}
+
+/// Inspect source presence and headers together without decoding audio or
+/// cloning a potentially large inline rack. A legacy whole-file reference
+/// is still a possible sample source when its stored frame count is zero.
+#[must_use]
+pub fn pad_metas_with_references(
+    state: &[u8],
+) -> (
+    [daw_plugins::DrumPadMeta; daw_plugins::PAD_COUNT],
+    [bool; daw_plugins::PAD_COUNT],
+) {
+    let (rack, refs) = split_state(state)
+        .and_then(|(_, extra)| extra.and_then(parse_pad_refs))
+        .unwrap_or((state, Vec::new()));
+    // The rack parser accepts both its raw payload and a full state blob.
+    let mut metas = daw_plugins::parse_pad_metas(rack);
+    let mut referenced = [false; daw_plugins::PAD_COUNT];
     for (pad, sample) in refs {
+        referenced[pad] = true;
         // `frames: 0` means "to the end of the file"; the rack metadata is
         // the only available length hint, so do not overwrite it with zero.
         if sample.frames > 0 {
             metas[pad].frame_count = sample.frames;
         }
     }
-    metas
+    (metas, referenced)
 }
 
 /// Min/max peaks of a referenced sample window from already-decoded audio.

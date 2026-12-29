@@ -223,14 +223,15 @@ fn mixed_drum_rack_uses_pad_pitch_while_keeping_its_drum_lanes() {
         .clap_instrument
         .as_mut()
         .unwrap();
-    for (i, name) in [(6, "G1"), (7, "Ab1 to G2 lift")] {
-        cfg.state_blob = daw_engine::sample_refs::update_pad_meta(
+    for (i, name) in [(0, "Kick"), (6, "G1"), (7, "Ab1 to G2 lift")] {
+        cfg.state_blob = daw_plugins::update_pad_in_state(
             &cfg.state_blob,
             i,
             &daw_plugins::DrumPadMeta {
                 name: name.into(),
                 ..Default::default()
             },
+            Some((48_000, &[0.1; 48], &[0.1; 48])),
         )
         .into();
     }

@@ -653,7 +653,12 @@ fn a_fast_neighbor_only_chokes_a_hat_if_the_rack_really_groups_both_pads() {
                 choke_group: group,
                 ..Default::default()
             };
-            state = daw_plugins::update_pad_in_state(&state, pad, &m, None);
+            state = daw_plugins::update_pad_in_state(
+                &state,
+                pad,
+                &m,
+                Some((48_000, &[0.1; 48], &[0.1; 48])),
+            );
         }
         cfg.state_blob = state.into();
     };
@@ -847,4 +852,129 @@ fn beat_report_keeps_repetition_for_equivalent_audio_and_ignores_silent_layers_o
     assert_eq!(zero["parts"][0]["notes"], 8);
     assert_eq!(zero["parts"][0]["bars_active"], 8);
     assert!(codes(&zero, "warn").contains("unchanging_loop"));
+}
+
+#[test]
+fn beat_report_excludes_cleared_drum_rack_pad_and_unreachable_midi_hits() {
+    let mut h = empty();
+    let rack = run(
+        &mut h,
+        "create_track",
+        json!({"name":"Sample kit","plugin":"drum-rack"}),
+    )["track_id"]
+        .as_u64()
+        .unwrap();
+    let cfg = h
+        .project
+        .track_mut(rack)
+        .unwrap()
+        .clap_instrument
+        .as_mut()
+        .unwrap();
+    let pad = |name: &str| daw_plugins::DrumPadMeta {
+        name: name.into(),
+        ..Default::default()
+    };
+    let mut state = daw_plugins::update_pad_in_state(
+        &cfg.state_blob,
+        0,
+        &pad("Kick"),
+        Some((48_000, &[0.1; 48], &[0.1; 48])),
+    );
+    state = daw_plugins::update_pad_in_state(
+        &state,
+        2,
+        &pad("Snare"),
+        Some((48_000, &[0.2; 48], &[0.2; 48])),
+    );
+    cfg.state_blob = state.into();
+    let clip = h.project.add_clip(rack, "Kit", 0, 3840).unwrap();
+    for i in 0..8 {
+        h.project
+            .add_note(rack, clip, 36, 90 + (i % 2) as u8 * 20, i * 480, 100)
+            .unwrap();
+        h.project
+            .add_note(rack, clip, 38, 95, i * 480 + 120, 100)
+            .unwrap();
+        h.project
+            .add_note(rack, clip, 59, 95, i * 480 + 240, 100)
+            .unwrap();
+    }
+    run(
+        &mut h,
+        "load_drum_rack_pad",
+        json!({"track":rack,"pad":38,"clear":true}),
+    );
+    let report = run(&mut h, "beat_report", json!({}));
+    assert_eq!(report["parts"][0]["notes"], 8);
+    assert_eq!(report["parts"][0]["lanes"], json!(["kick"]));
+    assert!(!codes(&report, "warn").contains("flat_velocity"));
+    let info = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["code"] == "inactive_rack_hits")
+        .unwrap();
+    assert_eq!(info["empty_pad_hits"], 8);
+    assert_eq!(info["out_of_range_hits"], 8);
+    assert_eq!(h.project.clip(rack, clip).unwrap().notes.len(), 24);
+}
+
+#[test]
+fn rack_keeps_unmeasured_source_references_and_nonrack_gm_keys_as_possible_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Legacy kick.wav");
+    let wave: Vec<_> = (0..4800)
+        .map(|i| 0.3 * (i as f32 * std::f32::consts::TAU * 70. / 48_000.).sin())
+        .collect();
+    write_test_stereo_wav(&path, 48_000, &wave, &wave);
+    let mut h = empty();
+    let rack = run(
+        &mut h,
+        "create_track",
+        json!({"name":"Legacy rack","plugin":"drum-rack"}),
+    )["track_id"]
+        .as_u64()
+        .unwrap();
+    let cfg = h
+        .project
+        .track_mut(rack)
+        .unwrap()
+        .clap_instrument
+        .as_mut()
+        .unwrap();
+    cfg.state_blob = daw_engine::sample_refs::set_pad_sample_ref(
+        &cfg.state_blob,
+        0,
+        &daw_plugins::DrumPadMeta {
+            name: "Kick".into(),
+            ..Default::default()
+        },
+        daw_engine::sample_refs::SampleRef::whole(path.to_str().unwrap()),
+    )
+    .into();
+    let c = h.project.add_clip(rack, "Legacy", 0, 960).unwrap();
+    h.project.add_note(rack, c, 36, 95, 0, 240).unwrap();
+    let rep = run(&mut h, "beat_report", json!({}));
+    assert_eq!(rep["parts"][0]["notes"], 1);
+    assert!(!codes(&rep, "info").contains("inactive_rack_hits"));
+    let report = run(
+        &mut h,
+        "bounce_and_analyze",
+        json!({"output_path":dir.path().join("legacy.wav"),"range":"song","tail_secs":0,"analyze_tracks":false}),
+    );
+    assert_eq!(report["partial"], false);
+    assert!(report["mix"]["peak_amplitude"].as_f64().unwrap() > 0.01);
+    let drums = run(
+        &mut h,
+        "create_track",
+        json!({"name":"GM drum synth","plugin":"drums"}),
+    )["track_id"]
+        .as_u64()
+        .unwrap();
+    let c = h.project.add_clip(drums, "Ride", 0, 960).unwrap();
+    h.project.add_note(drums, c, 59, 95, 0, 240).unwrap();
+    let rep = run(&mut h, "beat_report", json!({"track":drums}));
+    assert_eq!(rep["parts"][0]["notes"], 1);
+    assert_eq!(rep["parts"][0]["lanes"], json!(["cymbals"]));
 }

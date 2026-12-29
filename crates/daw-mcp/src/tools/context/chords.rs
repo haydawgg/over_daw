@@ -288,7 +288,8 @@ pub(in crate::tools) fn harmony(p: &Project, a: &Map<String, Value>) -> Result<V
                     else {
                         continue;
                     };
-                    let Some(pitch) = rack.mapped[i].filter(|_| !rack.muted[i]) else {
+                    let Some(pitch) = rack.mapped[i].filter(|_| !rack.muted[i] && !rack.empty[i])
+                    else {
                         continue;
                     };
                     pitch
@@ -399,6 +400,6 @@ pub(in crate::tools) fn harmony(p: &Project, a: &Map<String, Value>) -> Result<V
     Ok(
         json!({"key_estimate":estimate(&weights,false),"bars":bars.iter().map(|(bar,w)|json!({"bar":bar,"triad":estimate(w,true)})).collect::<Vec<_>>(),
     "segments":segments,"partial":partial,"start_tick":start,"end_tick":end,
-    "basis":"MIDI gates and named rack pitches. Mute, solo and possible audio/MIDI routes in this window, including active fader, VCA, send and master gain automation during written note gates. Possible gain routes describe integer-tick intervals, not loudness or exact audibility; partial results can fall back to whole-window routes. Hardware availability, effect and instrument tails, rendered audio, plug-in parameters, pedal and tuning are not measured. Inversion 0 means root, null means unknown or non-chord bass. Tension and passing motion are possibilities, not errors."}),
+    "basis":"MIDI gates and named rack pitches (confirmed empty pads excluded, unmeasured references remain possible). Mute, solo and possible audio/MIDI routes in this window, including active fader, VCA, send and master gain automation during written note gates. Possible gain routes describe integer-tick intervals, not loudness or exact audibility; partial results can fall back to whole-window routes. Hardware availability, effect and instrument tails, rendered audio, plug-in parameters, pedal and tuning are not measured. Inversion 0 means root, null means unknown or non-chord bass. Tension and passing motion are possibilities, not errors."}),
     )
 }

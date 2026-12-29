@@ -223,9 +223,16 @@ fn role_of(t: &Track, events: &[Ev], pitched_rack: bool) -> Role {
 }
 
 #[derive(Default)]
+struct UnplayableRackHits {
+    empty: usize,
+    out_of_range: usize,
+}
+
+#[derive(Default)]
 struct EventBudget {
     used: usize,
     truncated: bool,
+    unplayable_rack_hits: BTreeMap<u64, UnplayableRackHits>,
 }
 
 /// Reads a track's notes and audio placements inside the window.
@@ -236,6 +243,8 @@ fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut EventBudget) -> Vec<Part<
         open_hats,
         classes,
         muted,
+        empty,
+        is_rack,
     } = rack_pitches(t);
     let mut pitched = Vec::new();
     let (ws, we) = (grid.begin(), grid.end());
@@ -262,6 +271,21 @@ fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut EventBudget) -> Vec<Part<
                 .map(usize::from)
                 .filter(|i| *i < mapped.len());
             if pad.is_some_and(|i| muted[i]) {
+                continue;
+            }
+            // The actual 16-pad Drum Rack never starts a voice for a
+            // different key or a pad without a source. Keep the written
+            // MIDI intact, but don't let these silent triggers masquerade
+            // as instrument attacks, drum lanes or pitched evidence.
+            if is_rack && (pad.is_none() || pad.is_some_and(|i| empty[i])) {
+                if start >= ws {
+                    let hits = budget.unplayable_rack_hits.entry(t.id).or_default();
+                    if pad.is_none() {
+                        hits.out_of_range += 1;
+                    } else {
+                        hits.empty += 1;
+                    }
+                }
                 continue;
             }
             let note = pad.and_then(|i| mapped[i]);
@@ -489,6 +513,17 @@ pub(super) fn full_report(p: &Project, a: &Map<String, Value>) -> Result<Value, 
     }
     let mut r = Report::default();
     let count = grid.count();
+    // Preserve intentionally parked triggers as editable MIDI and surface
+    // why they are not currently musical evidence. Informational only: an
+    // empty palette slot can be a deliberate work in progress.
+    for (&id, hits) in &budget.unplayable_rack_hits {
+        if let Some(t) = p.track(id) {
+            r.add("info", "inactive_rack_hits", Some(t), &[], format!(
+                "{} has {} attack(s) on empty Drum Rack pads and {} outside the rack's playable MIDI keys (36–51). Those triggers cannot start a voice and are not counted in the audible musical evidence.",t.name,hits.empty,hits.out_of_range),
+                "Load the intended sample into the pad or remap the note to the correct rack key. Keep intentional placeholder MIDI if needed.",
+                json!({"empty_pad_hits":hits.empty,"out_of_range_hits":hits.out_of_range}));
+        }
+    }
 
     // Per-part lints.
     for part in &parts {
@@ -619,7 +654,7 @@ pub(super) fn full_report(p: &Project, a: &Map<String, Value>) -> Result<Value, 
         "skipped":skipped,
         "partial":partial,
         "events_truncated":budget.truncated,
-        "basis":"MIDI, drum patterns and audio clip placement, gain, occupied span and active fades with a possible audible Master path in this window. Zero-gain audio clips are excluded. No audio is decoded and plug-in sound is unknown. Thresholds are genre-neutral heuristics: fix warnings or say why they stay. See overdaw://guide/beats.",
+        "basis":"MIDI, drum patterns and audio clip placement, gain, occupied span and active fades with a possible audible Master path in this window. Zero-gain audio clips and confirmed empty/unreachable Drum Rack note triggers are excluded; legacy unmeasured sample references remain possible sources. No audio is decoded and plug-in sound is unknown. Thresholds are genre-neutral heuristics: fix warnings or say why they stay. See overdaw://guide/beats.",
     }))
 }
 
@@ -1415,6 +1450,8 @@ pub(super) struct RackPitches {
     pub mapped: [Option<u8>; daw_plugins::PAD_COUNT],
     classes: [Option<&'static str>; daw_plugins::PAD_COUNT],
     pub muted: [bool; daw_plugins::PAD_COUNT],
+    pub empty: [bool; daw_plugins::PAD_COUNT],
+    is_rack: bool,
 }
 pub(super) fn rack_pitches(t: &Track) -> RackPitches {
     // Sampler addresses are not sounding notes. Respect an explicitly named
@@ -1425,12 +1462,19 @@ pub(super) fn rack_pitches(t: &Track) -> RackPitches {
     let mut chokes = [0; daw_plugins::PAD_COUNT];
     let mut open_hats = [false; daw_plugins::PAD_COUNT];
     let mut muted = [false; daw_plugins::PAD_COUNT];
+    let mut empty = [false; daw_plugins::PAD_COUNT];
+    let mut is_rack = false;
     if let Some(cfg) = t
         .clap_instrument
         .as_ref()
         .filter(|c| c.plugin_id == DRUM_RACK_ID)
     {
-        let metas = daw_engine::sample_refs::pad_metas(&cfg.state_blob);
+        let (metas, referenced) =
+            daw_engine::sample_refs::pad_metas_with_references(&cfg.state_blob);
+        is_rack = !cfg.bypassed;
+        // Old whole-file references may have no stored frame count. They
+        // still point to source audio: don't confuse an unmeasured sample
+        // with an explicitly empty/cleared pad (no reference, no PCM).
         let solo = metas.iter().any(|m| m.solo);
         let hat_track = t
             .name
@@ -1444,6 +1488,7 @@ pub(super) fn rack_pitches(t: &Track) -> RackPitches {
                 || ((n.is_empty() || hat_track && !n.contains("closed"))
                     && i + usize::from(daw_plugins::RACK_BASE_KEY) == 46);
             muted[i] = m.muted || solo && !m.solo;
+            empty[i] = is_rack && m.frame_count == 0 && !referenced[i];
             if m.name.is_empty() {
                 continue;
             } // unlabelled pads retain the kit's GM fallback
@@ -1505,5 +1550,7 @@ pub(super) fn rack_pitches(t: &Track) -> RackPitches {
         open_hats,
         classes,
         muted,
+        empty,
+        is_rack,
     }
 }

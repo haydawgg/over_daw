@@ -338,7 +338,12 @@ fn named_rack_tones_and_passing_motion_are_evidence() {
             muted: i == 3,
             ..Default::default()
         };
-        state = daw_plugins::update_pad_in_state(&state, i, &meta, None);
+        state = daw_plugins::update_pad_in_state(
+            &state,
+            i,
+            &meta,
+            Some((48_000, &[0.1; 48], &[0.1; 48])),
+        );
     }
     cfg.state_blob = state.into();
     let t = h.project.add_track("Line").unwrap();
@@ -839,4 +844,82 @@ fn harmony_limits_dense_route_sweeps_and_requires_explicit_key_for_sketches() {
         )["candidates"]
             .is_array()
     );
+}
+
+#[test]
+fn harmony_and_sketch_ignore_named_but_empty_rack_slots() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    let rack = call(
+        &mut h,
+        "create_track",
+        json!({"name":"Palette","plugin":"drum-rack"}),
+    )["track_id"]
+        .as_u64()
+        .unwrap();
+    let keys = h.project.add_track("Keys").unwrap();
+    let dest = h.project.add_track("Response").unwrap();
+    let c = h.project.add_clip(keys, "D minor", 0, 3840).unwrap();
+    for k in [50, 53, 57] {
+        h.project.add_note(keys, c, k, 90, 120, 2800).unwrap();
+    }
+    let cfg = h
+        .project
+        .track_mut(rack)
+        .unwrap()
+        .clap_instrument
+        .as_mut()
+        .unwrap();
+    let meta = daw_plugins::DrumPadMeta {
+        name: "D3".into(),
+        ..Default::default()
+    };
+    cfg.state_blob = daw_plugins::update_pad_in_state(
+        &cfg.state_blob,
+        0,
+        &meta,
+        Some((48_000, &[0.1; 48], &[0.1; 48])),
+    )
+    .into();
+    for (i, name) in [
+        "F#4", "Bb4", "C#5", "F#5", "Bb5", "C#6", "F#6", "Bb6", "C#7",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        call(
+            &mut h,
+            "load_drum_rack_pad",
+            json!({"track":rack,"pad":i+1,"name":name}),
+        );
+    }
+    let c = h
+        .project
+        .add_clip(rack, "Palette triggers", 0, 3840)
+        .unwrap();
+    h.project.add_note(rack, c, 36, 80, 0, 300).unwrap();
+    for k in 37..46 {
+        h.project.add_note(rack, c, k, 90, 0, 3700).unwrap();
+    }
+    let a = call(&mut h, "analyze_harmony", json!({}));
+    let s = call(
+        &mut h,
+        "suggest_phrase_contour",
+        json!({"track":dest,"seed":41}),
+    );
+    h.project
+        .clip_mut(rack, c)
+        .unwrap()
+        .notes
+        .retain(|n| n.pitch == 36);
+    let b = call(&mut h, "analyze_harmony", json!({}));
+    let control = call(
+        &mut h,
+        "suggest_phrase_contour",
+        json!({"track":dest,"seed":41}),
+    );
+    assert_eq!(a["key_estimate"], b["key_estimate"]);
+    assert_eq!(a["segments"], b["segments"]);
+    assert_eq!(s["candidates"], control["candidates"]);
+    assert_eq!(a["key_estimate"], "D minor");
 }
