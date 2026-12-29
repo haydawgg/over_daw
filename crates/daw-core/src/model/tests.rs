@@ -8317,3 +8317,60 @@ fn tempo_map_edits_preserve_linked_recording_identity_including_unmatched_clips(
     assert_eq!(p.audio_clip(a, x).unwrap().length_ticks, 5760);
     assert_eq!(p.linked_audio_members(a, x).unwrap(), expected);
 }
+
+#[test]
+fn recording_gap_projection_uses_direct_repitch_rate_for_partial_cycles() {
+    let mut p = Project::default();
+    p.transport.bpm = 120.0;
+    let t = p.tracks[0].id;
+    let id = p
+        .add_audio_clip(t, "Pitch shifted audio", "source.wav", 0, 7200)
+        .unwrap();
+    let clip = p.audio_clip_mut(t, id).unwrap();
+    clip.looped = true;
+    clip.loop_length_ticks = Some(2880);
+    clip.source_window_secs = Some(1.5);
+    clip.follow_tempo = true;
+    clip.stretch_mode = StretchMode::Repitch;
+    clip.pitch_semitones = -12;
+    clip.recording_gaps = vec![(0.3, 0.5), (1.0, 1.2)];
+    let tempo = p.tempo_map();
+    let clip = p.audio_clip(t, id).unwrap();
+    assert_eq!(
+        clip.gap_ticks(&tempo, 0, u64::MAX),
+        [(1152, 1920), (4032, 4800), (6912, 7200)]
+    );
+    assert!(!clip.recording_gap_projection_approximate(&tempo));
+    // A tempo step exactly between repeated cycles is still direct-rate.
+    let boundary = TempoMap::new(
+        120.,
+        &[TempoPoint {
+            tick: 2880,
+            bpm: 60.,
+        }],
+    );
+    assert!(!clip.recording_gap_projection_approximate(&boundary));
+    assert_eq!(
+        clip.gap_ticks(&boundary, 0, u64::MAX),
+        [(1152, 1920), (4032, 4800), (6912, 7200)]
+    );
+    let interior = TempoMap::new(
+        120.,
+        &[TempoPoint {
+            tick: 960,
+            bpm: 60.,
+        }],
+    );
+    assert!(clip.recording_gap_projection_approximate(&interior));
+    // Spectral and warped paths may use offline processing: do not present
+    // their source-coordinate projection as verified direct playback.
+    let mut probe = clip.clone();
+    probe.stretch_mode = StretchMode::Spectral;
+    assert!(probe.recording_gap_projection_approximate(&tempo));
+    probe.stretch_mode = StretchMode::Repitch;
+    probe.warp_markers = vec![WarpMarker {
+        source_secs: 0.4,
+        offset_ticks: 960,
+    }];
+    assert!(probe.recording_gap_projection_approximate(&tempo));
+}

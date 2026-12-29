@@ -1136,7 +1136,30 @@ impl AudioClip {
         }
     }
 
-    /// Map source-file gaps through trims, take offsets, warp and loop repeats.
+    /// Whether the recording-gap markers use a source-coordinate estimate
+    /// for offline stretching/warp rather than the direct playback cursor.
+    #[must_use]
+    pub fn recording_gap_projection_approximate(&self, tempo: &TempoMap) -> bool {
+        if !self.warp_markers.is_empty() {
+            return true;
+        }
+        if self.stretch_mode != StretchMode::Repitch {
+            return self.follow_tempo || self.has_pitch_shift();
+        }
+        self.follow_tempo
+            && tempo
+                .change_ticks_between(self.start_tick, self.end_tick())
+                .any(|tick| {
+                    !self.looped
+                        || !(tick - self.start_tick).is_multiple_of(self.loop_cycle_ticks())
+                })
+    }
+
+    /// Project source-file gaps through trims, take offsets and repeated cycles.
+    /// Use the actual shared playback rate for direct Repitch. Offline
+    /// processing (e.g. a warped or tempo-split render) can read a different
+    /// source window; its projected positions remain an estimate if
+    /// [Self::recording_gap_projection_approximate] is true.
     /// Limit the number emitted for extremely short loops in long arrangements.
     pub fn gap_ticks(&self, tempo: &TempoMap, from: u64, until: u64) -> Vec<(u64, u64)> {
         const LIMIT: usize = 4096;
@@ -1180,8 +1203,23 @@ impl AudioClip {
                 break;
             }
             let base_secs = tempo.tick_to_seconds(base);
+            let cycle_end = base.saturating_add(span);
+            // Match the direct schedule's unwarped Repitch branch. Its
+            // pitch/tempo rate can read beyond the nominal window (+pitch)
+            // or never reach later source gaps (-pitch). Compute separately
+            // for every full or partial cycle, including tempo changes between
+            // repeated cycles. Keep the prior source-mapping estimate for
+            // offline warp/tempo-span/stretch rendering.
+            let direct = self.stretch_mode == StretchMode::Repitch
+                && self.warp_markers.is_empty()
+                && (!self.follow_tempo
+                    || tempo.change_ticks_between(base, cycle_end).next().is_none());
+            let rate = direct.then(|| self.direct_playback_rate(tempo, base, cycle_end, cycle));
             let source = |i: u64| {
-                if natural {
+                if let Some(rate) = rate {
+                    self.offset_secs
+                        + (tempo.tick_to_seconds(base.saturating_add(i)) - base_secs) * rate
+                } else if natural {
                     self.offset_secs + (tempo.tick_to_seconds(base.saturating_add(i)) - base_secs)
                 } else if self.looped {
                     self.source_secs_at_cycle_offset(i, tempo)

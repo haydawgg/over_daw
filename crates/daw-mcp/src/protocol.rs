@@ -881,7 +881,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
     );
     add(
         "get_audio_clip_detail",
-        "Read a specific timeline audio clip's source window, placement, fades, looping, stretch, pitch and saved recording diagnostics without opening its audio file. Recording gap ticks are the first 64 projected half-open song ranges within the active clip; file-wide stream errors are not a per-range error count. Missing markers do not prove the audio is defect-free.",
+        "Read a specific timeline audio clip's source window, placement, fades, looping, stretch, pitch and saved recording diagnostics without opening its audio file. Recording gap ticks are the first 64 projected half-open song ranges within the active clip; recording_gap_ticks_approximate warns that offline stretch/warp uses a source-coordinate estimate; file-wide stream errors are not a per-range error count. Missing markers do not prove the audio is defect-free.",
         &["track_id", "clip_id"],
         json!({"track_id":{"type":"integer","minimum":1},"clip_id":{"type":"integer","minimum":1}}),
     );

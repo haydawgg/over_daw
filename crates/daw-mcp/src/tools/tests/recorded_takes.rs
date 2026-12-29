@@ -770,3 +770,35 @@ fn repitched_audio_comp_and_later_take_switch_keep_the_same_source_cursor() {
         assert_eq!(h.project, approved);
     }
 }
+
+#[test]
+fn repitched_recording_diagnostics_report_the_played_source_window() {
+    let mut h = TestHost::default();
+    h.project.transport.bpm = 120.0;
+    h.project.tempo_points.clear();
+    let t = h.project.tracks[0].id;
+    let id = h
+        .project
+        .add_audio_clip(t, "Repitched", "recording.wav", 0, 7680)
+        .unwrap();
+    let c = h.project.audio_clip_mut(t, id).unwrap();
+    c.pitch_semitones = 12;
+    c.stretch_mode = daw_core::model::StretchMode::Repitch;
+    c.source_window_secs = Some(4.0);
+    c.recording_gaps = vec![(2.0, 2.5), (5.2, 5.4)];
+    c.recording_errors = 2;
+    let before = h.project.clone();
+    let d = call(
+        &mut h,
+        "get_audio_clip_detail",
+        json!({"track_id":t,"clip_id":id}),
+    )
+    .unwrap();
+    assert_eq!(
+        d["recording_gap_ticks"],
+        json!([[1920, 2400], [4992, 5184]])
+    );
+    assert_eq!(d["source_recording_gap_count"], 2);
+    assert_eq!(h.project, before);
+    assert_eq!(h.edits.undo_len(), 0);
+}
