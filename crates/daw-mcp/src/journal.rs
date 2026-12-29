@@ -244,6 +244,13 @@ pub fn update(
     change: Change<'_>,
     desktop: bool,
 ) -> Result<Journal, String> {
+    // Take the project transaction lock first, in the same order as a
+    // Save As that prepares a companion journal. Without it, a journal-free
+    // save could check an empty destination, then orphan a newly written
+    // suggestion by replacing the song. Do not wait on the desktop UI or
+    // an MCP request; the caller can re-read and retry once the save finishes.
+    let _project_guard = daw_save::save::try_lock_project_write(project)
+        .map_err(|e| format!("Project is saving or unavailable. Retry after it finishes: {e}"))?;
     let file = writer_lock(project)?;
     let result = (|| {
         let mut j = read(project, &expected.project_id)?;
@@ -451,6 +458,57 @@ mod recovery_tests {
         .save_to_file(&p)
         .unwrap();
         (temp, p)
+    }
+
+    #[test]
+    fn journal_update_cannot_orphan_a_suggestion_during_journal_free_save_as() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let (_dir, target) = song(Some(ID));
+        let empty = read(&target, ID).unwrap();
+        assert!(!sidecar(&target).exists());
+        let replacement = daw_core::Project {
+            name: "Different song".into(),
+            ..Default::default()
+        };
+        let (checked, checking) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let dst = target.clone();
+        let job = daw_save::SaveJob::start_with_preparation(
+            replacement,
+            target.clone(),
+            daw_save::Existing::Replace,
+            true,
+            move || {
+                // This is the desktop Save As branch for a journal-free
+                // project: check that the destination has no journal.
+                refuse_occupied(&dst).map_err(std::io::Error::other)?;
+                checked.send(()).unwrap();
+                released.recv().unwrap();
+                Ok(|| {})
+            },
+        );
+        checking.recv_timeout(Duration::from_secs(10)).unwrap();
+        let update_result = update(
+            &target,
+            &empty,
+            Change::Add("direction", "Keep this reply"),
+            false,
+        );
+        // Always release/join the writer before asserting the expected result.
+        release.send(()).unwrap();
+        let saved = job.finish();
+        assert!(saved.result.is_ok());
+        assert!(
+            update_result.is_err(),
+            "a stale journal write falsely succeeded: {update_result:?}"
+        );
+        assert!(!sidecar(&target).exists());
+        assert_eq!(
+            daw_core::Project::load_from_file(&target).unwrap().name,
+            "Different song"
+        );
+        assert!(read(&target, ID).is_err());
     }
 
     #[test]

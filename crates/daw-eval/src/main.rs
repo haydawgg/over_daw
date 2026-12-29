@@ -396,6 +396,10 @@ fn open_session(path: &Path, start: Option<&str>) -> Result<Project, String> {
             )),
         };
     }
+    // A new song must not take over an orphaned Creative Journal. The CLI
+    // holds the destination project-write lock through creation, so a
+    // cooperating journal edit cannot appear between this check and save.
+    daw_mcp::journal::refuse_occupied(path)?;
     let project = match start.unwrap_or("empty") {
         "empty" => HeadlessHost::empty_project(),
         "demo" => Project::demo_4bar(),
@@ -405,6 +409,13 @@ fn open_session(path: &Path, start: Option<&str>) -> Result<Project, String> {
             // path handling as a desktop copy; no external media is moved.
             let source = Path::new(file);
             let mut copied = load(source, "--start")?;
+            // Like private-by-default desktop Save As, a newly enabled
+            // variant has an independent empty journal, not the source's
+            // identity. Continuing an existing song returned above instead.
+            if copied.journal_id.is_some() {
+                copied.journal_id =
+                    Some(daw_mcp::generate_session_token().map_err(|e| e.to_string())?);
+            }
             daw_save::resolve_paths(&mut copied, source);
             let destination = std::path::absolute(path)
                 .map_err(|e| format!("could not resolve destination {}: {e}", path.display()))?;
@@ -493,6 +504,79 @@ mod tests {
         )
         .unwrap();
         assert_eq!(copied.tracks[0].audio_clips[0].file_path, "same.wav");
+    }
+
+    #[test]
+    fn serve_copy_gets_independent_empty_journal_and_continuation_keeps_it() {
+        use daw_mcp::journal::{self, Change};
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("Source.overdaw.json");
+        let dst = dir.path().join("Copy.overdaw.json");
+        let source_id = "0123456789abcdef0123456789abcdef";
+        let mut p = HeadlessHost::empty_project();
+        p.journal_id = Some(source_id.into());
+        p.save_to_file(&src).unwrap();
+        let empty = journal::read(&src, source_id).unwrap();
+        let original =
+            journal::update(&src, &empty, Change::Add("intent", "Original answer"), true).unwrap();
+        let original_song = std::fs::read(&src).unwrap();
+        let copy = open_session(&dst, Some(src.to_str().unwrap())).unwrap();
+        let id = copy
+            .journal_id
+            .as_deref()
+            .expect("copy keeps journal enabled");
+        assert_ne!(id, source_id);
+        assert_eq!(
+            Project::load_from_file(&dst).unwrap().journal_id.as_deref(),
+            Some(id)
+        );
+        let empty = journal::read(&dst, id).unwrap();
+        assert_eq!(empty.revision, 0);
+        assert!(empty.entries.is_empty());
+        let edited = journal::update(
+            &dst,
+            &empty,
+            Change::Add("question", "Only in the copy"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            open_session(&dst, None).unwrap().journal_id.as_deref(),
+            Some(id)
+        );
+        assert_eq!(journal::read(&dst, id).unwrap(), edited);
+        assert_eq!(journal::read(&src, source_id).unwrap(), original);
+        assert_eq!(std::fs::read(&src).unwrap(), original_song);
+    }
+
+    #[test]
+    fn serve_refuses_a_new_song_at_an_orphaned_journal_without_touching_it() {
+        use daw_mcp::journal::{self, Change};
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("Source.overdaw.json");
+        let dst = dir.path().join("Abandoned.overdaw.json");
+        let id = "0123456789abcdef0123456789abcdef";
+        let mut p = HeadlessHost::empty_project();
+        p.journal_id = Some(id.into());
+        p.save_to_file(&src).unwrap();
+        p.save_to_file(&dst).unwrap();
+        let empty = journal::read(&dst, id).unwrap();
+        journal::update(
+            &dst,
+            &empty,
+            Change::Add("locked_part", "Old arrangement"),
+            false,
+        )
+        .unwrap();
+        std::fs::remove_file(&dst).unwrap();
+        let before = std::fs::read(journal::sidecar(&dst)).unwrap();
+        let original = std::fs::read(&src).unwrap();
+        assert!(open_session(&dst, Some(src.to_str().unwrap())).is_err());
+        assert!(!dst.exists());
+        assert!(open_session(&dst, None).is_err());
+        assert!(!dst.exists());
+        assert_eq!(std::fs::read(journal::sidecar(&dst)).unwrap(), before);
+        assert_eq!(std::fs::read(&src).unwrap(), original);
     }
 
     #[test]

@@ -73,16 +73,28 @@ impl FileStamp {
 /// processes lock different inodes. The OS releases the lock on close/crash.
 /// External applications that do not take this lock are not serialized.
 pub fn lock_project_write(path: &Path) -> std::io::Result<std::fs::File> {
+    let file = project_write_lock_file(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
+/// Same cooperating write lock, without waiting on an in-flight save. Use
+/// for UI/MCP journal editing: the musician can retry after Save As finishes.
+pub fn try_lock_project_write(path: &Path) -> std::io::Result<std::fs::File> {
+    let file = project_write_lock_file(path)?;
+    file.try_lock().map_err(std::io::Error::other)?;
+    Ok(file)
+}
+
+fn project_write_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
     let mut lock_name = path.as_os_str().to_owned();
     lock_name.push(".write.lock");
-    let file = std::fs::OpenOptions::new()
+    std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(lock_name)?;
-    file.lock()?;
-    Ok(file)
+        .open(lock_name)
 }
 
 /// What a save does with a file that is already at the destination.
