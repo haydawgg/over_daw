@@ -66,24 +66,36 @@ impl FileStamp {
     }
 }
 
+/// A scoped cooperating write transaction. Explicitly unlock even on early
+/// return or unwind: merely closing one Unix descriptor can leave its flock
+/// held by a retained duplicate (for example a concurrent fork before exec).
+#[derive(Debug)]
+pub struct ProjectWriteGuard(std::fs::File);
+
+impl Drop for ProjectWriteGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// Lock all cooperating OverDAW writers for this destination through the
 /// conflict check, companion preparation, atomic publication and new stamp.
 /// Lock a stable sidecar, not the song inode that atomic replacement changes.
 /// Its empty file is intentionally retained; unlinking it could let two
 /// processes lock different inodes. The OS releases the lock on close/crash.
 /// External applications that do not take this lock are not serialized.
-pub fn lock_project_write(path: &Path) -> std::io::Result<std::fs::File> {
+pub fn lock_project_write(path: &Path) -> std::io::Result<ProjectWriteGuard> {
     let file = project_write_lock_file(path)?;
     file.lock()?;
-    Ok(file)
+    Ok(ProjectWriteGuard(file))
 }
 
 /// Same cooperating write lock, without waiting on an in-flight save. Use
 /// for UI/MCP journal editing: the musician can retry after Save As finishes.
-pub fn try_lock_project_write(path: &Path) -> std::io::Result<std::fs::File> {
+pub fn try_lock_project_write(path: &Path) -> std::io::Result<ProjectWriteGuard> {
     let file = project_write_lock_file(path)?;
     file.try_lock().map_err(std::io::Error::other)?;
-    Ok(file)
+    Ok(ProjectWriteGuard(file))
 }
 
 fn project_write_lock_file(path: &Path) -> std::io::Result<std::fs::File> {

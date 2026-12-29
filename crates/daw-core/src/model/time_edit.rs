@@ -929,7 +929,13 @@ impl Project {
         // original tempo/meter.
         let start_bpm = tempo.bpm_at_tick(start_tick);
         let end_bpm = tempo.bpm_at_tick(end_tick - 1);
-        if (start_bpm - self.tempo_map().bpm_at_tick(dest_tick)).abs() > f64::EPSILON
+        // Tick zero is represented by the transport's base settings, not
+        // an entry in either map (normalization discards zero-tick points).
+        // Prepending a section must therefore replace those base settings;
+        // the captured destination tempo/meter is restored after the copy.
+        if dest_tick == 0 {
+            self.transport.bpm = start_bpm;
+        } else if (start_bpm - self.tempo_map().bpm_at_tick(dest_tick)).abs() > f64::EPSILON
             || (start_bpm - end_bpm).abs() > f64::EPSILON
         {
             self.tempo_points.push(TempoPoint {
@@ -945,7 +951,9 @@ impl Project {
         }
         let start_meter = meter.at(start_tick);
         let end_meter = meter.at(end_tick - 1);
-        if start_meter != self.signature_map().at(dest_tick) || start_meter != end_meter {
+        if dest_tick == 0 {
+            self.transport.time_signature = start_meter;
+        } else if start_meter != self.signature_map().at(dest_tick) || start_meter != end_meter {
             self.signature_points.push(crate::SignaturePoint {
                 tick: dest_tick,
                 signature: start_meter,

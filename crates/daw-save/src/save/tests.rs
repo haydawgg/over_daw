@@ -172,3 +172,25 @@ fn known_save_rechecks_contents_when_size_and_timestamp_match() {
     assert!(out.result.is_err() && out.changed_on_disk);
     assert_eq!(Project::load_from_file(&path).unwrap().name, "Bravo");
 }
+
+#[cfg(unix)]
+#[test]
+fn ending_a_project_transaction_releases_lock_even_with_retained_descriptor() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Song.overdaw.json");
+    // An inherited Unix descriptor can keep the same open file description
+    // alive (for example a concurrent plugin-host launch between fork and
+    // exec). Model that lifetime deterministically, without starting a process.
+    let save = lock_project_write(&path).unwrap();
+    let child = save.0.try_clone().unwrap();
+    assert!(try_lock_project_write(&path).is_err());
+    drop(save);
+    let after = try_lock_project_write(&path).expect("finished transaction must unlock explicitly");
+    assert!(
+        try_lock_project_write(&path).is_err(),
+        "the new transaction still excludes other writers"
+    );
+    drop(after);
+    drop(child);
+    assert!(try_lock_project_write(&path).is_ok());
+}

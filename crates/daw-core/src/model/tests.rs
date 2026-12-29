@@ -7647,3 +7647,128 @@ fn constant_lane_anchors_only_when_the_cut_would_remove_every_point() {
     assert_eq!(view.pan_automation.value_at(0), Some(-0.4));
     assert_eq!(view.pan_automation.value_at(3840), Some(-0.4));
 }
+
+#[test]
+fn copying_section_to_song_start_preserves_its_explicit_tempo_meter_and_audio_window() {
+    let mut p = Project::demo_4bar();
+    p.transport.bpm = 120.;
+    let four = TimeSignature {
+        numerator: 4,
+        denominator: 4,
+    };
+    let three = TimeSignature {
+        numerator: 3,
+        denominator: 4,
+    };
+    p.transport.time_signature = four;
+    p.tempo_points = vec![
+        TempoPoint {
+            tick: 3840,
+            bpm: 90.,
+        },
+        TempoPoint {
+            tick: 6720,
+            bpm: 150.,
+        },
+    ];
+    p.signature_points = vec![
+        crate::SignaturePoint {
+            tick: 3840,
+            signature: three,
+        },
+        crate::SignaturePoint {
+            tick: 6720,
+            signature: four,
+        },
+    ];
+    p.markers.clear();
+    p.add_section(0, "Opening");
+    let bridge = p.add_section(3840, "Bridge");
+    p.add_section(6720, "Return");
+    let track = p.tracks[0].id;
+    let audio = p
+        .add_audio_clip(track, "Printed phrase", "original.wav", 3840, 2304)
+        .unwrap();
+    p.audio_clip_mut(track, audio).unwrap().source_window_secs = Some(1.6);
+    let before = p.clone();
+    let copy_id = p.copy_section_to(bridge, 0).unwrap();
+    assert_ne!(copy_id, bridge);
+    assert_eq!(p.transport.bpm, 90.);
+    assert_eq!(p.transport.time_signature, three);
+    let tempo = p.tempo_map();
+    let meter = p.signature_map();
+    assert_eq!(meter.bar_tick(1), 2880);
+    let clip = p
+        .track(track)
+        .unwrap()
+        .audio_clips
+        .iter()
+        .find(|c| c.start_tick == 0)
+        .unwrap();
+    assert!((tempo.tick_to_seconds(clip.end_tick()) - 1.6).abs() < 1e-9);
+    assert!((clip.source_duration_secs(&tempo) - 1.6).abs() < 1e-9);
+    for tick in [0, 959, 2880, 3839, 3840, 6719, 6720, 10000] {
+        assert_eq!(
+            tempo.bpm_at_tick(tick + 2880),
+            before.tempo_map().bpm_at_tick(tick)
+        );
+        assert_eq!(meter.at(tick + 2880), before.signature_map().at(tick));
+    }
+    assert_eq!(p.section(copy_id).unwrap().end_tick, 2880);
+    assert_eq!(p.section(bridge).unwrap().start_tick, 6720);
+}
+
+#[test]
+fn copying_section_to_song_start_preserves_inherited_tempo_meter_and_internal_changes() {
+    let mut p = Project::demo_4bar();
+    let three = TimeSignature {
+        numerator: 3,
+        denominator: 4,
+    };
+    let four = TimeSignature {
+        numerator: 4,
+        denominator: 4,
+    };
+    p.transport.bpm = 100.;
+    p.transport.time_signature = three;
+    p.tempo_points = vec![
+        TempoPoint {
+            tick: 2880,
+            bpm: 150.,
+        },
+        TempoPoint {
+            tick: 8640,
+            bpm: 120.,
+        },
+    ];
+    p.signature_points = vec![crate::SignaturePoint {
+        tick: 2880,
+        signature: four,
+    }];
+    p.markers.clear();
+    p.add_section(0, "Opening");
+    let bridge = p.add_section(6720, "Bridge");
+    p.add_section(10560, "Return");
+    let track = p.tracks[0].id;
+    let audio = p
+        .add_audio_clip(track, "Printed phrase", "original.wav", 6720, 3072)
+        .unwrap();
+    p.audio_clip_mut(track, audio).unwrap().source_window_secs = Some(1.4);
+    let before = p.clone();
+    p.copy_section_to(bridge, 0).unwrap();
+    assert_eq!(p.transport.bpm, 150.);
+    assert_eq!(p.transport.time_signature, four);
+    let tempo = p.tempo_map();
+    let meter = p.signature_map();
+    assert_eq!(tempo.bpm_at_tick(1919), 150.);
+    assert_eq!(tempo.bpm_at_tick(1920), 120.);
+    assert_eq!(meter.bar_tick(1), 3840);
+    assert!((tempo.tick_to_seconds(3072) - 1.4).abs() < 1e-9);
+    for tick in [0, 2879, 2880, 6719, 6720, 8639, 8640, 10560] {
+        assert_eq!(
+            tempo.bpm_at_tick(tick + 3840),
+            before.tempo_map().bpm_at_tick(tick)
+        );
+        assert_eq!(meter.at(tick + 3840), before.signature_map().at(tick));
+    }
+}
