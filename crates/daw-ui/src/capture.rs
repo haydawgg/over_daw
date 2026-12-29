@@ -86,6 +86,8 @@ pub(crate) enum Scenario {
     /// the strip below, and the library's instruments (one starred, one
     /// recent) docked beside it; the inspector's Instrument tab links there.
     DevicesUnder,
+    /// The piano roll with its Shape row open.
+    Shape,
 }
 
 pub(crate) struct Capture {
@@ -138,6 +140,7 @@ impl Capture {
             Ok("tuner") => Scenario::Tuner,
             Ok("vocal-take") => Scenario::VocalTake,
             Ok("devices-under") => Scenario::DevicesUnder,
+            Ok("shape") => Scenario::Shape,
             _ => Scenario::Demo,
         };
         Some(Self {
@@ -659,6 +662,11 @@ impl DawApp {
                 self.samples.tab = crate::sample_browser::BrowserTab::Instruments;
                 self.samples.favorite_plugins = vec![daw_plugins::DRUMS_ID.to_owned()];
                 self.samples.recent_plugins = vec!["org.overdaw.fm-keys".to_owned()];
+            }
+            Scenario::Shape => {
+                self.bottom_tab = BottomTab::PianoRoll;
+                self.piano_roll.show_shape = true;
+                self.piano_roll.scale = Some((0, crate::piano_roll::ScaleKind::Major));
             }
             Scenario::Empty | Scenario::Start | Scenario::Demo => {}
         }
