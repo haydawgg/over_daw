@@ -1,25 +1,7 @@
 use super::*;
-use daw_core::steps::{Hit, PITCHES, Pattern, TICKS};
+use daw_core::steps::{Hit, Pattern, TICKS};
 use egui::{Rect, Sense, pos2, vec2};
 
-const LANES: [&str; 16] = [
-    "Kick",
-    "Snare",
-    "Closed hat",
-    "Open hat",
-    "Clap",
-    "Rim",
-    "Low tom",
-    "Crash",
-    "Ride",
-    "Floor tom",
-    "Low-mid tom",
-    "Mid tom",
-    "High-mid tom",
-    "High tom",
-    "Alt snare",
-    "Pedal hat",
-];
 #[derive(Clone, Copy)]
 pub(super) struct Cell {
     pub lane: u8,
@@ -215,13 +197,8 @@ impl DawApp {
                 let labels = instrument
                     .filter(|i| i.plugin_id == daw_plugins::DRUM_RACK_ID)
                     .map(|i| self.desk.pads.get(&i.state_blob));
-                let name = |index: usize| -> &str {
-                    labels
-                        .as_ref()
-                        .map(|l| l[(PITCHES[index] - 36) as usize].as_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(LANES[index])
-                };
+                let names = crate::step_editor::lane_names(labels);
+                let name = |index: usize| names[index].as_str();
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new(source).strong().color(PAPER));
                     caption(

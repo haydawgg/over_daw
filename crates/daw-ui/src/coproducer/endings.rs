@@ -258,7 +258,7 @@ impl DawApp {
                 egui::TextEdit::singleline(&mut view.tonic)
                     .hint_text("Auto")
                     .char_limit(2)
-                    .desired_width(48.),
+                    .desired_width(64.),
             );
             ui.add_enabled_ui(!view.tonic.trim().is_empty(), |ui| {
                 ui.selectable_value(&mut view.minor, false, "Major");
@@ -436,5 +436,36 @@ mod tests {
         assert!(ids(&app).is_empty());
         assert!(app.coproducer.trial.is_none());
         assert!(app.coproducer.audition.is_none());
+    }
+
+    #[test]
+    fn the_empty_key_box_shows_all_of_auto() {
+        let (mut app, _, _, _) = fixture();
+        app.coproducer.endings.tonic.clear();
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        for width in [260., 420.] {
+            let mut shapes = Vec::new();
+            for _ in 0..3 {
+                let raw = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 600.),
+                    )),
+                    ..Default::default()
+                };
+                let mut out = ctx.run_ui(raw, |ui| app.draw_endings(ui));
+                out.textures_delta.clear();
+                shapes = out.shapes;
+            }
+            let hint = shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == "Auto" => Some(&t.galley),
+                    _ => None,
+                })
+                .expect("Key hint");
+            assert!(!hint.elided, "cut off at {width} wide");
+        }
     }
 }

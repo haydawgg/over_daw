@@ -123,6 +123,22 @@ fn per_page(p: &Pattern, lane: u8) -> u8 {
 }
 
 /// The step on `to`'s grid that starts closest before `step` on `from`'s grid.
+/// What the step lanes are called, here and in Patterns: a Drum Rack's own
+/// pad names, otherwise the piano roll's drum names.
+pub(super) fn lane_names(pads: Option<&[String; 16]>) -> [String; 16] {
+    PITCHES.map(|pitch| match pads {
+        Some(pads) => {
+            let pad = usize::from(pitch - 36);
+            if pads[pad].is_empty() {
+                format!("Pad {}", pad + 1)
+            } else {
+                pads[pad].clone()
+            }
+        }
+        None => piano_roll::drum_pad_name(pitch).to_owned(),
+    })
+}
+
 fn regrid_step(p: &Pattern, from: u8, to: u8, step: u8) -> u8 {
     let tick = u64::from(step) * p.grid(from).ticks();
     let moved = (tick / p.grid(to).ticks()).min(u64::from(p.lane_steps(to).saturating_sub(1)));
@@ -262,21 +278,8 @@ impl DawApp {
             .clap_instrument
             .as_ref()
             .filter(|c| c.plugin_id == daw_plugins::DRUM_RACK_ID)
-            .map(|c| daw_engine::sample_refs::pad_metas(&c.state_blob));
-        let labels = PITCHES.map(|pitch| {
-            if let Some(pads) = &names {
-                let i = (pitch - 36) as usize;
-                if !pads[i].name.is_empty() {
-                    return pads[i].name.clone();
-                }
-                return format!("Pad {}", i + 1);
-            }
-            if pitch == 44 {
-                "Pedal Hat".into()
-            } else {
-                piano_roll::drum_pad_name(pitch).to_owned()
-            }
-        });
+            .map(|c| daw_engine::sample_refs::pad_metas(&c.state_blob).map(|p| p.name));
+        let labels = lane_names(names.as_ref());
         if view.verified.as_ref() != Some(clip) {
             view.verified = Some(clip.clone());
         }
