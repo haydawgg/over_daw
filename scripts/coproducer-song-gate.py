@@ -118,7 +118,7 @@ def build_song(call, score):
 
 def render(call, path):
     call("beat_report", {"start": "1.1.1", "bars": 8})
-    result = call("bounce_and_analyze", {"range": "song", "output_path": str(path),
+    result = call("bounce_and_analyze", {"range": "song", "output_path": path.name,
                   "format": "pcm16", "sample_rate": 48000, "tail_secs": .25,
                   "analyze_tracks": False, "musical_review": False})
     check(not result.get("omissions"), f"incomplete export: {result.get('omissions')}")
