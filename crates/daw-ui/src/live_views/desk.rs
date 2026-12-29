@@ -234,6 +234,8 @@ impl DawApp {
             {
                 self.cancel_live_launch("Cue cancelled");
             }
+            // The digit keys outlast the rest of the hint in a narrow bar.
+            let mut shorter = "";
             let (text, color) = if !self.live_views.notice.is_empty() {
                 (self.live_views.notice.clone(), DESK)
             } else if project_loop.enabled {
@@ -247,6 +249,11 @@ impl DawApp {
                     DESK,
                 )
             } else {
+                shorter = if self.layout.panes == crate::app_state::Panes::Timeline {
+                    "1–9 launch"
+                } else {
+                    "1–9 on hover"
+                };
                 let hint = if self.layout.panes == crate::app_state::Panes::Timeline {
                     "1–9 launch sections 1–9"
                 } else {
@@ -272,9 +279,14 @@ impl DawApp {
                     self.timeline.cue_panel_open = false;
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(
-                        egui::Label::new(RichText::new(text).size(12.0).color(color)).truncate(),
+                    let shown = cue_hint(ui, &text, shorter);
+                    let cut = shown != text;
+                    let label = ui.add(
+                        egui::Label::new(RichText::new(shown).size(12.0).color(color)).truncate(),
                     );
+                    if cut {
+                        label.on_hover_text(&text);
+                    }
                 });
             });
         });
@@ -446,7 +458,7 @@ impl DawApp {
             let rows = if sections.len() <= columns { 1. } else { 2. };
             vec2(width, (pads_h / rows - 5.).clamp(45., 98.))
         } else {
-            vec2(112., 40.)
+            vec2(148., 40.)
         };
         egui::ScrollArea::vertical()
             .id_salt("cue_stack")
@@ -467,9 +479,9 @@ impl DawApp {
                             .is_some_and(|q| q.marker == s.marker_id);
                         let active = current.is_some_and(|c| c.marker_id == s.marker_id);
                         let state = if queued {
-                            "  ·  NEXT"
+                            "NEXT"
                         } else if active {
-                            "  ·  NOW"
+                            "NOW"
                         } else {
                             ""
                         };
@@ -477,10 +489,14 @@ impl DawApp {
                             || (project_loop.start_tick..project_loop.end_tick)
                                 .contains(&s.start_tick);
                         let span = crate::timeline::bar_span(&meter, s);
-                        let title = format!("{}  {}{}", i + 1, s.name, state);
+                        let title = format!("{}  {}", i + 1, s.name);
                         let unit = if span.contains('–') { "bars" } else { "bar" };
                         let position = format!("{unit} {span}");
-                        let label = format!("{title}\n{position}");
+                        let label = if state.is_empty() {
+                            format!("{title}\n{position}")
+                        } else {
+                            format!("{title}  ·  {state}\n{position}")
+                        };
                         let shortcut = i < digit_keys.len();
                         let text_width = pad_size.x
                             - if shortcut {
@@ -488,13 +504,21 @@ impl DawApp {
                             } else {
                                 2. * ui.spacing().button_padding.x + 6.
                             };
-                        let title = if shortcut {
-                            format!("{}{state}", s.name)
-                        } else {
-                            title
-                        };
-                        let line = |text| {
+                        let title = if shortcut { s.name.clone() } else { title };
+                        let line = |text: &str| {
                             theme::fit_label(ui, text, theme::typography::body(), text_width)
+                        };
+                        // The state leads the second line, so neither a long
+                        // name nor a long bar range can cut it off.
+                        let position = if state.is_empty() {
+                            position
+                        } else {
+                            let full = format!("{state} · {position}");
+                            if line(&full) == full {
+                                full
+                            } else {
+                                format!("{state} · {span}")
+                            }
                         };
                         let display = format!("{}\n{}", line(&title), line(&position));
                         let pad = ui
@@ -570,6 +594,28 @@ impl DawApp {
             self.choose_cue(s);
         }
     }
+}
+
+/// The longest form of the cue hint that fits: all of it, its last part (the
+/// digit keys), then `shorter`. Notices have no `shorter` and stay whole.
+fn cue_hint(ui: &egui::Ui, text: &str, shorter: &str) -> String {
+    if shorter.is_empty() {
+        return text.to_owned();
+    }
+    let width = ui.available_width();
+    let fits = |s: &str| {
+        ui.painter()
+            .layout_no_wrap(s.to_owned(), FontId::proportional(12.), MUTED)
+            .size()
+            .x
+            <= width
+    };
+    let keys = text.rsplit(" · ").next().unwrap_or(text);
+    [text, keys]
+        .into_iter()
+        .find(|s| fits(s))
+        .unwrap_or(shorter)
+        .to_owned()
 }
 
 fn bar_clock(

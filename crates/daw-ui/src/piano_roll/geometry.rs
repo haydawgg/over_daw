@@ -35,6 +35,10 @@ pub(super) fn x_to_tick(grid_left: f32, x: f32, px_per_tick: f32) -> u64 {
     ((x - grid_left).max(0.0) / px_per_tick.max(f32::MIN_POSITIVE)).round() as u64
 }
 
+/// Thinnest a note is drawn. Framing a wide pitch range in a short pane can
+/// make rows thinner than this; notes then overlap rows but stay visible.
+pub(super) const MIN_NOTE_HEIGHT: f32 = 3.0;
+
 pub(super) fn note_rect(
     note: &MidiNote,
     grid_rect: egui::Rect,
@@ -45,10 +49,13 @@ pub(super) fn note_rect(
     let x0 = grid_rect.left() + (note.start_tick as f32) * px_per_tick;
     let w = ((note.duration_ticks as f32) * px_per_tick).max(6.0);
     let y0 = pitch_to_y(grid_rect.top(), note.pitch, row_height, visible);
-    egui::Rect::from_min_max(
-        egui::pos2(x0, y0 + 1.0),
-        egui::pos2(x0 + w, y0 + (row_height - 1.0).max(row_height * 0.8)),
-    )
+    let (mut top, mut bottom) = (y0 + 1.0, y0 + (row_height - 1.0).max(row_height * 0.8));
+    if bottom - top < MIN_NOTE_HEIGHT {
+        let middle = y0 + row_height * 0.5;
+        top = middle - MIN_NOTE_HEIGHT * 0.5;
+        bottom = middle + MIN_NOTE_HEIGHT * 0.5;
+    }
+    egui::Rect::from_min_max(egui::pos2(x0, top), egui::pos2(x0 + w, bottom))
 }
 
 pub(super) fn find_note_hit<'a>(

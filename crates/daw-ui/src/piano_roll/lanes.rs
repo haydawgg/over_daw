@@ -442,6 +442,15 @@ impl PianoRollView {
                 if x < vel_rect.left() - 8.0 || x > vel_rect.right() + 8.0 {
                     continue;
                 }
+                // A stem on the first beat may reach over the label, so its
+                // handle shows whole; one scrolled off the edge may not.
+                let stem = if x >= vel_rect.left() - 0.5 {
+                    let mut reach = vel_rect;
+                    reach.min.x -= 4.0;
+                    ui.painter_at(reach)
+                } else {
+                    vp.clone()
+                };
                 let norm = f32::from(note.velocity.clamp(1, 127)) / 127.0;
                 let top_y = vel_rect.bottom() - 4.0 - norm * (vel_rect.height() - 10.0);
                 let selected = self.selected_notes.contains(&note.id);
@@ -454,11 +463,11 @@ impl PianoRollView {
                     accent
                 };
 
-                vp.line_segment(
+                stem.line_segment(
                     [egui::pos2(x, vel_rect.bottom() - 2.0), egui::pos2(x, top_y)],
                     egui::Stroke::new(2.0, color),
                 );
-                vp.circle_filled(egui::pos2(x, top_y), 3.5, color);
+                stem.circle_filled(egui::pos2(x, top_y), 3.5, color);
             }
         }
         if self.review.clip == Some((track_id, clip_id)) {

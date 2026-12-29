@@ -2622,3 +2622,88 @@ fn fit_includes_late_seeks_even_with_more_beats_than_screen_points() {
         assert!((e.view.pixels_per_beat - fitted).abs() < 1e-5);
     }
 }
+
+#[test]
+fn thin_rows_still_draw_notes_you_can_see() {
+    let mut editor = Editor::new();
+    editor
+        .project
+        .add_note(editor.track, editor.clip, 100, 100, 0, 240)
+        .unwrap();
+    let clip = editor.project.clip(editor.track, editor.clip).unwrap();
+    let note = clip.notes.iter().find(|n| n.pitch == 100).unwrap();
+    let grid = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 400.));
+    let visible: Vec<u8> = (0..=127).rev().collect();
+    for row in [1.8_f32, 2.7, 4., 5., 9., 15.] {
+        let rect = note_rect(note, grid, 0.1, row, &visible);
+        assert!(
+            rect.height() >= MIN_NOTE_HEIGHT - 0.01,
+            "row {row}: {rect:?}"
+        );
+        let middle = (27. + 0.5) * row;
+        assert!(rect.y_range().contains(middle), "row {row}: {rect:?}");
+    }
+    // Ordinary rows keep their one-point gaps.
+    let rect = note_rect(note, grid, 0.1, 15., &visible);
+    assert_eq!(
+        (rect.top(), rect.bottom()),
+        (27. * 15. + 1., 28. * 15. - 1.)
+    );
+}
+
+#[test]
+fn a_hit_on_the_first_beat_shows_whole_with_its_velocity_handle() {
+    let (mut app, ctx, track, clip) = drum_paint_app();
+    app.project.add_note(track, clip, 36, 100, 0, 240).unwrap();
+    for _ in 0..3 {
+        drum_frame(&mut app, &ctx, track, clip, vec![]);
+    }
+    let mut frame = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(850.0, 460.0),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            app.piano_roll.ui(
+                ui,
+                &mut app.project,
+                Some(track),
+                Some(clip),
+                &mut app.focus.editor,
+                0,
+                None,
+            );
+        },
+    );
+    frame.textures_delta.clear();
+    let at = kick_pos(&app, 0.);
+    // The painted part of every matching shape, after clipping.
+    let seen = |want: &dyn Fn(&egui::Shape) -> bool| {
+        frame
+            .shapes
+            .iter()
+            .filter(|s| want(&s.shape))
+            .map(|s| s.shape.visual_bounding_rect().intersect(s.clip_rect))
+            .filter(|r| r.is_positive())
+            .fold(egui::Rect::NOTHING, |a, r| a.union(r))
+    };
+    let hit = seen(&|s| {
+        matches!(s, egui::Shape::Path(p) if p.closed
+            && p.points.len() == 4
+            && (p.visual_bounding_rect().center() - at).length() < 2.)
+    });
+    assert!(
+        hit.left() <= at.x - 7. && hit.right() >= at.x + 7.,
+        "{hit:?} at {at:?}"
+    );
+    let handle = seen(
+        &|s| matches!(s, egui::Shape::Circle(c) if (c.center.x - at.x).abs() < 0.5 && c.center.y > at.y),
+    );
+    assert!(
+        handle.left() <= at.x - 3.4 && handle.right() >= at.x + 3.4,
+        "{handle:?} at {at:?}"
+    );
+}
