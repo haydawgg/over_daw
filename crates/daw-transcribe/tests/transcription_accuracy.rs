@@ -348,7 +348,7 @@ fn register_strum_and_close_intervals() {
 }
 
 #[test]
-#[cfg(not(feature = "onnx"))]
+#[cfg(not(feature = "neural"))]
 fn mixed_song_import_preserves_isolated_review_sources() {
     use daw_transcribe::{AudioSource, TranscriptionMode};
     let dir = tempfile::tempdir().unwrap();
@@ -701,7 +701,7 @@ fn import_file(
         "{} / {} {:?}",
         result.separator_label, result.transcriber_label, result.warnings
     );
-    if cfg!(feature = "onnx") {
+    if cfg!(feature = "neural") {
         assert!(
             !result.transcriber_label.contains("fallback")
                 && !result.transcriber_label.contains("DSP")
@@ -711,7 +711,10 @@ fn import_file(
             assert!(result.transcriber_label.contains("Basic Pitch"));
         }
         if mode.direct_kind().is_none() {
-            assert!(result.separator_label.starts_with("HTDemucs"));
+            assert_eq!(
+                result.separator_label.starts_with("HTDemucs"),
+                cfg!(feature = "onnx")
+            );
         }
     } else if mode.direct_kind() == Some(StemKind::Drums) {
         assert!(result.transcriber_label.contains("DSP drums"));
@@ -739,7 +742,7 @@ fn write_wav(path: &std::path::Path, audio: &AudioBuffer) {
 }
 
 #[test]
-#[cfg_attr(feature = "onnx", ignore = "requires Basic Pitch weights")]
+#[cfg_attr(feature = "neural", ignore = "requires Basic Pitch weights")]
 fn isolated_file_import() {
     use daw_transcribe::{AudioSource, TranscriptionMode};
     let dir = tempfile::tempdir().unwrap();

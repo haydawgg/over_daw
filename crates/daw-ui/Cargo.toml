@@ -33,7 +33,11 @@ default = []
 youtube = []
 # Audio-to-MIDI ML backends: ONNX Runtime inference (HTDemucs + Basic Pitch)
 # instead of the built-in DSP fallbacks. `cuda` adds the CUDA EP first.
-onnx = ["daw-transcribe/onnx"]
+onnx = ["neural", "daw-transcribe/onnx"]
+# Only the small models, without stem separation or noncommercial weights.
+neural = ["daw-transcribe/neural"]
+# `neural` as the installers ship it; needs the files scripts/package.py adds.
+bundled-neural = ["neural", "daw-transcribe/bundled-neural"]
 cuda = ["daw-transcribe/cuda", "onnx"]
 directml = ["daw-transcribe/directml", "onnx"]
 coreml = ["daw-transcribe/coreml", "onnx"]

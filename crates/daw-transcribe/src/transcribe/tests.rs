@@ -532,7 +532,7 @@ fn spectral_transcriber_finds_sine_melody_pitches() {
 
 /// Windowing math must match upstream exactly; the old shared 512 hop
 /// stretched every note roughly 2x and duplicated window strips.
-#[cfg(feature = "onnx")]
+#[cfg(feature = "neural")]
 #[test]
 fn basic_pitch_window_constants_match_upstream() {
     use super::basic_pitch_impl::{HOP_SAMPLES, OVERLAP_SAMPLES, WINDOW_SAMPLES};
@@ -545,7 +545,7 @@ fn basic_pitch_window_constants_match_upstream() {
 /// Live-inference smoke test against the real Basic Pitch model
 /// (downloaded + checksum-verified into the cache dir on first run).
 /// Ignored by default because it needs the model/network once.
-#[cfg(feature = "onnx")]
+#[cfg(feature = "neural")]
 #[test]
 #[ignore = "requires the Basic Pitch ONNX model (downloaded on first use)"]
 fn basic_pitch_onnx_smoke_transcribes_a_tone() {
