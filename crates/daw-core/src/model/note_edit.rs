@@ -31,6 +31,23 @@ fn move_with_pressure(clip: &mut Clip, id: u64, start: u64, pitch: u8, track_cha
     n.pitch = pitch;
 }
 
+/// Whether an implicit timing correction keeps all currently audible note
+/// gates and does not reveal previously hidden attacks in a cropped repeat.
+fn quantize_preserves_occurrences(note: &MidiNote, target: u64, end: u64, tail: u64) -> bool {
+    if note.start_tick == target || note.start_tick >= end || target >= end {
+        return false;
+    }
+    if tail > 0 && tail < end && note.start_tick >= tail && target < tail {
+        return false;
+    }
+    [end, tail].into_iter().all(|boundary| {
+        let audible = boundary
+            .saturating_sub(note.start_tick)
+            .min(note.duration_ticks.max(1));
+        boundary.saturating_sub(target) >= audible
+    })
+}
+
 impl Project {
     /// Indices of notes targeted by a transform (`note_ids` empty = all).
     fn targeted_indices(clip: &Clip, note_ids: &[u64]) -> Vec<usize> {
@@ -465,23 +482,60 @@ impl Project {
         let Some(note) = clip.notes.iter_mut().find(|n| n.id == note_id) else {
             return false;
         };
-        if note.start_tick == target || note.start_tick >= end || target >= end {
+        if !quantize_preserves_occurrences(note, target, end, tail) {
             return false;
-        };
-        if tail > 0 && tail < end && note.start_tick >= tail && target < tail {
-            return false;
-        }
-        for boundary in [end, tail] {
-            let audible = boundary
-                .saturating_sub(note.start_tick)
-                .min(note.duration_ticks.max(1));
-            if boundary.saturating_sub(target) < audible {
-                return false;
-            }
         }
         let pitch = note.pitch;
         move_with_pressure(clip, note_id, target, pitch, track_channel);
         true
+    }
+
+    /// Apply a set of implicit timing corrections, each note ID at most once,
+    /// with the same gate protection and key-pressure ownership as a single
+    /// quantize operation. Plain MIDI clips take a single linear pass rather
+    /// than repeatedly searching the entire note list.
+    pub fn quantize_notes_to(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        targets: &[(u64, u64)],
+    ) -> usize {
+        if targets.is_empty() {
+            return 0;
+        }
+        let Some(clip) = self.clip(track_id, clip_id) else {
+            return 0;
+        };
+        if clip
+            .control_events
+            .iter()
+            .any(|point| matches!(point.kind, MidiControlKind::PolyPressure(_)))
+        {
+            return targets
+                .iter()
+                .filter(|&&(id, tick)| self.quantize_note_to(track_id, clip_id, id, tick))
+                .count();
+        }
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return 0;
+        };
+        let end = clip.editable_midi_ticks();
+        let tail = if clip.looped {
+            clip.length_ticks % clip.loop_cycle_ticks()
+        } else {
+            0
+        };
+        let targets: std::collections::HashMap<_, _> = targets.iter().copied().collect();
+        let mut moved = 0;
+        for note in &mut clip.notes {
+            if let Some(&target) = targets.get(&note.id)
+                && quantize_preserves_occurrences(note, target, end, tail)
+            {
+                note.start_tick = target;
+                moved += 1;
+            }
+        }
+        moved
     }
 
     /// Resizes a note's `duration_ticks` (clamped `>= 1`). Returns `true` if changed.

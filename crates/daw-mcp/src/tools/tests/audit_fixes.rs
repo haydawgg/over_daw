@@ -175,3 +175,101 @@ fn bounce_rejects_unsupported_rates_and_reports_a_capped_tail() {
     );
     assert!(report["render"]["tail_secs_requested"].is_null());
 }
+
+#[test]
+fn groove_transfers_note_owned_pressure_and_leaves_stationary_expression() {
+    let mut h = TestHost::default();
+    let t = h.project.add_track("Performed keys").unwrap();
+    let c = h.project.add_clip(t, "Reed", 0, 3840).unwrap();
+    let selected = h.project.add_note(t, c, 62, 96, 480, 480).unwrap();
+    h.project.add_note(t, c, 67, 91, 1500, 540).unwrap();
+    use daw_core::model::MidiControlKind;
+    h.project
+        .add_control_point(t, c, MidiControlKind::PolyPressure(62), 510, 120)
+        .unwrap();
+    h.project
+        .add_control_point(t, c, MidiControlKind::PolyPressure(62), 780, 45)
+        .unwrap();
+    h.project
+        .add_control_point(t, c, MidiControlKind::PolyPressure(67), 1620, 110)
+        .unwrap();
+    let source = h.project.add_track("Groove").unwrap();
+    let sc = h
+        .project
+        .add_clip(source, "Recorded kick", 0, 3840)
+        .unwrap();
+    h.project.add_note(source, sc, 36, 103, 600, 90).unwrap();
+    let before = h.project.clone();
+    let r = call(
+        &mut h,
+        "apply_groove",
+        json!({"track":t,"clip_id":c,"source_track":source,"source_clip":sc,"source_pitch":36,"window_ticks":150,"note_ids":[selected]}),
+    );
+    assert_eq!(r["moved"], 1);
+    let clip = h.project.clip(t, c).unwrap();
+    assert_eq!(
+        clip.notes.iter().map(|n| n.start_tick).collect::<Vec<_>>(),
+        [600, 1500]
+    );
+    assert_eq!(
+        clip.control_events
+            .iter()
+            .map(|p| (p.tick, p.kind, p.value))
+            .collect::<Vec<_>>(),
+        [
+            (630, MidiControlKind::PolyPressure(62), 120),
+            (900, MidiControlKind::PolyPressure(62), 45),
+            (1620, MidiControlKind::PolyPressure(67), 110),
+        ]
+    );
+    call(&mut h, "undo", json!({}));
+    assert_eq!(h.project, before);
+}
+
+#[test]
+fn groove_holds_a_cropped_repeat_pickup_and_does_not_expose_hidden_attack() {
+    let mut h = TestHost::default();
+    let t = h.project.add_track("Looped keys").unwrap();
+    let c = h.project.add_clip(t, "Cropped pickup", 0, 3840).unwrap();
+    for (pitch, start, duration) in [(73, 420, 240), (76, 1800, 120), (69, 2000, 90)] {
+        h.project
+            .add_note(t, c, pitch, 100, start, duration)
+            .unwrap();
+    }
+    h.project.set_clip_looped(t, c, true);
+    h.project.resize_clip(t, c, 5730);
+    let source = h.project.add_track("Groove").unwrap();
+    let sc = h
+        .project
+        .add_clip(source, "Recorded kick", 0, 3840)
+        .unwrap();
+    for tick in [480, 1880] {
+        h.project.add_note(source, sc, 36, 103, tick, 90).unwrap();
+    }
+    let before = h.project.clone();
+    let r = call(
+        &mut h,
+        "apply_groove",
+        json!({"track":t,"clip_id":c,"source_track":source,"source_clip":sc,"source_pitch":36,"window_ticks":150}),
+    );
+    assert_eq!(r["moved"], 1);
+    assert_eq!(r["held_at_clip_end"], 2);
+    let clip = h.project.clip(t, c).unwrap();
+    assert_eq!(
+        clip.notes.iter().map(|n| n.start_tick).collect::<Vec<_>>(),
+        [480, 1800, 2000]
+    );
+    assert!(
+        clip.effective_note_occurrences()
+            .iter()
+            .any(|(n, t, d)| n.pitch == 76 && *t == 5640 && *d == 5730)
+    );
+    assert!(
+        !clip
+            .effective_note_occurrences()
+            .iter()
+            .any(|(n, t, _)| n.pitch == 69 && *t >= 3840)
+    );
+    call(&mut h, "undo", json!({}));
+    assert_eq!(h.project, before);
+}

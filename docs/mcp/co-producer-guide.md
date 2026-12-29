@@ -488,6 +488,10 @@ Swing on `1/8`, `1/16` and `1/32` subdivisions restarts at each barline (includi
 odd or shortened bars); triplets stay straight. The explicit fixed `1/1` and
 `1/4` grids retain their absolute note-value behavior. The result reports
 `effective_swing` so an agent can tell whether the supplied swing was applied.
+`apply_groove` aligns selected notes to a source performance's nearest attacks,
+carrying exclusive note-owned key pressure with each note. A move that clips an
+audible gate or exposes a hidden attack in a cropped repeat stays put and is
+counted in `held_at_clip_end`; valid earlier notes can still align.
 `bounce_and_analyze` writes a new audio file and measures it. It isn't needed
 to inspect the song or list its devices, but run it on every finished beat:
 it carries the `beat_report` of the version it rendered, and its `loudness`

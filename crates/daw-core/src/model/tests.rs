@@ -7772,3 +7772,34 @@ fn copying_section_to_song_start_preserves_inherited_tempo_meter_and_internal_ch
         assert_eq!(meter.at(tick + 3840), before.signature_map().at(tick));
     }
 }
+
+#[test]
+fn batched_implicit_timing_uses_the_same_note_and_repeat_protection_as_single_moves() {
+    for expressive in [false, true] {
+        let mut p = Project::demo_4bar();
+        let t = p.add_track("Performed repeat").unwrap();
+        let c = p.add_clip(t, "Loop", 0, 3840).unwrap();
+        let a = p.add_note(t, c, 73, 89, 420, 240).unwrap();
+        let b = p.add_note(t, c, 76, 104, 1800, 120).unwrap();
+        let hidden = p.add_note(t, c, 69, 107, 2000, 90).unwrap();
+        let earlier = p.add_note(t, c, 62, 80, 960, 120).unwrap();
+        if expressive {
+            p.add_control_point(t, c, MidiControlKind::PolyPressure(73), 480, 96)
+                .unwrap();
+        } else {
+            p.add_control_point(t, c, MidiControlKind::ControlChange(1), 480, 96)
+                .unwrap();
+        }
+        p.set_clip_looped(t, c, true);
+        p.resize_clip(t, c, 5730);
+        let targets = [(a, 480), (b, 1880), (hidden, 1880), (earlier, 900)];
+        let mut single = p.clone();
+        let moved = targets
+            .iter()
+            .filter(|&&(id, tick)| single.quantize_note_to(t, c, id, tick))
+            .count();
+        assert_eq!(moved, 2);
+        assert_eq!(p.quantize_notes_to(t, c, &targets), moved);
+        assert_eq!(p, single);
+    }
+}

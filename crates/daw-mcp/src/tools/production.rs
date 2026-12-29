@@ -605,11 +605,11 @@ pub(super) fn groove(p: &mut Project, a: &Args, focus: &mut Focus) -> Result<Val
         return Err("No source notes matched".into());
     }
     anchors.sort_unstable();
-    let c = p.clip_mut(t, id).unwrap();
+    let c = p.clip(t, id).unwrap();
     let end = c.editable_midi_ticks();
-    let mut moved = 0;
+    let mut targets = Vec::new();
     let mut held_at_clip_end = 0;
-    for n in &mut c.notes {
+    for n in &c.notes {
         if !sel.is_empty() && sel.binary_search(&n.id).is_err() {
             continue;
         }
@@ -628,14 +628,21 @@ pub(super) fn groove(p: &mut Project, a: &Args, focus: &mut Focus) -> Result<Val
             continue;
         }
         if next.saturating_add(n.duration_ticks) <= end {
-            n.start_tick = next;
-            moved += 1;
+            targets.push((n.id, next));
         } else {
             held_at_clip_end += 1;
         }
     }
+    // Groove is an implicit timing correction like quantization. Preserve
+    // each audible repeat's gate and the selected note's exclusive pressure
+    // expression rather than modifying raw note starts behind the model.
+    let moved = p.quantize_notes_to(t, id, &targets);
+    held_at_clip_end += targets.len() - moved;
     if moved > 0 {
-        c.notes.sort_by_key(|n| (n.start_tick, n.pitch));
+        p.clip_mut(t, id)
+            .unwrap()
+            .notes
+            .sort_by_key(|n| (n.start_tick, n.pitch));
     }
     *focus = Some((t, Some(id)));
     Ok(json!({"track_id":t,"clip_id":id,"moved":moved,"held_at_clip_end":held_at_clip_end}))
