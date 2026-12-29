@@ -184,6 +184,12 @@ impl DawApp {
                         .clicked()
                     {
                         self.coproducer.panel_open = true;
+                        self.coproducer.ideas_open = false;
+                        self.coproducer.tab = if self.coproducer.preview.is_some() {
+                            super::ProducerTab::Review
+                        } else {
+                            super::ProducerTab::History
+                        };
                     }
                     if (self.coproducer.read_only || self.coproducer.propose_only)
                         && ui.available_width() > 440.

@@ -5,7 +5,16 @@ edits audio and MIDI, hosts CLAP plug-ins (optionally in a separate process),
 ships its own instruments and effects, and can turn recorded or imported audio
 into MIDI.
 
-**Alternative workspace:** [Pattern Desk](docs/pattern-desk/README.md) puts a channel rack and bar-based playlist in the native app. Try View → Pattern Desk; the classic view remains the default.
+On wide screens, switch between **Arrange**, **Patterns**, **Mixer** and **Perform**
+in the header. Smaller windows keep the two main views and offer [Pattern Desk](docs/pattern-desk/README.md)
+from View and Cue Desk from the Sections lane. The beat starter opens the rack.
+
+In Arrange, use **Tracks**, **Split** or **Editor** to change how much of the song
+you see. Double-click a MIDI clip below its title to reveal that point in the
+piano roll. **Link** follows arrangement and cue seeks inside the selected clip.
+The fit button sizes the clip to the available width. Click again to reset zoom.
+In Mixer, the channel width menu offers **Compact**, **Standard** and **Expanded**.
+See the [desktop walkthrough](docs/studio-workflow/README.md) for full-size examples.
 
 For an interactive comparison of three experimental interfaces, try the
 [Form studies design lab](experiments/form-studies/README.md). The lab is separate
@@ -77,7 +86,7 @@ Optional features, passed to `daw-ui`:
 
 ## Live Co-Producer
 
-Open **View → Co-Producer** and choose **Allow AI clients**. The server
+Open **View → Co-Producer → Setup** and choose **Allow AI clients**. The server
 starts disabled on a fresh install. Open **Connect an AI client (MCP)** and
 choose **Copy stdio MCP config** to connect
 a local MCP client, or copy the loopback HTTP URL and bearer token. Keep the
@@ -91,7 +100,7 @@ allow direct edits, transport control and exports. The choice is saved for
 future sessions. Changing modes does not retract an export already started.
 
 For local suggestions, open **View → Co-Producer clip ideas** or choose
-**Open clip ideas** in Co-Producer. Select a MIDI or audio clip. The sidebar
+**Ideas → Clip** in Co-Producer. Select a MIDI or audio clip. The sidebar
 uses the closing one or two bars, meter and section markers to suggest a
 specific change. Pause and click **Preview** for a matched comparison.
 Use **Verify other bars** to check the rest of the song before applying.
@@ -295,12 +304,17 @@ the server stops or the document changes. Re-preview after edits, Undo or
 Redo. Playback alone leaves the proposal valid. Direct batches work in Edit
 mode when no proposal is pending.
 
-A successful dry run opens **Pending edit** in the Co-Producer window.
+A successful dry run opens **Review** in Co-Producer. The dock underlines
+affected clips in the arrangement. Select a changed MIDI clip to compare notes
+in the piano roll. Red marks the old position, green marks the proposal and
+amber outlines changes in place. The velocity lane marks proposed levels.
+After rendering, **Original** and **Proposed** stay above the scrolling details.
+**History** contains the creative journal and activity log.
 Review the track and clip IDs, before and after values, and skipped actions.
 Choose **Apply** to commit the preview locally or **Discard** to invalidate
-its ID. Closing the window keeps the preview. In Edit mode a client can also
+its ID. Closing the dock keeps the preview. In Edit mode a client can also
 apply it using the ID. The MCP response includes up to 128 rows in `changes` and
-the total in `change_count`. The window shows the full list. Invalid actions
+the total in `change_count`. The dock shows the full list. Invalid actions
 reject the whole batch.
 
 Updating a drum grid preserves manual MIDI by

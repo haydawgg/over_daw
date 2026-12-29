@@ -1,4 +1,5 @@
 use super::*;
+use crate::app_state::Panes;
 
 impl DawApp {
     fn play_from_take(&mut self, tick: u64, ctx: &egui::Context, ui_time: f64) {
@@ -118,11 +119,63 @@ impl DawApp {
         });
     }
 
-    /// Tabs for the pane under the arrangement: the clip editor or the selected
-    /// track's devices, with the track or clip they show beside them.
+    /// Release interactions when switching away from their owner.
+    pub(crate) fn set_panes(&mut self, panes: Panes) {
+        if panes != Panes::Editor {
+            self.reveal_timeline();
+        }
+        if panes == Panes::Timeline {
+            if let Some((track_id, pitch)) = self.piano_roll.cancel_active_drag() {
+                self.send_command(Command::NoteOff { track_id, pitch });
+            }
+            self.device_chain.strip_rect = None;
+        } else if panes == Panes::Editor {
+            self.timeline.cue_panel_open = false;
+            self.focus.editor = if self.bottom_tab == BottomTab::Devices {
+                EditorFocus::Devices
+            } else {
+                EditorFocus::PianoRoll
+            };
+        }
+        self.layout.panes = panes;
+    }
+
+    /// An explicit edit always goes to the clicked tick. Linking also follows deliberate seeks.
+    pub(crate) fn reveal_midi_tick(&mut self, tick: u64) {
+        if let (Some(t), Some(SelectedClip::Midi(c))) = (self.selected_track_id, self.selected_clip)
+            && let Some(clip) = self.project.clip(t, c)
+            && clip.pattern.is_none()
+            && (clip.start_tick..clip.start_tick.saturating_add(clip.length_ticks)).contains(&tick)
+        {
+            self.piano_roll.reveal = Some(((t, c), tick - clip.start_tick));
+        }
+    }
+
     fn draw_pane_tabs(&mut self, ui: &mut egui::Ui, ui_time: f64) {
         ui.horizontal_wrapped(|ui| {
             let ctx = ui.ctx().clone();
+            let mut panes = self.layout.panes;
+            if theme::segmented_with_tips(
+                ui,
+                "pane_layout",
+                &mut panes,
+                &[
+                    (Panes::Timeline, "Tracks"),
+                    (Panes::Split, "Split"),
+                    (Panes::Editor, "Editor"),
+                ],
+                &[
+                    "Maximize arrangement",
+                    "Show tracks and editor",
+                    "Maximize editor",
+                ],
+                theme::Size::Small,
+            ) {
+                self.set_panes(panes);
+            }
+            if panes == Panes::Timeline {
+                return;
+            }
             let mut tab = self.bottom_tab;
             if theme::segmented_with_tips(
                 ui,
@@ -214,6 +267,7 @@ impl DawApp {
     /// Reveal the actual arrangement, not just its flag: a pattern board, the
     /// full-width Mixer or an expanded step editor can each cover the timeline.
     pub(super) fn reveal_timeline(&mut self) {
+        self.layout.panes = Panes::Split;
         self.desk.board = None;
         if self.bottom_tab == BottomTab::Mixer {
             self.bottom_tab = self.last_pane_tab;
@@ -225,8 +279,13 @@ impl DawApp {
     }
 
     pub(super) fn timeline_visible(&self, compact: bool) -> bool {
-        if self.on_desk_board() {
+        if self.on_desk_board()
+            || (self.layout.panes == Panes::Editor && !self.recording.timing_locked())
+        {
             return false;
+        }
+        if self.layout.panes == Panes::Timeline {
+            return self.bottom_tab != BottomTab::Mixer;
         }
         // Devices sits under the arrangement like the clip editor does; only the
         // mixer and an expanded step editor take the whole main area.
@@ -357,6 +416,8 @@ impl DawApp {
             // than the note editor); the divider keeps sizing the arrangement.
             let cue_bar_h = if !self.timeline.cue_panel_open {
                 0.0
+            } else if self.layout.panes == Panes::Timeline && avail_h >= 530. {
+                216.
             } else if timeline_h >= 240.0 {
                 132.0
             } else {
@@ -367,7 +428,13 @@ impl DawApp {
             let cue_max_h = (avail_h - if compact { 90.0 } else { 250.0 })
                 .max(min_timeline_h + cue_bar_h)
                 .max(timeline_h);
-            let timeline_h = (timeline_h + cue_bar_h).min(cue_max_h);
+            let tracks_only =
+                self.layout.panes == Panes::Timeline && self.bottom_tab != BottomTab::Mixer;
+            let timeline_h = if tracks_only {
+                (avail_h - 38.).max(64.)
+            } else {
+                (timeline_h + cue_bar_h).min(cue_max_h)
+            };
 
             let mut new_pattern = false;
             let mut new_drum_track = false;
@@ -469,6 +536,10 @@ impl DawApp {
                     audio_command = t_out.audio_command.take();
                     clip_process_request = t_out.clip_process.take();
                     if t_out.open_clip_editor {
+                        self.layout.panes = Panes::Split;
+                        if let Some(tick) = t_out.edit_tick {
+                            self.reveal_midi_tick(tick);
+                        }
                         // From Devices the arrangement is still on screen, but
                         // the clip editor is not: show it, or focus lands on
                         // an editor that never draws.
@@ -497,7 +568,7 @@ impl DawApp {
                 let divider_max = (max_timeline_h + cue_bar_h)
                     .min(cue_max_h.max(max_timeline_h))
                     .max(divider_min);
-                if let Some(height) = arrange_divider(ui, timeline_h, divider_min, divider_max) {
+                if !tracks_only && let Some(height) = arrange_divider(ui, timeline_h, divider_min, divider_max) {
                     self.layout.arrange_height = height.map(|h| (h - cue_bar_h).max(min_timeline_h));
                 }
             }
@@ -608,6 +679,9 @@ impl DawApp {
 
             // Seeking mid-take would misplace the recording against the timeline.
             if let Some(tick) = timeline_seek.filter(|_| self.recording.session.is_none()) {
+                if self.piano_roll.link_seeks {
+                    self.reveal_midi_tick(tick);
+                }
                 let cmd_tx = self.audio.engine.as_mut().map(|c| &mut c.cmd_tx);
                 self.transport
                     .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
@@ -619,6 +693,20 @@ impl DawApp {
                 self.draw_pane_tabs(ui, ui_time);
             }
 
+            if tracks_only
+                || self.layout.panes == Panes::Timeline && self.bottom_tab != BottomTab::Mixer
+            {
+                if timeline_dirty {
+                    self.edits.queue_sync(edit::Sync::SEQUENCE);
+                }
+                if audio_clips_dirty {
+                    self.edits.queue_sync(edit::Sync::AUDIO);
+                }
+                if tracks_only && self.layout.panes != Panes::Timeline {
+                    ui.ctx().request_repaint();
+                }
+                return;
+            }
             match self.bottom_tab {
                 BottomTab::PianoRoll => {
                     // With the Devices strip on, the clip editor gets the top

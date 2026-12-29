@@ -32,6 +32,9 @@ impl DawApp {
                 &mut self.project.transport,
                 self.audio.engine.as_mut().map(|ch| &mut ch.cmd_tx),
             );
+            if self.piano_roll.link_seeks {
+                self.reveal_midi_tick(s.start_tick);
+            }
             self.live_views.notice = format!("Start set to {}. Press Play when ready.", s.name);
             return;
         }
@@ -309,7 +312,73 @@ impl DawApp {
         let key = key.flatten();
         let meter = self.project.signature_map();
         let mut pick = None;
+        let large = ui.available_height() >= 142. && ui.available_width() >= 420.;
+        if large {
+            let anchor = self
+                .live_views
+                .pending
+                .as_ref()
+                .map(|q| q.start)
+                .unwrap_or_else(|| self.transport.display_tick());
+            let eligible = |s: &&SongSection| {
+                !project_loop.enabled
+                    || (project_loop.start_tick..project_loop.end_tick).contains(&s.start_tick)
+            };
+            let prev = sections
+                .iter()
+                .filter(eligible)
+                .rev()
+                .find(|s| s.start_tick < anchor && s.end_tick <= anchor);
+            let next = sections
+                .iter()
+                .filter(eligible)
+                .find(|s| s.start_tick > anchor);
+            ui.horizontal(|ui| {
+                for (label, target) in [("Previous section", prev), ("Next section", next)] {
+                    if ui
+                        .add_enabled(!locked && target.is_some(), egui::Button::new(label))
+                        .on_hover_text(
+                            target.map_or("No section in this direction", |s| s.name.as_str()),
+                        )
+                        .clicked()
+                    {
+                        pick = target;
+                    }
+                }
+                if let Some(section) = current {
+                    let fraction =
+                        self.transport
+                            .playhead_tick
+                            .saturating_sub(section.start_tick) as f32
+                            / section.end_tick.saturating_sub(section.start_tick).max(1) as f32;
+                    let (bar, _) = ui.allocate_exact_size(
+                        vec2((ui.available_width() - 48.).clamp(24., 240.), 6.),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_filled(bar, 3., theme::palette::CUE_RING);
+                    let mut elapsed = bar;
+                    elapsed.set_width(bar.width() * fraction.clamp(0., 1.));
+                    ui.painter().rect_filled(elapsed, 3., DESK);
+                    ui.weak(format!("{:.0}%", 100. * fraction));
+                }
+            });
+        }
         let pads_h = ui.available_height().max(44.);
+        let pad_size = if large {
+            let width = (ui.available_width() / sections.len() as f32
+                - ui.spacing().item_spacing.x)
+                .clamp(148., 224.);
+            let rows = if sections.len() as f32 * (width + ui.spacing().item_spacing.x)
+                <= ui.available_width() + 1.
+            {
+                1.
+            } else {
+                2.
+            };
+            vec2(width, (pads_h / rows - 5.).clamp(45., 98.))
+        } else {
+            vec2(112., 40.)
+        };
         egui::ScrollArea::vertical()
             .id_salt("cue_stack")
             .max_height(pads_h)
@@ -344,7 +413,7 @@ impl DawApp {
                         let pad = ui
                             .add_enabled(
                                 !locked && in_loop,
-                                egui::Button::selectable(queued, label).min_size(vec2(112., 40.)),
+                                egui::Button::selectable(queued, label).min_size(pad_size),
                             )
                             .on_disabled_hover_text(if locked {
                                 "Finish recording first"

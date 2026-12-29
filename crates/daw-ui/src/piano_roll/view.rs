@@ -252,22 +252,32 @@ impl PianoRollView {
                     .add(Button::icon(Icon::Minus).small().kind(Kind::Ghost).tooltip("Zoom out (Ctrl+scroll; add Shift for pitch)"))
                     .clicked()
                 {
-                    self.pixels_per_beat = (self.pixels_per_beat / 1.25).clamp(32.0, 240.0);
+                    self.fit_time = false;
+                    self.pixels_per_beat = (self.pixels_per_beat / 1.25).clamp(1.0, 240.0);
                 }
                 if ui
                     .add(Button::icon(Icon::Plus).small().kind(Kind::Ghost).tooltip("Zoom in (Ctrl+scroll; add Shift for pitch)"))
                     .clicked()
                 {
-                    self.pixels_per_beat = (self.pixels_per_beat * 1.25).clamp(32.0, 240.0);
+                    self.fit_time = false;
+                    self.pixels_per_beat = (self.pixels_per_beat * 1.25).clamp(1.0, 240.0);
                 }
                 if ui
-                    .add(Button::icon(Icon::Fit).small().kind(Kind::Ghost).tooltip("Reset zoom"))
+                    .add(Button::icon(Icon::Fit)
+                        .small()
+                        .kind(Kind::Ghost)
+                        .toggled(self.fit_time, theme::role::ACCENT, theme::OnStyle::Tint)
+                        .tooltip("Fit clip to width · click again to reset zoom"))
                     .clicked()
                 {
+                    self.fit_time = !self.fit_time;
+                    self.pending_scroll.0 = Some(0.);
                     self.pixels_per_beat = 88.0;
-                    self.row_height = 15.0;
                 }
                 group_gap(ui);
+                ui.toggle_value(&mut self.link_seeks, "Link").on_hover_text(
+                    "Reveal the playhead in this clip when seeking in the arrangement or Cue Desk",
+                );
                 let scale_text = self.scale.map_or_else(
                     || "Scale: Off".to_owned(),
                     |(root, kind)| format!("{} {}", KEY_NAMES[usize::from(root % 12)], kind.label()),
@@ -453,6 +463,31 @@ impl PianoRollView {
         self.apply_edge_autoscroll(ui);
 
         // 2. Grid Dimensions & Layout.
+        let view_width = (ui.available_width()
+            - if self.pitch_view_mode == PitchViewMode::DrumKit {
+                100.
+            } else {
+                66.
+            })
+        .max(1.);
+        if self.fit_time {
+            self.pixels_per_beat = (view_width * ticks_per_beat as f32
+                / clip_length_ticks.max(1) as f32)
+                .clamp(1., 240.);
+            self.pending_scroll.0 = Some(0.);
+        }
+        if let Some((_, local)) = self
+            .reveal
+            .take()
+            .filter(|(key, _)| Some(*key) == clip_key && !self.fit_time)
+        {
+            self.pending_scroll.0 = Some(
+                (local as f32 * self.pixels_per_beat / ticks_per_beat as f32 - view_width * 0.2)
+                    .max(0.),
+            );
+        } else if clip_changed {
+            self.pending_scroll.0 = Some(0.);
+        }
         let px_per_tick = self.pixels_per_beat / (ticks_per_beat as f32);
         // Fill the visible width even for short clips; the shading past the clip end
         // shows where it stops.

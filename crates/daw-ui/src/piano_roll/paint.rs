@@ -1,5 +1,17 @@
 use super::*;
 
+fn drum_diamond(rect: egui::Rect, row_height: f32) -> Vec<egui::Pos2> {
+    let center = rect.left_center();
+    let half_w = 7.;
+    let half_h = (row_height * 0.38).max(2.5);
+    vec![
+        egui::pos2(center.x, center.y - half_h),
+        egui::pos2(center.x + half_w, center.y),
+        egui::pos2(center.x, center.y + half_h),
+        egui::pos2(center.x - half_w, center.y),
+    ]
+}
+
 impl PianoRollView {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn paint_grid(
@@ -277,16 +289,8 @@ impl PianoRollView {
                 if self.pitch_view_mode == PitchViewMode::DrumKit {
                     // Drum hits are diamonds centered on the start tick,
                     // colored by velocity; the bar rect above still hit-tests.
-                    let center = egui::pos2(nr.left(), nr.center().y);
-                    let half_w = 7.0;
-                    let half_h = (self.row_height * 0.38).max(2.5);
                     painter.add(egui::Shape::convex_polygon(
-                        vec![
-                            egui::pos2(center.x, center.y - half_h),
-                            egui::pos2(center.x + half_w, center.y),
-                            egui::pos2(center.x, center.y + half_h),
-                            egui::pos2(center.x - half_w, center.y),
-                        ],
+                        drum_diamond(nr, self.row_height),
                         fill,
                         egui::Stroke::new(
                             if selected { 1.5 } else { 1.0 },
@@ -315,6 +319,14 @@ impl PianoRollView {
                     continue;
                 }
                 painter.rect_filled(nr, 2.5, fill);
+                if nr.width() > 8. && nr.height() >= 8. {
+                    // A legible onset, even between adjacent notes of the same pitch.
+                    painter.vline(
+                        nr.left() + 1.5,
+                        nr.top() + 1.5..=nr.bottom() - 1.5,
+                        egui::Stroke::new(2., theme::mix(fill, theme::palette::HIGHLIGHT, 0.65)),
+                    );
+                }
                 painter.rect_stroke(
                     nr,
                     2.5,
@@ -335,7 +347,7 @@ impl PianoRollView {
                             egui::pos2(nr.left() + 3.0, nr.center().y),
                             egui::Align2::LEFT_CENTER,
                             pitch_name_for_scale(note.pitch, self.scale),
-                            egui::FontId::proportional(10.5),
+                            theme::typography::micro(),
                             theme::text_on(fill),
                         );
                 }
@@ -390,6 +402,42 @@ impl PianoRollView {
                         ],
                         egui::Stroke::new(1.0, theme::grid::NOTE_EDGE),
                     );
+                }
+            }
+        }
+
+        if self.review.clip == Some((track_id, clip_id)) {
+            for (notes, color, ghost) in [
+                (&self.review.removed, role::DANGER, false),
+                (&self.review.changed, role::SOLO, false),
+                (&self.review.proposed, role::ONLINE, true),
+            ] {
+                for note in notes {
+                    if self.row_of_pitch(note.pitch).is_none() {
+                        continue;
+                    }
+                    let rect = note_rect(
+                        note,
+                        grid_rect,
+                        px_per_tick,
+                        self.row_height,
+                        &self.visible_pitches,
+                    );
+                    if !vis.intersects(rect) {
+                        continue;
+                    }
+                    if self.pitch_view_mode == PitchViewMode::DrumKit {
+                        painter.add(egui::Shape::convex_polygon(
+                            drum_diamond(rect, self.row_height),
+                            theme::alpha(color, if ghost { 130 } else { 40 }),
+                            egui::Stroke::new(2., color),
+                        ));
+                        continue;
+                    }
+                    if ghost {
+                        painter.rect_filled(rect, 2., theme::alpha(color, 75));
+                    }
+                    painter.rect_stroke(rect, 2., (2., color), egui::StrokeKind::Inside);
                 }
             }
         }

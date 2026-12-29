@@ -144,7 +144,9 @@ impl DawApp {
             ui.label("Add a track to place it in the stereo field.");
             return;
         }
-        let height = ui.available_height().clamp(170., 460.);
+        let available = ui.available_height().min(ui.clip_rect().height());
+        let bank = available >= 430. && ui.available_width() >= 620.;
+        let height = (available - if bank { 126. } else { 0. }).clamp(170., 920.);
         if ui.available_width() >= 620. {
             let controls_w = 270.;
             let column = egui::Layout::top_down(egui::Align::Min);
@@ -165,6 +167,101 @@ impl DawApp {
             ui.add_space(6.);
             self.field_controls(ui, &sources, time, edits);
         }
+        if bank {
+            ui.add_space(8.);
+            self.field_bank(ui, &sources, time, edits);
+        }
+    }
+
+    fn field_bank(
+        &mut self,
+        ui: &mut egui::Ui,
+        sources: &[Source],
+        time: f64,
+        edits: &mut FrameEdits,
+    ) {
+        let selected = self.field_source(sources);
+        egui::ScrollArea::horizontal()
+            .id_salt("field_levels")
+            .show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    for s in sources {
+                        ui.push_id(s.id, |ui| {
+                            egui::Frame::new()
+                                .fill(theme::palette::CARD)
+                                .corner_radius(5.)
+                                .inner_margin(7.)
+                                .show(ui, |ui| {
+                                    ui.vertical(|ui| {
+                                        ui.set_width(141.);
+                                        if ui
+                                            .add(
+                                                egui::Button::selectable(
+                                                    selected == Some(s.id),
+                                                    &s.name,
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&s.name)
+                                            .clicked()
+                                        {
+                                            self.selected_track_id = Some(s.id);
+                                        }
+                                        let db = mixer::gain_to_db(s.gain);
+                                        let (meter, _) = ui.allocate_exact_size(
+                                            vec2(ui.available_width(), 4.),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(meter, 2., theme::palette::BG0);
+                                        let mut peak = meter;
+                                        peak.set_width(
+                                            meter.width() * mixer::gain_to_fader(s.peak),
+                                        );
+                                        ui.painter().rect_filled(
+                                            peak,
+                                            2.,
+                                            if s.muted { MUTED } else { s.color },
+                                        );
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}   {db:+.1} dB",
+                                                if s.vca {
+                                                    "VCA".into()
+                                                } else {
+                                                    mixer::format_pan(s.pan)
+                                                }
+                                            ))
+                                            .size(12.0)
+                                            .color(MUTED),
+                                        );
+                                        let mut level = mixer::gain_to_fader(s.gain);
+                                        ui.spacing_mut().slider_width = ui.available_width();
+                                        let r = ui
+                                            .add_enabled(
+                                                !s.fixed && !s.level_read,
+                                                egui::Slider::new(&mut level, 0.0..=1.0)
+                                                    .show_value(false),
+                                            )
+                                            .on_hover_text(format!("{} level", s.name));
+                                        if r.changed() {
+                                            self.set_field_mix(
+                                                s.id,
+                                                None,
+                                                Some(mixer::fader_to_gain(level)),
+                                                time,
+                                            );
+                                        }
+                                        track_slider_undo(
+                                            &r,
+                                            &mut edits.gesture,
+                                            &mut edits.discrete,
+                                        );
+                                    });
+                                });
+                        });
+                    }
+                });
+            });
     }
 
     fn field_plot(
@@ -226,6 +323,13 @@ impl DawApp {
             );
         }
         let dots = dot_positions(plot, sources);
+        for (s, p) in sources.iter().zip(&dots) {
+            let actual = point(plot, s.pan, s.gain);
+            if actual.distance(*p) > 3. {
+                painter.line_segment([actual, *p], (1., theme::alpha(s.color, 115)));
+            }
+        }
+        field_labels(&painter, plot, sources, &dots, source);
         for selected in [false, true] {
             for (n, s) in sources
                 .iter()
@@ -234,7 +338,7 @@ impl DawApp {
             {
                 let p = dots[n];
                 let c = if s.muted { MUTED } else { s.color };
-                let r = if selected { 11. } else { 8. };
+                let r = if selected { 14. } else { 11. };
                 if s.vca {
                     // A group handle: a bar across the centre, level only.
                     let handle = Rect::from_center_size(p, vec2(46., 12.));
@@ -506,6 +610,84 @@ impl DawApp {
                     self.perform_redo(time);
                 }
             });
+            if let Some(track) = self.project.track(s.id) {
+                ui.separator();
+                eyebrow(ui, "SIGNAL PATH", FIELD);
+                if let Some(inst) = &track.clap_instrument {
+                    ui.label(crate::clap_ui::plugin_label(inst));
+                }
+                ui.label(format!(
+                    "Inserts  {}   ·   Sends  {}",
+                    track.clap_effects.len(),
+                    track.sends.len()
+                ));
+                for fx in track.clap_effects.iter().take(3) {
+                    ui.add(egui::Label::new(crate::clap_ui::plugin_label(fx)).truncate());
+                }
+            }
+        }
+    }
+}
+
+/// Reserve the handles first, then give the selected name first choice of space.
+fn field_labels(
+    painter: &egui::Painter,
+    plot: Rect,
+    sources: &[Source],
+    dots: &[Pos2],
+    selected: Option<u64>,
+) {
+    let mut used: Vec<_> = dots
+        .iter()
+        .zip(sources)
+        .map(|(p, s)| {
+            Rect::from_center_size(
+                *p,
+                if s.vca {
+                    vec2(52., 20.)
+                } else {
+                    vec2(36., 36.)
+                },
+            )
+        })
+        .collect();
+    for priority in [true, false] {
+        for (s, p) in sources
+            .iter()
+            .zip(dots)
+            .filter(|(s, _)| (Some(s.id) == selected) == priority)
+        {
+            let color = if priority {
+                FIELD
+            } else if s.muted {
+                MUTED
+            } else {
+                theme::palette::TEXT
+            };
+            let name: String = s.name.chars().take(24).collect();
+            let galley = painter.layout_no_wrap(name, FontId::proportional(12.0), color);
+            let size = galley.size() + vec2(10., 4.);
+            let x = size.x / 2. + if s.vca { 29. } else { 21. };
+            let y = size.y / 2. + 21.;
+            for offset in [
+                vec2(x, 0.),
+                vec2(-x, 0.),
+                vec2(0., -y),
+                vec2(0., y),
+                vec2(x, -y),
+                vec2(-x, -y),
+                vec2(x, y),
+                vec2(-x, y),
+            ] {
+                let tag = Rect::from_center_size(*p + offset, size);
+                if plot.contains_rect(tag) && !used.iter().any(|r| r.intersects(tag)) {
+                    used.push(tag.expand(2.));
+                    painter.line_segment([*p, tag.clamp(*p)], (1., theme::alpha(s.color, 165)));
+                    painter.rect_filled(tag, 4., theme::palette::BG1);
+                    painter.galley(tag.min + vec2(5., 2.), galley, color);
+                    break;
+                }
+            }
         }
     }
 }
@@ -534,15 +716,16 @@ pub(super) fn dot_positions(plot: Rect, sources: &[Source]) -> Vec<Pos2> {
         }
         // Neighbours on the ring clear the selected dot's outline.
         let step = std::f32::consts::TAU / group.len() as f32;
-        let radius = 13. / (step * 0.5).sin();
+        let radius = (18. / (step * 0.5).sin()).min(plot.width().min(plot.height()) * 0.49);
+        let center = plot.shrink(radius).clamp(true_at[first]);
         for (slot, &i) in group.iter().enumerate() {
             let angle = std::f32::consts::PI + step * slot as f32;
-            shown[i] = true_at[first] + radius * egui::Vec2::angled(angle);
+            shown[i] = center + radius * egui::Vec2::angled(angle);
         }
     }
     // Dots close by, but not on the same spot, can still touch that ring:
     // ease overlapping pairs apart. Dots nobody touches do not move.
-    const APART: f32 = 24.;
+    const APART: f32 = 31.;
     for _ in 0..12 {
         for a in 0..sources.len() {
             for b in 0..a {
@@ -558,6 +741,9 @@ pub(super) fn dot_positions(plot: Rect, sources: &[Source]) -> Vec<Pos2> {
                 }
             }
         }
+    }
+    for dot in &mut shown {
+        *dot = plot.clamp(*dot);
     }
     shown
 }

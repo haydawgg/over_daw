@@ -8,13 +8,18 @@ Two signature tools placed where you already work, not separate windows. **Sound
 
 ### 02 / Sound Field
 
-Play the project and drag the Glass dot left, then down. Side-to-side sets stereo pan; height uses the mixer's fader scale. Press Undo to hear both axes return together. The numbered track roster is useful if several dots overlap. Selecting a dot selects that track in the Mixer, and the reverse. Click a dot and use arrows to nudge it (Shift = finer); the selected track also has precise pan/level sliders, mute and Undo/Redo. The halo follows the engine's stereo peaks.
+Play the project and drag the Glass dot left, then down. Side-to-side sets stereo pan; height uses the mixer's fader scale. Press Undo to hear both axes return together. Names appear wherever they fit, and the numbered roster keeps crowded tracks accessible. The level strips below the field select sources and adjust gain. The signal path lists the selected channel’s inserts and send count. Selecting a dot selects that track in the Mixer, and the reverse. Click a dot and use arrows to nudge it (Shift = finer); the selected track also has precise pan/level sliders, mute and Undo/Redo. The halo follows the engine's stereo peaks.
 
 A dot moves exactly like its fader: Read automation holds the automated axis during playback, and Touch, Latch, Write and Trim write the same lanes a fader would. A **VCA** appears as a wide level-only handle at the centre: moving it scales its tracks, whose own dots keep their pre-VCA positions.
 
-These are the project's real faders, not monitor-only offsets: save the song to keep your mix edits. Selecting a dot does **not** select or arm a track in the DAW. Routing, sends, groups and inserts are unchanged. Frozen faders stay locked. While playing in Read mode an automated axis displays its lane value and cannot be overridden here. Touch/Latch uses the existing per-track write mode; use the normal mixer to set it.
+Save the song to keep your mix edits. Selecting a dot follows the same record-arm preference as selecting a track. Routing, sends, groups and inserts are unchanged. Frozen faders stay locked. While playing in Read mode an automated axis displays its lane value and cannot be overridden here. Touch/Latch uses the existing per-track write mode; use the normal mixer to set it.
 
 ### 03 / Cue Desk
+
+On wide screens choose **Perform** for larger section pads above the arrangement.
+**Previous section** and **Next section** step from the queued section or playhead,
+skipping starts outside an active loop. The progress bar follows the current section.
+Choose **Arrange** to close the desk and return to the split editor.
 
 With the pointer over the Cue Desk and playback stopped, press **2** to stage Climb, then **Space** to play. The 1–9 keys pick sections only while the pointer is over the panel; elsewhere they keep their usual jobs. While playing, select Rush: it is marked **NEXT** until the audio thread launches it at the next reachable bar line. A later selection replaces it; the same selection again or **Cancel cue** clears it. The downbeat is calculated in the song’s meter and tempo map, not with a UI timer. The dial shows beat position and up to four source-track rings of MIDI onsets or audio-clip occupancy in the current bar; they describe the written score, not measured loudness.
 

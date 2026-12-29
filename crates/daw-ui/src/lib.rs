@@ -522,6 +522,7 @@ impl DawApp {
                 recent: settings.recent_projects.clone(),
             },
             layout: app_state::Layout {
+                panes: Default::default(),
                 restored: false,
                 ui_zoom: 1.0,
                 inspector_width: settings.inspector_width,
@@ -841,7 +842,9 @@ impl eframe::App for DawApp {
         self.capture_new_dialogs(&ctx);
         edits.discrete |= self.draw_sample_browser(ui, ui_time);
 
-        self.draw_clip_ideas(ui);
+        let producer_ui = self.reserve_producer(ui);
+        self.sync_review_marks();
+        let compact_producer = producer_ui.is_none() && self.coproducer.visible();
         self.draw_keyboard_panel(ui, compact);
         // Drop targets are rebuilt by whichever views draw this frame.
         self.timeline.header_drop_rects.clear();
@@ -867,8 +870,12 @@ impl eframe::App for DawApp {
         #[cfg(feature = "youtube")]
         self.draw_youtube_import(&ctx, ui_time);
         self.draw_reliability(&ctx);
+        if let Some(mut dock) = producer_ui {
+            self.draw_producer(&mut dock);
+        } else if compact_producer {
+            self.draw_coproducer_window(&ctx);
+        }
         self.preview_requested_idea(&ctx);
-        self.draw_coproducer_window(&ctx);
         self.draw_audio_settings(&ctx, ui_time);
         if !self.layout.show_audio_settings {
             // Every close path (window X, Escape, top-bar toggle) lands here;

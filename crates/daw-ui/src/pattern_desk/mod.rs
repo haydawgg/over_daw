@@ -103,6 +103,7 @@ impl DawApp {
         if open == self.desk.open {
             return;
         }
+        self.layout.panes = Default::default();
         self.desk.gesture = None;
         self.desk.open = open;
         if open {
@@ -126,6 +127,7 @@ impl DawApp {
     pub(super) fn desk_native(&mut self, tab: BottomTab) {
         self.desk.gesture = None;
         self.desk.board = None;
+        self.layout.panes = Default::default();
         self.bottom_tab = tab;
         self.focus.editor = match tab {
             BottomTab::Mixer => EditorFocus::Mixer,
@@ -320,7 +322,7 @@ impl DawApp {
                     {
                         self.desk_native(BottomTab::PianoRoll);
                     }
-                    if chip(
+                    if ui.ctx().content_rect().width() < 1400. && chip(
                         ui,
                         "Mixer",
                         self.bottom_tab == BottomTab::Mixer,
@@ -330,7 +332,7 @@ impl DawApp {
                     {
                         self.desk_native(BottomTab::Mixer);
                     }
-                    if chip(
+                    if ui.ctx().content_rect().width() < 1400. && chip(
                         ui,
                         "Sounds",
                         self.samples.open,
@@ -361,7 +363,7 @@ impl DawApp {
                     {
                         self.desk.show_channels = !self.desk.show_channels;
                     }
-                    if chip(
+                    if ui.ctx().content_rect().width() < 1400. && chip(
                         ui,
                         "Classic view",
                         false,

@@ -2567,3 +2567,27 @@ fn a_dragged_chord_keeps_its_shape_in_every_view() {
         [top - 7, top - 3, top]
     );
 }
+
+#[test]
+fn linked_seek_reveals_a_late_bar_and_fit_shows_the_whole_clip() {
+    let mut e = Editor::new();
+    let beat = e.project.transport.time_signature.ticks_per_beat();
+    let length = beat * 80;
+    e.project.clip_mut(e.track, e.clip).unwrap().length_ticks = length;
+    let key = (e.track, e.clip);
+    e.view.reveal = Some((key, beat * 60));
+    for _ in 0..4 {
+        e.frame(vec![]);
+    }
+    let (rect, scroll) = e.view.last_viewport.unwrap();
+    let x = 60. * e.view.pixels_per_beat - scroll.x;
+    assert!((0.0..rect.width()).contains(&x), "bar 16 at {x}");
+    e.view.fit_time = true;
+    e.view.reveal = Some((key, beat * 75));
+    for _ in 0..4 {
+        e.frame(vec![]);
+    }
+    let (rect, scroll) = e.view.last_viewport.unwrap();
+    assert!(scroll.x < 1.);
+    assert!(e.view.pixels_per_beat * 80. <= rect.width() + 1.);
+}

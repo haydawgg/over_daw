@@ -348,19 +348,10 @@ impl DawApp {
             {
                 view.bank = bank;
             }
-            // Use spare header space, never take a row away from the pads.
-            for (key, action) in [
-                ("Arrows", "Move"),
-                ("Enter", "Toggle"),
-                ("Shift + ← →", "Jump 4"),
-                ("Shift + ↑ ↓", "Velocity"),
-                ("Alt + ← →", "Timing"),
-            ] {
-                if ui.available_size_before_wrap().x < 150. {
-                    break;
-                }
-                theme::keycap(ui, key);
-                theme::caption(ui, action);
+            if ui.available_size_before_wrap().x > 95. {
+                ui.menu_button("Grid keys", |ui| {
+                    ui.label(GRID_KEYS);
+                });
             }
         });
         let ms_per_tick =
@@ -763,7 +754,7 @@ impl StepEditor {
                     let r = ui.add(egui::DragValue::new(value).range(range).suffix(suffix));
                     track_slider_undo(&r, &mut edits.gesture, &mut edits.discrete);
                 };
-            ui.add_enabled_ui(hit.is_some(), |ui| {
+            if hit.is_some() {
                 ui.horizontal_wrapped(|ui| {
                     control(ui, "Vel", &mut h.velocity, 1..=127, "");
                     control(ui, "Chance", &mut h.chance, 0..=100, "%");
@@ -779,8 +770,6 @@ impl StepEditor {
                     ));
                     theme::caption(ui, &describe_nudge(h.nudge, ms_per_tick));
                 });
-            });
-            if hit.is_some() {
                 p.set(self.bank, self.lane, self.step, Some(h));
             }
             let mut grid = p.grid(self.lane);

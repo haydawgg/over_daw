@@ -198,12 +198,19 @@ fn pattern_desk_paint_cancel_drag_and_erase_with_real_pointer() {
     drag(&mut w, from, to);
     assert_eq!(count(&w), first + 2);
     let current = w.app.pattern_target().unwrap();
-    let toggle = w.find("Classic view");
+    let workspace = |w: &Window| {
+        w.nodes
+            .iter()
+            .find(|(label, role, _)| label == "Arrange" && *role == Role::RadioButton)
+            .unwrap()
+            .2
+    };
+    let toggle = workspace(&w);
     w.step(modified_key(egui::Key::V, egui::Modifiers::ALT));
     w.settle();
     assert_eq!(
         toggle,
-        w.find("Classic view"),
+        workspace(&w),
         "long clip names should not move navigation"
     );
     assert!(
@@ -213,4 +220,32 @@ fn pattern_desk_paint_cancel_drag_and_erase_with_real_pointer() {
     );
     assert_ne!(w.app.pattern_target().unwrap(), current);
     assert_eq!(w.app.desk.board, Some(Board::Rack));
+}
+
+#[test]
+fn a_rack_shift_wraps_the_selected_voice_and_undo_restores_the_pattern() {
+    let mut w = Window::new(1920., 1032.);
+    w.app.set_desk_open(true);
+    w.app.new_drum_track();
+    w.settle();
+    let (t, c) = w.app.pattern_target().unwrap();
+    let first = w
+        .nodes
+        .iter()
+        .find(|n| n.0 == "Kick step 1: off")
+        .unwrap()
+        .2;
+    w.click_at(first.center());
+    w.settle();
+    let before = w.app.project.clip(t, c).unwrap().clone();
+    let source = before.pattern.as_ref().unwrap();
+    let count = w.app.edits.undo_len();
+    w.click_at(w.find("Shift left").center());
+    w.settle();
+    let after = w.app.project.clip(t, c).unwrap().pattern.as_ref().unwrap();
+    assert!(after.hit(0, 0, 0).is_none());
+    assert_eq!(source.hit(0, 0, 0), after.hit(0, 0, source.length - 1));
+    assert_eq!(w.app.edits.undo_len(), count + 1);
+    w.app.perform_undo(w.time);
+    assert_eq!(w.app.project.clip(t, c).unwrap(), &before);
 }

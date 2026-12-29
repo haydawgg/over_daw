@@ -45,6 +45,7 @@ impl DawApp {
         content_height: f32,
         ui_time: f64,
     ) {
+        self.layout.panes = Default::default();
         let usable = (content_height - 120.0).max(320.0);
         match preset {
             WorkspacePreset::Arrange => {

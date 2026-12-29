@@ -44,7 +44,18 @@ mod reference;
 
 const MAX_ACTIVITY_LOG: usize = 25;
 
+#[derive(Default, Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum ProducerTab {
+    #[default]
+    Ideas,
+    Review,
+    History,
+    Setup,
+}
+
 pub(crate) struct CoProducerState {
+    tab: ProducerTab,
+    shown_preview: Option<String>,
     journal: journal::View,
     endings: endings::Endings,
     trial: Option<endings::Trial>,
@@ -83,6 +94,17 @@ pub(crate) struct CoProducerState {
 }
 
 impl CoProducerState {
+    pub(crate) fn visible(&self) -> bool {
+        self.panel_open || self.ideas_open
+    }
+    pub(crate) fn toggle_panel(&mut self) {
+        self.panel_open = !self.visible();
+        self.ideas_open = false;
+        if self.panel_open && self.preview.is_some() {
+            self.tab = ProducerTab::Review;
+        }
+    }
+
     pub(crate) fn capture_arrangement(&mut self, scenario: crate::capture::Scenario) {
         use crate::capture::Scenario;
         self.arrangement.tab = match scenario {
@@ -93,6 +115,8 @@ impl CoProducerState {
     }
     pub(crate) fn from_settings(settings: &crate::app_settings::AppSettings) -> Self {
         Self {
+            tab: Default::default(),
+            shown_preview: None,
             journal: Default::default(),
             endings: Default::default(),
             trial: None,
@@ -460,122 +484,235 @@ impl DawApp {
         let _ = env.reply_tx.send(resp);
     }
 
-    pub(crate) fn draw_coproducer_window(&mut self, ctx: &egui::Context) {
-        if !self.coproducer.panel_open {
+    #[cfg(test)]
+    pub(crate) fn draw_clip_ideas(&mut self, ui: &mut egui::Ui) {
+        if let Some(mut dock) = self.reserve_producer(ui) {
+            self.draw_producer(&mut dock);
+        } else {
+            self.draw_coproducer_window(ui.ctx());
+        }
+    }
+
+    /// Reserve space before the central panel, but dispatch review actions only
+    /// after frame edits commit. This keeps a preview out of the active undo gesture.
+    pub(crate) fn reserve_producer(&self, ui: &mut egui::Ui) -> Option<egui::Ui> {
+        if !self.coproducer.visible() || ui.available_width() < 760. {
+            return None;
+        }
+        let max = (ui.available_width() - 430.).min(560.);
+        Some(
+            egui::Panel::right("producer_dock")
+                .resizable(true)
+                .default_size(380_f32.min(max))
+                .min_size(310.)
+                .max_size(max)
+                .show(ui, |ui| {
+                    let rect = ui.available_rect_before_wrap();
+                    let mut content = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt("producer_content")
+                            .max_rect(rect),
+                    );
+                    content.set_clip_rect(rect.intersect(ui.clip_rect()));
+                    content
+                })
+                .inner,
+        )
+    }
+
+    pub(crate) fn draw_producer(&mut self, ui: &mut egui::Ui) {
+        use ProducerTab::*;
+        let ctx = ui.ctx().clone();
+        let producer = &mut self.coproducer;
+        if !producer.visible() {
             return;
         }
-        let mut open = true;
-        let mut open_ideas = false;
-        // Open beside the AI button (top right, under the transport), not over the
-        // menu bar, and only as tall as its contents until the user resizes it.
-        let screen = ctx.content_rect();
-        let width = 440.0_f32.min(screen.width() - 24.0);
-        egui::Window::new("Co-Producer")
-            .id(crate::modal_focus::Window::CoProducer.id())
-            .open(&mut open)
-            .default_width(width)
-            .default_pos(egui::pos2(
-                screen.right() - width - 16.0,
-                screen.top() + 104.0,
-            ))
-            .max_height((screen.height() - 140.0).max(240.0))
-            .vscroll(true)
-            .resizable(true)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    let running = self.coproducer.is_running();
-                    let status = if !self.coproducer.enabled {
-                        ("Stopped", theme::palette::TEXT_FAINT)
-                    } else if !running {
-                        ("Error", theme::role::DANGER)
-                    } else if self.coproducer.read_only {
-                        ("Read-Only", theme::role::SOLO)
-                    } else if self.coproducer.propose_only {
-                        ("Propose only", theme::role::SOLO)
-                    } else {
-                        ("Available", theme::role::ONLINE)
-                    };
-                    ui.colored_label(status.1, format!("● {}", status.0));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .checkbox(&mut self.coproducer.enabled, "Allow AI clients")
-                            .changed()
-                        {
-                            if self.coproducer.enabled {
-                                self.ensure_coproducer_server(ctx);
-                            } else {
-                                self.stop_coproducer_server();
-                            }
-                        }
-                    });
-                });
-
-                if let Some(report) = self.latest_coproducer_bounce() {
-                    bounce::draw_report(ui, &report);
-                    let chosen = self
-                        .coproducer
-                        .preview
-                        .as_ref()
-                        .filter(|_| self.coproducer.trial.is_none())
-                        .map(|p| (p.id(), p.combined_range().is_some()));
-                    if let Some(args) = bounce::review_panel(ui, &report, chosen)
-                        && let Err(reason) = self.audition(ctx, &args)
-                    {
-                        self.coproducer.last_error = Some(reason);
-                    }
-                }
-                if let Some(err) = &self.coproducer.last_error {
-                    ui.colored_label(theme::role::DANGER, err);
-                }
-
-                ui.separator();
+        let id = producer.preview.as_ref().map(|p| p.id());
+        if producer.ideas_open && !producer.panel_open {
+            producer.tab = Ideas;
+        } else if id.is_some() && id != producer.shown_preview.as_deref() {
+            producer.tab = Review;
+            producer.ideas_open = false;
+        } else if id.is_none() && producer.tab == Review && producer.shown_preview.is_some() {
+            producer.tab = Ideas;
+        }
+        if producer.shown_preview.as_deref() != id {
+            producer.shown_preview = id.map(str::to_owned);
+        }
+        ui.horizontal(|ui| {
+            ui.label(theme::heading("Co-Producer"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add(
-                        theme::Button::new("Open clip ideas")
-                            .tooltip("Show local suggestions for the selected clip in a sidebar"),
+                        theme::Button::new("×")
+                            .small()
+                            .kind(theme::Kind::Ghost)
+                            .tooltip("Close Co-Producer"),
                     )
                     .clicked()
                 {
-                    self.coproducer.ideas_open = true;
-                    self.coproducer.arrangement_open = false;
-                    open_ideas = true;
+                    producer.panel_open = false;
+                    producer.ideas_open = false;
                 }
-                self.draw_client_access(ui);
-
-                ui.collapsing("Creative journal", |ui| self.draw_journal(ui));
-                self.draw_production_status(ui);
-                self.draw_endings(ui);
-                self.draw_batch_preview(ui);
-                if self.coproducer.memory.history().any(|r| r.2 == "applied") {
-                    ui.collapsing("Accepted proposals", |ui| {
-                        for (_, label, _) in self
-                            .coproducer
-                            .memory
-                            .history()
-                            .filter(|r| r.2 == "applied")
-                        {
-                            ui.small(label.trim_start_matches("Co-Producer: "));
-                        }
-                    });
-                }
-                ui.collapsing("Connect an AI client (MCP)", |ui| {
-                    self.draw_mcp_connection(ui, ctx)
-                });
-                ui.separator();
-                ui.label(theme::micro_heading("Recent Co-Producer Activity"));
-                if self.coproducer.activity_log.is_empty() {
-                    ui.weak("No AI activity yet. Tick Allow AI clients, then connect one above.");
-                } else {
-                    egui::ScrollArea::vertical()
-                        .max_height(140.0)
-                        .show(ui, |ui| {
-                            for line in &self.coproducer.activity_log {
-                                ui.small(line);
-                            }
-                        });
+                if producer.enabled {
+                    ui.colored_label(theme::role::ACCENT, "AI enabled");
                 }
             });
-        self.coproducer.panel_open = open && !open_ideas;
+        });
+        if !producer.visible() {
+            return;
+        }
+        ui.horizontal_wrapped(|ui| {
+            for (tab, label) in [
+                (Ideas, "Ideas"),
+                (
+                    Review,
+                    if producer.preview.is_some() {
+                        "Review •"
+                    } else {
+                        "Review"
+                    },
+                ),
+                (History, "History"),
+                (Setup, "Setup"),
+            ] {
+                if ui.selectable_value(&mut producer.tab, tab, label).changed() {
+                    producer.ideas_open = tab == Ideas;
+                    producer.panel_open = tab != Ideas;
+                }
+            }
+        });
+        ui.separator();
+        let tab = producer.tab;
+        if tab == Review && self.coproducer.preview.is_some() {
+            self.draw_batch_preview(ui);
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .id_salt(("producer_tab", tab))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if let Some(err) = &self.coproducer.last_error {
+                    ui.colored_label(theme::role::DANGER, err);
+                }
+                match tab {
+                    Ideas => {
+                        self.draw_ideas_content(ui);
+                        if !self.coproducer.arrangement_open {
+                            self.draw_endings(ui);
+                        }
+                    }
+                    Review => {
+                        self.draw_production_status(ui);
+                        if self.latest_coproducer_bounce().is_none() {
+                            ui.label(
+                                "Preview a suggestion in Ideas to compare it with the original.",
+                            );
+                        }
+                        self.draw_mix_report(ui, &ctx);
+                    }
+                    History => {
+                        ui.collapsing("Creative journal", |ui| self.draw_journal(ui));
+                        if self.coproducer.memory.history().any(|r| r.2 == "applied") {
+                            ui.collapsing("Accepted proposals", |ui| {
+                                for (_, label, _) in self
+                                    .coproducer
+                                    .memory
+                                    .history()
+                                    .filter(|r| r.2 == "applied")
+                                {
+                                    ui.small(label.trim_start_matches("Co-Producer: "));
+                                }
+                            });
+                        }
+                        ui.label(theme::micro_heading("Recent Co-Producer Activity"));
+                        if self.coproducer.activity_log.is_empty() {
+                            ui.weak("No AI activity yet. Connect a client in Setup.");
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .max_height(140.0)
+                                .show(ui, |ui| {
+                                    for line in &self.coproducer.activity_log {
+                                        ui.small(line);
+                                    }
+                                });
+                        }
+
+                        self.draw_mix_report(ui, &ctx);
+                    }
+                    Setup => self.draw_producer_setup(ui, &ctx),
+                }
+            });
+    }
+
+    fn draw_mix_report(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if let Some(report) = self.latest_coproducer_bounce() {
+            bounce::draw_report(ui, &report);
+            let chosen = self
+                .coproducer
+                .preview
+                .as_ref()
+                .filter(|_| self.coproducer.trial.is_none())
+                .map(|p| (p.id(), p.combined_range().is_some()));
+            if let Some(args) = bounce::review_panel(ui, &report, chosen)
+                && let Err(reason) = self.audition(ctx, &args)
+            {
+                self.coproducer.last_error = Some(reason);
+            }
+        }
+    }
+
+    fn draw_producer_setup(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal(|ui| {
+            let running = self.coproducer.is_running();
+            let status = if !self.coproducer.enabled {
+                ("Stopped", theme::palette::TEXT_FAINT)
+            } else if !running {
+                ("Error", theme::role::DANGER)
+            } else if self.coproducer.read_only {
+                ("Read-Only", theme::role::SOLO)
+            } else if self.coproducer.propose_only {
+                ("Propose only", theme::role::SOLO)
+            } else {
+                ("Available", theme::role::ONLINE)
+            };
+            ui.colored_label(status.1, format!("● {}", status.0));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .checkbox(&mut self.coproducer.enabled, "Allow AI clients")
+                    .changed()
+                {
+                    if self.coproducer.enabled {
+                        self.ensure_coproducer_server(ctx);
+                    } else {
+                        self.stop_coproducer_server();
+                    }
+                }
+            });
+        });
+
+        self.draw_client_access(ui);
+        ui.collapsing("Connect an AI client (MCP)", |ui| {
+            self.draw_mcp_connection(ui, ctx)
+        });
+    }
+
+    /// Compact windows use the same content, with enough height for the action row.
+    pub(crate) fn draw_coproducer_window(&mut self, ctx: &egui::Context) {
+        if !self.coproducer.visible() {
+            return;
+        }
+        let screen = ctx.content_rect();
+        let size = egui::vec2(
+            (screen.width() - 24.).clamp(200., 400.),
+            (screen.height() - 120.).clamp(160., 700.),
+        );
+        egui::Window::new("Co-Producer")
+            .id(crate::modal_focus::Window::CoProducer.id())
+            .title_bar(false)
+            .default_size(size)
+            .default_pos(egui::pos2(screen.right() - size.x - 12., 92.))
+            .show(ctx, |ui| self.draw_producer(ui));
     }
 
     fn draw_mcp_connection(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
