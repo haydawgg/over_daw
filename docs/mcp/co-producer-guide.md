@@ -39,7 +39,12 @@ can't see what an agent is doing outside the app.
    use `batch` with `dry_run: true` and a short description. Offer the proposed
    changes or `audition_preview`; in Edit mode after approval use `apply_preview` with its
    ID (one Undo step), or `discard_preview`. Preview again if the ID is stale.
-   Access to editing tools is not approval to change the song.
+   A staged local edit binds referenced audio on the changed tracks and their
+   upstream render dependencies (group members, return feeders and sidechain
+   sources, including sample references). Source substitution requires a fresh
+   dry run; unrelated mix tracks are not part of that local receipt. Recheck
+   full-mix auditions separately. Access to editing tools is not approval to
+   change the song.
 
 **Check access first.** Read `access.mode` from `get_overdaw_context` along
 with the current write blocker. In `read_only`, inspect the song. In

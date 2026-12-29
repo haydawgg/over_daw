@@ -412,3 +412,92 @@ fn mixing_existing_audio_checks_its_source_but_not_an_unrelated_track() {
     call(&mut h, "undo", json!({})).unwrap();
     assert_eq!(h.project, original);
 }
+
+#[test]
+fn group_mix_approval_binds_nested_audio_members_but_not_unrelated_media() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("Printed.wav");
+    let other = dir.path().join("Unrelated.wav");
+    write_test_stereo_wav(&source, 48_000, &[0.2; 480], &[0.2; 480]);
+    write_test_stereo_wav(&other, 48_000, &[0.1; 480], &[0.1; 480]);
+    let original_bytes = std::fs::read(&source).unwrap();
+    let mut h = TestHost::default();
+    let member = h.project.tracks[0].id;
+    let inner = h.project.add_group_track("Keys").unwrap();
+    let group = h.project.add_group_track("Music bus").unwrap();
+    let other_track = h.project.add_track("Unrelated").unwrap();
+    assert!(h.project.set_output_bus(member, Some(inner)));
+    assert!(h.project.set_output_bus(inner, Some(group)));
+    h.project
+        .add_audio_clip(member, "Printed", source.to_str().unwrap(), 0, 480)
+        .unwrap();
+    h.project
+        .add_audio_clip(other_track, "Other", other.to_str().unwrap(), 0, 480)
+        .unwrap();
+    let original = h.project.clone();
+    let depth = h.edits.undo_len();
+    let staged = call(
+        &mut h,
+        "batch",
+        json!({"dry_run":true,"actions":[
+            {"tool":"set_track_mix","args":{"track":group,"volume":0.37,"pan":0.25}}
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(h.project, original);
+    let approval = json!({"preview_id":staged["preview_id"]});
+    write_test_stereo_wav(&source, 48_000, &[0.45; 480], &[0.45; 480]);
+    let err = call(&mut h, "apply_preview", approval.clone()).unwrap_err();
+    assert!(err.contains("Source audio changed"), "{err}");
+    assert_eq!(h.project, original);
+    assert_eq!(h.edits.undo_len(), depth);
+    std::fs::write(&source, original_bytes).unwrap();
+    // A genuinely unrelated file does not become part of a targeted bus edit.
+    write_test_stereo_wav(&other, 48_000, &[0.6; 480], &[0.6; 480]);
+    call(&mut h, "apply_preview", approval).unwrap();
+    assert_eq!(h.project.track(group).unwrap().volume, 0.37);
+    assert_eq!(h.edits.undo_len(), depth + 1);
+    call(&mut h, "undo", json!({})).unwrap();
+    assert_eq!(h.project, original);
+}
+
+#[test]
+fn sidechain_compressor_approval_binds_unchanged_detector_media() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("Detector.wav");
+    write_test_stereo_wav(&source, 48_000, &[0.8; 480], &[0.8; 480]);
+    let original_bytes = std::fs::read(&source).unwrap();
+    let mut h = TestHost::default();
+    let target = h.project.tracks[0].id;
+    let detector = h.project.add_track("Detector").unwrap();
+    let silent = h.project.add_group_track("Detector-only bus").unwrap();
+    h.project.track_mut(silent).unwrap().volume = 0.;
+    assert!(h.project.set_output_bus(detector, Some(silent)));
+    h.project
+        .add_audio_clip(detector, "Detector", source.to_str().unwrap(), 0, 480)
+        .unwrap();
+    call(
+        &mut h,
+        "mount_plugin",
+        json!({"track":target,"plugin":"compressor","slot":"effect","sidechain_source":detector}),
+    )
+    .unwrap();
+    let original = h.project.clone();
+    let depth = h.edits.undo_len();
+    let staged=call(&mut h,"batch",json!({"dry_run":true,"actions":[
+        {"tool":"set_plugin_params","args":{"track":target,"slot":"effect","effect_index":0,"params":{"Threshold":-34,"Ratio":10}}}
+    ]})).unwrap();
+    assert_eq!(h.project, original);
+    let args = json!({"preview_id":staged["preview_id"]});
+    write_test_stereo_wav(&source, 48_000, &[0.01; 480], &[0.01; 480]);
+    let err = call(&mut h, "apply_preview", args.clone()).unwrap_err();
+    assert!(err.contains("Source audio changed"), "{err}");
+    assert_eq!(h.project, original);
+    assert_eq!(h.edits.undo_len(), depth);
+    std::fs::write(&source, original_bytes).unwrap();
+    call(&mut h, "apply_preview", args).unwrap();
+    assert_eq!(h.edits.undo_len(), depth + 1);
+    assert_ne!(h.project, original);
+    call(&mut h, "undo", json!({})).unwrap();
+    assert_eq!(h.project, original);
+}

@@ -203,17 +203,23 @@ fn capture_changed_media_receipt(
         .and_then(std::path::Path::parent)
         .unwrap_or(std::path::Path::new("."));
     let mut paths = std::collections::BTreeSet::new();
-    for t in &after.tracks {
-        // A MIDI revision can change the phrasing of a sampler or rack
-        // without changing its state blob. Likewise a mix/automation edit
-        // can change the contribution of existing timeline audio without
-        // touching the clip. Bind the current media on each edited track
-        // to the approval, not just newly changed clip and plug-in fields.
-        // Keep unchanged tracks out of this local receipt; full-mix audition
-        // verification is a separate responsibility.
-        if before.track(t.id) == Some(t) {
-            continue;
-        }
+    // A note/mix/automation edit may change existing media without changing
+    // the clip or plug-in state. A group/return mix or an insert's sidechain
+    // can also depend on audio on an *unchanged* upstream track. Use the
+    // same transitive dependency closure as native track/stem rendering.
+    // Do not bind unrelated mix tracks: a local preview is not a receipt
+    // for a verified full-mix audition or all downstream processing.
+    let edited: Vec<_> = after
+        .tracks
+        .iter()
+        .filter(|t| before.track(t.id) != Some(t))
+        .map(|t| t.id)
+        .collect();
+    let dependencies: std::collections::HashSet<_> =
+        daw_engine::export::audible_dependency_ids(after, &edited)
+            .into_iter()
+            .collect();
+    for t in after.tracks.iter().filter(|t| dependencies.contains(&t.id)) {
         for c in t.audio_clips.iter().chain(&t.frozen) {
             if !c.file_path.is_empty() {
                 paths.insert(root.join(&c.file_path));
