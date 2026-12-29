@@ -624,12 +624,14 @@ impl DawApp {
                     self.load_drum_pad_sample(track_id, pad, path, ui_time);
                 } else if let Some((track_id, tick)) = self.timeline.file_drop_target {
                     self.stop_sample_preview();
-                    self.import_audio_at(path, track_id, tick);
+                    let fit = self.samples.fit_for(&path);
+                    self.import_fitted(vec![path], fit, track_id, tick);
                 } else if let Some(tick) = self.timeline.file_drop_new_track_tick {
                     // Track creation waits for a successful decode (one
                     // atomic undo step via MediaUse::ImportNewTrack).
                     self.stop_sample_preview();
-                    self.import_audio_new_track(path, tick);
+                    let fit = self.samples.fit_for(&path);
+                    self.import_sample_new_track(path, fit, tick);
                 }
             }
 

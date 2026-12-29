@@ -10,6 +10,7 @@ pub mod multi_instrument;
 pub mod musical;
 pub mod profile;
 pub mod review;
+pub mod sample_facts;
 pub mod soundfont;
 pub mod stems;
 #[cfg(feature = "onnx")]

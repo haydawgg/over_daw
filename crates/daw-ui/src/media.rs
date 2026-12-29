@@ -7,6 +7,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use daw_core::{Command, DecodedAudio, PreparedAudioClips, Project};
 use daw_engine::{TempoClipRender, decode_audio_file};
 
+use daw_transcribe::sample_facts::SampleFacts;
+
+use crate::sample_browser::facts;
 use crate::{ClapPluginRole, DawApp, SelectedClip};
 
 pub(crate) enum MediaUse {
@@ -17,11 +20,14 @@ pub(crate) enum MediaUse {
         /// moves it to its own end for the next.
         next_tick: Arc<AtomicU64>,
         destination: std::sync::Weak<()>,
+        /// Tempo of a browser loop that should follow the song's.
+        fit: Option<SampleFacts>,
     },
     /// Drop-to-new-track: appends the track and clip atomically (one undo
     /// step) only after the decode succeeds.
     ImportNewTrack {
         tick: u64,
+        fit: Option<SampleFacts>,
     },
     Relink {
         previous: PathBuf,
@@ -30,8 +36,13 @@ pub(crate) enum MediaUse {
         previous: PathBuf,
     },
     Tempo(TempoClipRender),
-    /// Audition decode for the sample browser preview path.
-    Preview,
+    /// Audition decode for the sample browser preview path. `fit` is the
+    /// song's tempo, and the sample's where already known.
+    Preview {
+        fit: Option<(f64, Option<SampleFacts>)>,
+        /// Set once decoded: a loop that belongs on a bar of the song.
+        on_bar: bool,
+    },
     Reference(u64),
     /// Queued selections belong to one destination and one choice within it.
     DeviceSample {
@@ -115,7 +126,7 @@ impl MediaLoader {
         let session = Arc::new(AtomicU64::new(0));
         let active_session = Arc::clone(&session);
         std::thread::spawn(move || {
-            while let Ok(request) = input.recv() {
+            while let Ok(mut request) = input.recv() {
                 if request.session != active_session.load(Ordering::Relaxed) {
                     continue;
                 }
@@ -130,12 +141,23 @@ impl MediaLoader {
                         }
                     }
                     _ => {
-                        let decoded = match &request.usage {
+                        let mut decoded = match &request.usage {
                             MediaUse::Tempo(render) => {
                                 render.render().map_err(|err| err.to_string())
                             }
                             _ => decode_audio_file(&request.path).map_err(|err| err.to_string()),
                         };
+                        if let (
+                            Ok(audio),
+                            MediaUse::Preview {
+                                fit: Some((bpm, known)),
+                                on_bar,
+                            },
+                        ) = (&mut decoded, &mut request.usage)
+                        {
+                            (*audio, *on_bar) =
+                                facts::fit_audio(&request.path, Arc::clone(audio), *known, *bpm);
+                        }
                         Reply::Audio { request, decoded }
                     }
                 };
@@ -281,12 +303,31 @@ impl DawApp {
         self.import_audio_files_at(paths, track_id, tick);
     }
 
-    pub(crate) fn import_audio_at(&mut self, path: PathBuf, track_id: u64, tick: u64) {
-        self.import_audio_files_at(vec![path], track_id, tick);
-    }
-
     /// Imports onto one track, one file after the other from `tick`.
     pub(crate) fn import_audio_files_at(&mut self, paths: Vec<PathBuf>, track_id: u64, tick: u64) {
+        self.import_fitted(paths, None, track_id, tick);
+    }
+
+    /// Imports a sample at the playhead, fitted to the song when `fit` says how.
+    pub(crate) fn import_sample(&mut self, path: PathBuf, fit: Option<SampleFacts>, ui_time: f64) {
+        let Some(track_id) = self.active_track_id() else {
+            self.set_status("Select a track to import audio", true, ui_time);
+            return;
+        };
+        let tick = self
+            .project
+            .signature_map()
+            .floor(self.transport.playhead_tick, self.timeline.snap);
+        self.import_fitted(vec![path], fit, track_id, tick);
+    }
+
+    pub(crate) fn import_fitted(
+        &mut self,
+        paths: Vec<PathBuf>,
+        fit: Option<SampleFacts>,
+        track_id: u64,
+        tick: u64,
+    ) {
         let Some(track) = self.project.track(track_id) else {
             self.set_status(
                 "Import cancelled: track no longer exists",
@@ -318,6 +359,7 @@ impl DawApp {
                     track_id,
                     next_tick: Arc::clone(&next_tick),
                     destination: destination.clone(),
+                    fit,
                 },
             );
         }
@@ -325,7 +367,17 @@ impl DawApp {
 
     pub(crate) fn import_audio_new_track(&mut self, path: PathBuf, tick: u64) {
         self.media_loader
-            .request(path, MediaUse::ImportNewTrack { tick });
+            .request(path, MediaUse::ImportNewTrack { tick, fit: None });
+    }
+
+    pub(crate) fn import_sample_new_track(
+        &mut self,
+        path: PathBuf,
+        fit: Option<SampleFacts>,
+        tick: u64,
+    ) {
+        self.media_loader
+            .request(path, MediaUse::ImportNewTrack { tick, fit });
     }
 
     pub(crate) fn is_soundfont_reference(&self, path: &Path) -> bool {
@@ -493,7 +545,7 @@ impl DawApp {
                     // Only clear the pending marker when the failed load is
                     // the one still pending; a stale error must not cancel
                     // a newer preview request.
-                    if matches!(usage, MediaUse::Preview)
+                    if matches!(usage, MediaUse::Preview { .. })
                         && self.samples.preview_pending.as_deref() == Some(path.as_path())
                     {
                         self.samples.preview_pending = None;
@@ -517,16 +569,20 @@ impl DawApp {
                     }
                     continue;
                 }
-                MediaUse::Preview => {
+                MediaUse::Preview { on_bar, .. } => {
                     if self.samples.preview_pending.as_deref() == Some(path.as_path()) {
                         self.samples.preview_pending = None;
-                        self.send_command(Command::PreviewAudio(Some(Arc::clone(&buffer))));
+                        self.send_command(if on_bar {
+                            Command::PreviewOnBar(Arc::clone(&buffer))
+                        } else {
+                            Command::PreviewAudio(Some(Arc::clone(&buffer)))
+                        });
                         self.samples.previewing = Some(path.clone());
                     }
                     // Audition buffers never enter the session cache.
                     continue;
                 }
-                MediaUse::ImportNewTrack { tick } => {
+                MediaUse::ImportNewTrack { tick, fit } => {
                     if self.project.tracks.len() >= daw_core::MAX_TRACKS {
                         continue;
                     }
@@ -554,6 +610,9 @@ impl DawApp {
                     };
                     if let Some(clip) = self.project.audio_clip_mut(track_id, id) {
                         clip.source_window_secs = Some(buffer.duration_secs());
+                        if let Some(fit) = &fit {
+                            facts::fit_clip(clip, fit, &tempo);
+                        }
                     }
                     // Track + clip land as one atomic undo step. A rejected
                     // edit (too large to save) must not reach the engine.
@@ -571,6 +630,7 @@ impl DawApp {
                     track_id,
                     next_tick,
                     destination,
+                    fit,
                 } => {
                     let tick = next_tick.load(Ordering::Relaxed);
                     if destination.upgrade().is_none()
@@ -609,6 +669,9 @@ impl DawApp {
                     };
                     if let Some(clip) = self.project.audio_clip_mut(track_id, id) {
                         clip.source_window_secs = Some(buffer.duration_secs());
+                        if let Some(fit) = &fit {
+                            facts::fit_clip(clip, fit, &tempo);
+                        }
                     }
                     if !self.commit_edit(&before, crate::edit::Sync::NONE) {
                         continue;
@@ -1432,6 +1495,36 @@ mod tests {
         panic!("media loader did not drain");
     }
 
+    #[test]
+    fn a_fitted_loop_follows_the_song_and_undoes_in_one_step() {
+        let dir = tempfile::tempdir().unwrap();
+        // Two bars at 100 BPM.
+        let path = dir.path().join("Keys 100bpm.wav");
+        daw_engine::write_recording_wav(&path, 8_000, &vec![0.1; 2 * 38_400]).unwrap();
+        let fit = SampleFacts {
+            seconds: 4.8,
+            bpm: Some(100.0),
+            ..Default::default()
+        };
+        let mut app = DawApp::new();
+        app.project = crate::empty_project();
+        app.project.transport.bpm = 125.0;
+        let track = app.project.tracks[0].id;
+        let two_bars = 8 * u64::from(daw_core::PPQ);
+        for (fit, length) in [(Some(fit), two_bars), (None, 10 * u64::from(daw_core::PPQ))] {
+            let before = app.project.tracks.clone();
+            app.import_fitted(vec![path.clone()], fit, track, two_bars);
+            drain_imports(&mut app);
+            let clip = &app.project.tracks[0].audio_clips[0];
+            assert_eq!(
+                (clip.follow_tempo, clip.length_ticks),
+                (fit.is_some(), length)
+            );
+            app.perform_undo(0.0);
+            assert_eq!(app.project.tracks, before);
+        }
+    }
+
     #[derive(Debug)]
     struct Dropped(PathBuf);
 
@@ -1512,7 +1605,7 @@ mod tests {
         let mut app = DawApp::new();
         let add = |app: &mut DawApp| app.project.add_track("Guitar").unwrap();
         let old = app.edit(crate::edit::Sync::TRACKS, add);
-        app.import_audio_at(path.clone(), old, 0);
+        app.import_audio_files_at(vec![path.clone()], old, 0);
         // Even a fast decode cannot apply until the next poll.
         app.perform_undo(0.);
         assert!(app.project.track(old).is_none());
@@ -1520,7 +1613,7 @@ mod tests {
         assert_eq!(old, new, "the new track must exercise ID reuse");
         let before = app.project.clone();
         // A fresh drop on the replacement is still valid, even for the same WAV.
-        app.import_audio_at(path, new, 960);
+        app.import_audio_files_at(vec![path], new, 960);
         drain_imports(&mut app);
         let clips = &app.project.track(new).unwrap().audio_clips;
         assert_eq!(clips.len(), 1);
@@ -1549,9 +1642,9 @@ mod tests {
             app.project.add_track("Temporary").unwrap()
         });
         app.edit(crate::edit::Sync::NONE, |app| app.project.add_marker(960));
-        app.import_audio_at(path.clone(), stable, 0);
-        app.import_audio_at(path.clone(), removed, 240);
-        app.import_audio_at(path, stable, 480);
+        app.import_audio_files_at(vec![path.clone()], stable, 0);
+        app.import_audio_files_at(vec![path.clone()], removed, 240);
+        app.import_audio_files_at(vec![path], stable, 480);
         app.jump_history(-2, 0.);
         assert!(app.project.track(removed).is_none());
         app.perform_redo(0.);

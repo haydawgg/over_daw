@@ -155,7 +155,7 @@ fn coalesces(previous: &Command, next: &Command) -> bool {
         | (SetMidiControlTable(_), SetMidiControlTable(_))
         | (SetMidiLearnArmed(_), SetMidiLearnArmed(_))
         | (SetReference { .. }, SetReference { .. })
-        | (PreviewAudio(_), PreviewAudio(_))
+        | (PreviewAudio(_) | PreviewOnBar(_), PreviewAudio(_) | PreviewOnBar(_))
         | (SetPreviewGain(_), SetPreviewGain(_)) => true,
         (SetTrackVolume { track_id: a, .. }, SetTrackVolume { track_id: b, .. })
         | (SetTrackPan { track_id: a, .. }, SetTrackPan { track_id: b, .. })
