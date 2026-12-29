@@ -1000,3 +1000,51 @@ fn linked_audio_edges_are_atomic_and_return_each_microphones_pieces() {
     assert!(call(&mut h, "edit_audio_clips", split).is_err());
     assert_eq!(h.project, mismatched);
 }
+
+#[test]
+fn tempo_edit_cannot_manufacture_a_microphone_link_from_unpaired_prints() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    h.project.transport.bpm = 120.0;
+    let close = h.project.add_track("Near").unwrap();
+    let room = h.project.add_track("Far").unwrap();
+    for id in [close, room] {
+        h.project.track_mut(id).unwrap().edit_group = 1;
+    }
+    let mut add = |track, name, ticks: u64, follow| {
+        let id = h
+            .project
+            .add_audio_clip(track, name, "original.wav", 1920, ticks)
+            .unwrap();
+        let c = h.project.audio_clip_mut(track, id).unwrap();
+        c.follow_tempo = follow;
+        c.source_window_secs = Some(ticks as f64 / 1920.0);
+        id
+    };
+    let a = add(close, "Near performance", 5760, false);
+    let b = add(room, "Not the same performance", 4320, true);
+    let original = h.project.clone();
+    assert!(original.linked_audio_members(close, a).is_none());
+    assert!(original.linked_audio_members(room, b).is_none());
+    for dry in [true, false] {
+        let err = call(
+            &mut h,
+            "batch",
+            json!({"dry_run":dry,"actions":[
+                {"tool":"set_tempo_meter_loop","args":{"bpm":90}}
+            ]}),
+        )
+        .unwrap_err();
+        assert!(err.contains("linked microphones"), "{err}");
+        assert_eq!(h.project, original);
+        assert_eq!(h.edits.history().undo_len(), 0);
+    }
+    assert!(call(&mut h, "set_tempo_meter_loop", json!({"bpm":90})).is_err());
+    assert_eq!(h.project, original);
+    call(&mut h, "set_tempo_meter_loop", json!({"bpm":100})).unwrap();
+    assert!(h.project.linked_audio_members(close, a).is_none());
+    call(&mut h, "undo", json!({})).unwrap();
+    assert_eq!(h.project, original);
+    call(&mut h, "redo", json!({})).unwrap();
+    assert_eq!(h.project.transport.bpm, 100.0);
+}

@@ -275,7 +275,44 @@ impl Project {
         TempoMap::new(self.transport.bpm, &self.tempo_points)
     }
 
+    /// Publishes a song tempo/map edit only when every microphone clip retains
+    /// its exact linked edit scope. A previously incomplete group may stay
+    /// incomplete, but a tempo change must not silently create a new pairing.
+    pub fn set_tempo_map(
+        &mut self,
+        bpm: f64,
+        mut points: Vec<TempoPoint>,
+    ) -> Result<bool, &'static str> {
+        let bpm = clamp_bpm(bpm);
+        normalize_tempo_points(&mut points);
+        if self.transport.bpm == bpm && self.tempo_points == points {
+            return Ok(false);
+        }
+        let before = self.tempo_map();
+        let mut trial = self.clone();
+        trial.transport.bpm = bpm;
+        trial.tempo_points = points;
+        trial.retime_audio_for_tempo(&before);
+        if before != trial.tempo_map() {
+            for track in self.tracks.iter().filter(|track| track.edit_group != 0) {
+                for clip in &track.audio_clips {
+                    if self.linked_audio_members(track.id, clip.id)
+                        != trial.linked_audio_members(track.id, clip.id)
+                    {
+                        return Err(
+                            "Tempo change would misalign linked microphones or match a different take. Unlink tracks or match Follow Tempo settings first.",
+                        );
+                    }
+                }
+            }
+        }
+        *self = trial;
+        Ok(true)
+    }
+
     /// Applies a tempo edit and keeps existing audio at its original speed.
+    /// For user-facing tempo changes, use [Self::set_tempo_map] to also
+    /// protect linked recording identities.
     pub fn retime_audio_for_tempo(&mut self, before: &TempoMap) {
         let after = self.tempo_map();
         if *before == after {

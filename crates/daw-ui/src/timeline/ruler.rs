@@ -39,6 +39,7 @@ impl TimelineView {
                     end_tick: canvas_ticks,
                 },
                 project,
+                &mut out.status,
             );
             out.tempo_changed |= changed;
             out.discrete_edited |= changed;

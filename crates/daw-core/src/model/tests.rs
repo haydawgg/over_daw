@@ -8245,3 +8245,75 @@ fn copying_midi_context_does_not_invent_unknown_resume_or_replay_pending_only_pr
     assert_eq!(at(3840), [(C(0), 1)]);
     assert_eq!(at(4800), [(C(0), 0), (P, 8)]);
 }
+
+#[test]
+fn tempo_map_edits_preserve_linked_recording_identity_including_unmatched_clips() {
+    let mut p = Project::default();
+    p.tracks.clear();
+    p.transport.bpm = 120.0;
+    let a = p.add_track("Near").unwrap();
+    let b = p.add_track("Far").unwrap();
+    for t in [a, b] {
+        p.track_mut(t).unwrap().edit_group = 1;
+    }
+    let x = p.add_audio_clip(a, "Near", "near.wav", 1920, 5760).unwrap();
+    let y = p.add_audio_clip(b, "Far", "far.wav", 1920, 4320).unwrap();
+    p.audio_clip_mut(a, x).unwrap().source_window_secs = Some(3.0);
+    let c = p.audio_clip_mut(b, y).unwrap();
+    c.follow_tempo = true;
+    c.source_window_secs = Some(2.25);
+    assert!(p.linked_audio_members(a, x).is_none());
+    let initial = p.clone();
+    // This is exactly the prior desktop tempo operation: it creates a link
+    // although the source files represent two different performances.
+    let mut old_path = p.clone();
+    let prior = old_path.tempo_map();
+    old_path.transport.bpm = 90.0;
+    old_path.retime_audio_for_tempo(&prior);
+    assert_eq!(
+        old_path.linked_audio_members(a, x).unwrap(),
+        vec![(a, x), (b, y)]
+    );
+    assert!(p.set_tempo_map(90.0, vec![]).is_err());
+    assert_eq!(p, initial);
+    // A marker at the clip start is the second route to the same collision.
+    assert!(
+        p.set_tempo_map(
+            120.0,
+            vec![TempoPoint {
+                tick: 1920,
+                bpm: 90.0
+            }]
+        )
+        .is_err()
+    );
+    assert_eq!(p, initial);
+    assert_eq!(p.set_tempo_map(110.0, vec![]), Ok(true));
+    assert!(p.linked_audio_members(a, x).is_none());
+    assert_eq!(p.set_tempo_map(110.0, vec![]), Ok(false));
+    // Both microphones genuinely belong to the same take and use the same
+    // natural-speed time mapping. A legitimate tempo edit remains possible.
+    p = initial;
+    let c = p.audio_clip_mut(b, y).unwrap();
+    c.follow_tempo = false;
+    c.source_window_secs = Some(3.0);
+    c.length_ticks = 5760;
+    let expected = vec![(a, x), (b, y)];
+    assert_eq!(p.linked_audio_members(a, x).unwrap(), expected);
+    assert_eq!(
+        p.set_tempo_map(
+            120.0,
+            vec![TempoPoint {
+                tick: 1920,
+                bpm: 90.0
+            }]
+        ),
+        Ok(true)
+    );
+    assert_eq!(p.audio_clip(a, x).unwrap().length_ticks, 4320);
+    assert_eq!(p.audio_clip(b, y).unwrap().length_ticks, 4320);
+    assert_eq!(p.linked_audio_members(a, x).unwrap(), expected);
+    assert_eq!(p.set_tempo_map(120.0, vec![]), Ok(true));
+    assert_eq!(p.audio_clip(a, x).unwrap().length_ticks, 5760);
+    assert_eq!(p.linked_audio_members(a, x).unwrap(), expected);
+}
