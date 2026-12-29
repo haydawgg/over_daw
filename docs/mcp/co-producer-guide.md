@@ -42,8 +42,11 @@ can't see what an agent is doing outside the app.
    A staged local edit binds referenced audio on the changed tracks and their
    upstream render dependencies (group members, return feeders and sidechain
    sources, including sample references). Source substitution requires a fresh
-   dry run; unrelated mix tracks are not part of that local receipt. Recheck
-   full-mix auditions separately. Access to editing tools is not approval to
+   dry run; unrelated mix tracks are not part of that local receipt. An actual
+   master fader, mono, effect or automation change instead binds the sources
+   and active devices needed by the native Master render, including detector
+   feeds. Muted, non-solo and unrelated hardware-monitor sources are excluded
+   under the same render rules. Recheck full-mix auditions separately. Access to editing tools is not approval to
    change the song.
 
 **Check access first.** Read `access.mode` from `get_overdaw_context` along

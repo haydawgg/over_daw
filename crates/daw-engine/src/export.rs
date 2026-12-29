@@ -684,9 +684,14 @@ pub fn audible_dependency_ids(project: &Project, taps: &[u64]) -> Vec<u64> {
     audible
 }
 
+/// Tracks whose media or devices the native offline Master render needs.
 /// Work back from the master, keeping sends and detector feeds that
-/// bypass an otherwise muted parent.
-pub(crate) fn master_dependencies(project: &Project) -> Vec<u64> {
+/// bypass an otherwise muted parent, then apply the same solo and track
+/// limits as the render. Hardware-only routes without a Master dependency
+/// are excluded. This is possible signal-path coverage, not a waveform or
+/// exact loudness analysis.
+#[must_use]
+pub fn master_render_dependency_ids(project: &Project) -> Vec<u64> {
     let mut taps: Vec<_> = project
         .tracks
         .iter()
@@ -709,7 +714,25 @@ pub(crate) fn master_dependencies(project: &Project) -> Vec<u64> {
                     .is_some_and(|track| !muted_for_render(project, track))
             }),
     );
-    audible_dependency_ids(project, &taps)
+    let dependencies = audible_dependency_ids(project, &taps);
+    let any_solo = project
+        .tracks
+        .iter()
+        .take(MAX_TRACKS)
+        .any(|track| track.solo && !track.is_return());
+    project
+        .tracks
+        .iter()
+        .take(MAX_TRACKS)
+        .filter(|track| {
+            !track.muted
+                && dependencies.contains(&track.id)
+                && (!any_solo
+                    || track.is_return()
+                    || daw_core::Track::solo_audible(track, &project.tracks))
+        })
+        .map(|track| track.id)
+        .collect()
 }
 
 /// Renders selected instrument and audio tracks together to a stereo WAV.
@@ -1388,13 +1411,8 @@ fn render_to_wav_inner(
     // capped at `max_auto_tail_frames`).
     let mut chain_tails = std::collections::HashMap::new();
     let mut master_tail_frames = 0_u64;
-    let any_solo = render_project
-        .tracks
-        .iter()
-        .take(MAX_TRACKS)
-        .any(|track| track.solo && !track.is_return());
     let rendering_stems = !track_flags.stem_taps.is_empty();
-    let master_ids = master_dependencies(render_project);
+    let master_ids = master_render_dependency_ids(render_project);
     for track in render_project
         .tracks
         .iter()
@@ -1404,11 +1422,7 @@ fn render_to_wav_inner(
                 && (if rendering_stems {
                     track_flags.audible_ids.contains(&track.id)
                 } else {
-                    !track.muted
-                        && master_ids.contains(&track.id)
-                        && (!any_solo
-                            || track.is_return()
-                            || daw_core::Track::solo_audible(track, &render_project.tracks))
+                    master_ids.contains(&track.id)
                 })
         })
     {

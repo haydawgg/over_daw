@@ -207,8 +207,9 @@ fn capture_changed_media_receipt(
     // the clip or plug-in state. A group/return mix or an insert's sidechain
     // can also depend on audio on an *unchanged* upstream track. Use the
     // same transitive dependency closure as native track/stem rendering.
-    // Do not bind unrelated mix tracks: a local preview is not a receipt
-    // for a verified full-mix audition or all downstream processing.
+    // A local preview does not bind unrelated mix tracks or certify a
+    // full-mix audition. An actual master processing edit, however, targets
+    // the complete Master render rather than a single track strip.
     let edited: Vec<_> = after
         .tracks
         .iter()
@@ -226,6 +227,52 @@ fn capture_changed_media_receipt(
             }
         }
         for cfg in t.clap_instrument.iter().chain(&t.clap_effects) {
+            for name in daw_engine::sample_refs::sample_ref_paths(&cfg.plugin_id, &cfg.state_blob) {
+                if !name.is_empty() {
+                    paths.insert(root.join(name));
+                }
+            }
+        }
+    }
+    if before.master_volume != after.master_volume
+        || before.master_mono != after.master_mono
+        || before.master_effects != after.master_effects
+        || before.master_volume_automation != after.master_volume_automation
+        || before.master_param_automation != after.master_param_automation
+    {
+        // Match the offline Master renderer's own source selection. A
+        // muted/non-solo/monitor-only source does not suddenly become part
+        // of a master fader receipt. Keep local edited-track coverage above,
+        // including its conservative coverage of dormant project media.
+        let master_ids = daw_engine::export::master_render_dependency_ids(after);
+        for t in after.tracks.iter().filter(|t| master_ids.contains(&t.id)) {
+            for c in t
+                .playback_audio_clips()
+                .iter()
+                .filter(|c| !c.muted && c.gain > 0.0)
+            {
+                if !c.file_path.is_empty() {
+                    paths.insert(root.join(&c.file_path));
+                }
+            }
+            if !t.is_frozen() {
+                for cfg in t
+                    .clap_instrument
+                    .iter()
+                    .chain(&t.clap_effects)
+                    .filter(|cfg| !cfg.bypassed)
+                {
+                    for name in
+                        daw_engine::sample_refs::sample_ref_paths(&cfg.plugin_id, &cfg.state_blob)
+                    {
+                        if !name.is_empty() {
+                            paths.insert(root.join(name));
+                        }
+                    }
+                }
+            }
+        }
+        for cfg in after.master_effects.iter().filter(|cfg| !cfg.bypassed) {
             for name in daw_engine::sample_refs::sample_ref_paths(&cfg.plugin_id, &cfg.state_blob) {
                 if !name.is_empty() {
                     paths.insert(root.join(name));
