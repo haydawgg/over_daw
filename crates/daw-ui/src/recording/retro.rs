@@ -180,10 +180,60 @@ impl DawApp {
                 )
             })
         };
-        let parts = pair_parts(&phrase, tick_of, self.capture_fallback());
+        if let Some(dest) = self.place_phrase(&phrase, tick_of, ui_time) {
+            self.retro.finish_idea();
+            self.set_undoable_status(format!("Captured phrase on {dest}"), ui_time);
+        }
+    }
+
+    /// Adds an earlier idea at the playhead, on the instruments it was played
+    /// on. One played along with the song keeps its place within the bar.
+    pub(crate) fn recover_idea(&mut self, id: u64, ui_time: f64) {
+        if self.recording.session.is_some() || self.recording.is_finalizing() {
+            self.set_status("Finish recording before adding an idea", true, ui_time);
+            return;
+        }
+        let Some(idea) = self.retro.all_ideas().into_iter().find(|i| i.id == id) else {
+            return;
+        };
+        let Some(first) = idea.events.first() else {
+            return;
+        };
+        let meter = self.project.signature_map();
+        let playhead = self.transport.playhead_tick;
+        let anchor = if first.song_tick.is_some() {
+            meter.bar_tick(meter.bar_index(playhead))
+        } else {
+            meter.floor(playhead, self.timeline.snap)
+        };
+        let from = first
+            .song_tick
+            .map_or(0, |t| meter.bar_tick(meter.bar_index(t)));
+        let tempo = self.project.tempo_map();
+        let start = first.at_ns;
+        let tick_of = |e: &RetroEvent| match e.song_tick {
+            Some(t) => anchor.saturating_add(t.saturating_sub(from)),
+            None => tempo.seconds_to_tick(
+                tempo.tick_to_seconds(anchor) + e.at_ns.saturating_sub(start) as f64 / 1e9,
+            ),
+        };
+        if let Some(dest) = self.place_phrase(&idea.events, tick_of, ui_time) {
+            self.set_undoable_status(format!("Added idea to {dest}"), ui_time);
+        }
+    }
+
+    /// Commits `phrase` as one undo step and returns where it went. On
+    /// failure the status says why and the phrase stays available.
+    fn place_phrase(
+        &mut self,
+        phrase: &[RetroEvent],
+        tick_of: impl Fn(&RetroEvent) -> u64,
+        ui_time: f64,
+    ) -> Option<String> {
+        let parts = pair_parts(phrase, tick_of, self.capture_fallback());
         if parts.is_empty() {
             self.set_status("No played notes to capture", true, ui_time);
-            return;
+            return None;
         }
         if parts.contains_key(&None) {
             self.set_status(
@@ -191,7 +241,7 @@ impl DawApp {
                 true,
                 ui_time,
             );
-            return;
+            return None;
         }
         if parts
             .keys()
@@ -203,7 +253,7 @@ impl DawApp {
                 true,
                 ui_time,
             );
-            return;
+            return None;
         }
         self.snapshot_clap_states_into_project();
         let before = self.project.clone();
@@ -223,20 +273,18 @@ impl DawApp {
         }
         // Reject an over-budget *edit* without losing the buffered performance.
         if !self.commit_edit(&before, crate::edit::Sync::NONE) {
-            return;
+            return None;
         }
         if let Some((t, c)) = selection {
             self.selected_track_id = Some(t);
             self.selected_clip = Some(SelectedClip::Midi(c));
         }
         self.sync_sequence_to_engine();
-        self.retro.clear();
-        let dest = if count <= 2 {
+        Some(if count <= 2 {
             names.join(" + ")
         } else {
             format!("{count} tracks")
-        };
-        self.set_undoable_status(format!("Captured phrase on {dest}"), ui_time);
+        })
     }
 }
 

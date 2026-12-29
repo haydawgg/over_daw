@@ -48,6 +48,8 @@ pub(crate) enum Scenario {
     Shortcuts,
     /// Help ▸ Quick Guide over the demo.
     Guide,
+    /// Idea History with two played phrases over the demo.
+    Ideas,
     /// The demo with the Range tool selecting bars 2–3 on two tracks, and
     /// the bass row made taller.
     Range,
@@ -124,6 +126,7 @@ impl Capture {
             Ok("bindings") => Scenario::Bindings,
             Ok("shortcuts") => Scenario::Shortcuts,
             Ok("guide") => Scenario::Guide,
+            Ok("ideas") => Scenario::Ideas,
             Ok("range") => Scenario::Range,
             Ok("panels") => Scenario::Panels,
             Ok("recording") => Scenario::Recording,
@@ -408,6 +411,10 @@ impl DawApp {
             }
             Scenario::Shortcuts => self.layout.show_shortcuts = true,
             Scenario::Guide => self.layout.show_guide = true,
+            Scenario::Ideas => {
+                self.layout.show_keyboard_panel = true;
+                self.play_example_ideas();
+            }
             Scenario::Range => {
                 let bar = self.project.transport.time_signature.ticks_per_bar();
                 let ids: Vec<u64> = self.project.tracks.iter().map(|t| t.id).collect();
