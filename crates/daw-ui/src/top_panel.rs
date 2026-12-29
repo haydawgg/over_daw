@@ -285,7 +285,13 @@ impl DawApp {
                     });
                     ui.menu_button("Transport", |ui| {
                         ui.set_min_width(220.0);
-                        for id in [Id::Play, Id::Stop, Id::Record, Id::Capture] {
+                        for id in [
+                            Id::Play,
+                            Id::Stop,
+                            Id::Record,
+                            Id::Capture,
+                            Id::IdeaHistory,
+                        ] {
                             self.command_item(ui, id, ui_time);
                         }
                         ui.separator();

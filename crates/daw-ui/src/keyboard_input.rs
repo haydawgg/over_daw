@@ -492,6 +492,20 @@ impl DawApp {
                         let time = ui.input(|i| i.time);
                         self.run_command(Id::Capture, ui.ctx(), time);
                     }
+                    if ui
+                        .add(
+                            Button::new("Ideas")
+                                .small()
+                                .kind(theme::Kind::Ghost)
+                                .tooltip(
+                                    Id::IdeaHistory
+                                        .hint(ui.ctx(), "Hear and add earlier phrases you played"),
+                                ),
+                        )
+                        .clicked()
+                    {
+                        self.toggle_ideas();
+                    }
 
                     if let Some(t) = self.active_track_id().and_then(|id| self.project.track(id))
                         && t.accepts_clips()

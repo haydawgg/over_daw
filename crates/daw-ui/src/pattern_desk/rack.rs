@@ -47,7 +47,7 @@ impl DawApp {
         };
         // Triplet and 32nd lanes are edited in the full step editor.
         if cell.lane >= 16
-            || cell.step >= p.length
+            || cell.step >= p.lane_loop(cell.lane)
             || cell.bank >= 4
             || p.grid(cell.lane) != daw_core::steps::StepGrid::Sixteenth
         {
@@ -123,9 +123,10 @@ impl DawApp {
             return;
         }
         let mut draft = p.clone();
-        let by = if right { 1 } else { p.length - 1 };
-        for step in 0..p.length {
-            draft.set(bank, lane, (step + by) % p.length, p.hit(bank, lane, step));
+        let steps = p.lane_loop(lane);
+        let by = if right { 1 } else { steps - 1 };
+        for step in 0..steps {
+            draft.set(bank, lane, (step + by) % steps, p.hit(bank, lane, step));
         }
         if draft != *p {
             self.edit(edit::Sync::SEQUENCE, |app| {
@@ -249,7 +250,7 @@ impl DawApp {
                     ui.label(RichText::new(format!("Shift {}",name(usize::from(lane)))).strong().color(BRASS));
                     let can_shift = !locked
                         && p.grid(lane) == daw_core::steps::StepGrid::Sixteenth
-                        && (0..p.length).any(|step| p.hit(bank, lane, step).is_some());
+                        && (0..p.lane_loop(lane)).any(|step| p.hit(bank, lane, step).is_some());
                     for (right, button) in [(false, "Shift left"), (true, "Shift right")] {
                         if ui
                             .add_enabled(can_shift, egui::Button::new(button).small())
@@ -280,6 +281,9 @@ impl DawApp {
                     .get((step_no / u64::from(p.length.max(1))) as usize % p.chain.len().max(1))
                     .copied()
                     .unwrap_or(p.solo);
+                // Position in the whole chain, for lanes with their own length.
+                let chain_step =
+                    step_no % (u64::from(p.length.max(1)) * p.chain.len().max(1) as u64);
                 let live = if in_range && bank == bank_now {
                     Some((step_no % u64::from(p.length.max(1))) as u8)
                 } else {
@@ -375,16 +379,27 @@ impl DawApp {
                                     );
                                     return;
                                 }
+                                let cycle = p.lane_loop(lane as u8);
+                                let live =
+                                    live.map(|_| (chain_step % u64::from(cycle)) as u8);
                                 for col in 0..per_page {
-                                    let step = col + offset;
+                                    // A repeat of a short lane edits the step it repeats.
+                                    let column = col + offset;
+                                    let step = column % cycle;
+                                    let echo = column >= cycle;
+                                    let live = live.filter(|_| !echo);
                                     let hit = p.hit(bank, lane as u8, step);
                                     let fill = match hit {
+                                        Some(_) if echo => crate::step_editor::lane_tint(lane)
+                                            .gamma_multiply(0.22),
+                                        None if echo => SLATE.gamma_multiply(0.45),
                                         Some(h) if h.accent => BRASS,
                                         Some(_) => crate::step_editor::lane_tint(lane),
                                         None if (col / 4).is_multiple_of(2) => SLATE,
                                         None => STRIPE,
                                     };
                                     let symbol = match hit {
+                                        _ if echo => "",
                                         Some(h) if h.accent => "!",
                                         Some(_) => "•",
                                         None => "",
@@ -584,6 +599,8 @@ fn velocity_lane(
             .position(|c| x < c.max + 1.5)
             .unwrap_or(view.cols.len() - 1) as u8
     };
+    let cycle = view.pattern.lane_loop(view.lane);
+    let enabled = enabled && view.offset < cycle;
     let mut stroke = None;
     if enabled
         && let Some(pos) = r.interact_pointer_pos()
@@ -591,7 +608,7 @@ fn velocity_lane(
             || (r.clicked() && press.is_none()))
     {
         let to = (
-            view.offset + column_at(pos.x),
+            (view.offset + column_at(pos.x)).min(cycle - 1),
             crate::step_editor::velocity_at(plot, pos.y),
         );
         stroke = Some((press.unwrap_or(to), to));
@@ -626,6 +643,17 @@ fn velocity_lane(
         let column = Rect::from_x_y_ranges(*x, (plot.top() + 1.)..=(plot.bottom() - 1.));
         if col / 4 % 2 == 1 {
             painter.rect_filled(column, 2., STRIPE);
+        }
+        if step >= cycle {
+            if let Some(h) = view.pattern.hit(view.bank, view.lane, step % cycle) {
+                let top = level(f32::from(h.velocity)).min(column.bottom() - 2.);
+                painter.rect_filled(
+                    column.with_min_y(top).shrink2(vec2(1., 0.)),
+                    2.,
+                    crate::step_editor::lane_tint(usize::from(view.lane)).gamma_multiply(0.18),
+                );
+            }
+            continue;
         }
         let Some(h) = view.pattern.hit(view.bank, view.lane, step) else {
             painter.circle_stroke(

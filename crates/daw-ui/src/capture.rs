@@ -48,6 +48,8 @@ pub(crate) enum Scenario {
     Shortcuts,
     /// Help ▸ Quick Guide over the demo.
     Guide,
+    /// Idea History with two played phrases over the demo.
+    Ideas,
     /// The demo with the Range tool selecting bars 2–3 on two tracks, and
     /// the bass row made taller.
     Range,
@@ -84,6 +86,8 @@ pub(crate) enum Scenario {
     /// the strip below, and the library's instruments (one starred, one
     /// recent) docked beside it; the inspector's Instrument tab links there.
     DevicesUnder,
+    /// The piano roll with its Shape row open.
+    Shape,
 }
 
 pub(crate) struct Capture {
@@ -124,6 +128,7 @@ impl Capture {
             Ok("bindings") => Scenario::Bindings,
             Ok("shortcuts") => Scenario::Shortcuts,
             Ok("guide") => Scenario::Guide,
+            Ok("ideas") => Scenario::Ideas,
             Ok("range") => Scenario::Range,
             Ok("panels") => Scenario::Panels,
             Ok("recording") => Scenario::Recording,
@@ -135,6 +140,7 @@ impl Capture {
             Ok("tuner") => Scenario::Tuner,
             Ok("vocal-take") => Scenario::VocalTake,
             Ok("devices-under") => Scenario::DevicesUnder,
+            Ok("shape") => Scenario::Shape,
             _ => Scenario::Demo,
         };
         Some(Self {
@@ -392,6 +398,8 @@ impl DawApp {
                         );
                     }
                 }
+                // A six-step lane against the bar.
+                pattern.set_lane_loop(5, 6);
                 self.project.update_pattern(t, c, pattern);
                 self.step_editor.select((t, c), 2, 6);
                 self.layout.show_synth_panel = false;
@@ -408,6 +416,10 @@ impl DawApp {
             }
             Scenario::Shortcuts => self.layout.show_shortcuts = true,
             Scenario::Guide => self.layout.show_guide = true,
+            Scenario::Ideas => {
+                self.layout.show_keyboard_panel = true;
+                self.play_example_ideas();
+            }
             Scenario::Range => {
                 let bar = self.project.transport.time_signature.ticks_per_bar();
                 let ids: Vec<u64> = self.project.tracks.iter().map(|t| t.id).collect();
@@ -650,6 +662,11 @@ impl DawApp {
                 self.samples.tab = crate::sample_browser::BrowserTab::Instruments;
                 self.samples.favorite_plugins = vec![daw_plugins::DRUMS_ID.to_owned()];
                 self.samples.recent_plugins = vec!["org.overdaw.fm-keys".to_owned()];
+            }
+            Scenario::Shape => {
+                self.bottom_tab = BottomTab::PianoRoll;
+                self.piano_roll.show_shape = true;
+                self.piano_roll.scale = Some((0, crate::piano_roll::ScaleKind::Major));
             }
             Scenario::Empty | Scenario::Start | Scenario::Demo => {}
         }

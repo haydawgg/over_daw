@@ -20,6 +20,7 @@ mod lanes;
 mod menus;
 mod paint;
 mod pitch;
+mod shape;
 #[cfg(test)]
 mod tests;
 mod view;
@@ -30,6 +31,7 @@ use gestures::*;
 #[cfg(test)]
 use lanes::velocity_ramp;
 use paint::*;
+pub(crate) use pitch::ScaleKind;
 use pitch::*;
 
 const MIN_PITCH: u8 = 0;
@@ -267,6 +269,9 @@ pub struct PianoRollView {
     fitted_height: Option<f32>,
     pending_center_scroll: Option<f32>,
     show_note_editor: bool,
+    /// Live chord and feel controls under the toolbar.
+    pub(crate) show_shape: bool,
+    shape: Option<shape::Shape>,
     show_raw_values: bool,
     handled_press_as_drag: bool,
     handled_vel_press_as_drag: bool,
@@ -332,6 +337,8 @@ impl Default for PianoRollView {
             fitted_height: None,
             pending_center_scroll: None,
             show_note_editor: false,
+            show_shape: false,
+            shape: None,
             show_raw_values: false,
             handled_press_as_drag: false,
             handled_vel_press_as_drag: false,

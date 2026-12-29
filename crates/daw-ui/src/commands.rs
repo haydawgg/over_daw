@@ -54,6 +54,7 @@ commands! {
     Stop, General, "Stop and Rewind", plain(Key::Home);
     Record, General, "Record Armed Tracks", plain(Key::R);
     Capture, General, "Capture Recent MIDI";
+    IdeaHistory, General, "Idea History";
     Metronome, General, "Toggle Metronome", plain(Key::C);
     ToggleLoop, General, "Toggle Loop", plain(Key::Slash);
     TogglePunch, General, "Toggle Auto Punch";
@@ -676,6 +677,7 @@ impl DawApp {
                 }
             }
             Capture => self.capture_retrospective_midi(time),
+            IdeaHistory => self.toggle_ideas(),
             ReleaseNotes => self.panic_all_notes(),
             ScanPlugins => {
                 if self.clap.scan_rx.is_none() {

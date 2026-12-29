@@ -13,7 +13,13 @@ default = []
 # detection) always work; `onnx` additionally enables ONNX Runtime inference
 # (HTDemucs stems + Spotify Basic Pitch) with on-first-use model downloads
 # into the user cache directory.
-onnx = ["dep:ort", "dep:rustfft"]
+onnx = ["neural", "dep:rustfft"]
+# Only the small, permissively licensed models: Basic Pitch (notes), OaF
+# Drums and CREPE Tiny. No stem separation, MuScriptor or guitar model.
+neural = ["dep:ort"]
+# `neural` for the installers: ONNX Runtime and the models are files beside
+# the app (scripts/package.py), loaded on first use instead of linked in.
+bundled-neural = ["neural", "ort/load-dynamic"]
 cuda = ["onnx", "ort/cuda"]
 directml = ["onnx", "ort/directml"]
 coreml = ["onnx", "ort/coreml"]
