@@ -123,6 +123,7 @@ pub(super) fn inspect(project: &Project, args: &Map<String, Value>) -> Result<Va
         .audio_clip(tid, cid)
         .ok_or_else(|| format!("No audio clip {cid} on track {tid}"))?;
     let tempo = project.tempo_map();
+    let gaps = clip.gap_ticks(&tempo, clip.start_tick, clip.end_tick());
     Ok(
         json!({"track_id":tid,"clip_id":cid,"name":clip.name,"sample_path":clip.file_path,
         "start_tick":clip.start_tick,"end_tick":clip.end_tick(),"length_ticks":clip.length_ticks,
@@ -134,7 +135,13 @@ pub(super) fn inspect(project: &Project, args: &Map<String, Value>) -> Result<Va
         "fade_in_curve":clip.fade_in_curve,"fade_out_curve":clip.fade_out_curve,
         "looped":clip.looped,"loop_length_ticks":clip.looped.then(|| clip.loop_cycle_ticks()),
         "warp_marker_count":clip.warp_markers.len(),"pitch_semitones":clip.pitch_semitones,
-        "detune_cents":clip.detune_cents,"stretch_mode":clip.stretch_mode}),
+        "detune_cents":clip.detune_cents,"stretch_mode":clip.stretch_mode,
+        "recording_errors":clip.recording_errors,
+        "source_recording_gap_count":clip.recording_gaps.len(),
+        "recording_gap_ticks":gaps.iter().take(64).collect::<Vec<_>>(),
+        "recording_gap_ticks_more":gaps.len()>64,
+        "visible_recording_gap_count":gaps.len(),
+        "visible_recording_gap_count_capped":gaps.len()>=4096}),
     )
 }
 

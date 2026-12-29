@@ -872,7 +872,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
     );
     add(
         "get_audio_clip_detail",
-        "Read a specific timeline audio clip's source window, placement, fades, looping, stretch and pitch from the project without opening its audio file.",
+        "Read a specific timeline audio clip's source window, placement, fades, looping, stretch, pitch and saved recording diagnostics without opening its audio file. Recording gap ticks are the first 64 projected half-open song ranges within the active clip; file-wide stream errors are not a per-range error count. Missing markers do not prove the audio is defect-free.",
         &["track_id", "clip_id"],
         json!({"track_id":{"type":"integer","minimum":1},"clip_id":{"type":"integer","minimum":1}}),
     );
@@ -1014,7 +1014,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
     let clip_kind = json!({"type":"string","enum":["audio","midi"]});
     add(
         "list_clip_takes",
-        "Read one clip’s recorded passes by stable IDs from get_session_overview. Take numbers start at 1. No recording, playback, or file access.",
+        "Read one clip’s recorded passes by stable IDs from get_session_overview. Take numbers start at 1. Audio passes include file-wide input stream error count and up to 16 source-file gap intervals in seconds; these are not necessarily inside the take window. No recording, playback, or file access.",
         &["track_id", "clip_id", "kind"],
         json!({"track_id":id,"clip_id":id,"kind":clip_kind,"offset":id,"limit":{"type":"integer","minimum":1,"maximum":64,"default":16}}),
     );

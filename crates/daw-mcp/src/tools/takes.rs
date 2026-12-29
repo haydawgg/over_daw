@@ -76,8 +76,18 @@ impl<'a> Takes<'a> {
             }
             Self::Audio(c) => {
                 let t = &c.takes[i];
+                let (offset, errors, gaps) = if i == c.active_take {
+                    (c.offset_secs, c.recording_errors, &c.recording_gaps)
+                } else {
+                    (t.offset_secs, t.recording_errors, &t.recording_gaps)
+                };
+                // These are file-wide recording diagnostics, not a claim
+                // that every gap is audible within this take's window.
                 json!({"number":i+1,"name":t.name,"active":i==c.active_take,
-                    "source_offset_seconds":if i==c.active_take {c.offset_secs} else {t.offset_secs}})
+                    "source_offset_seconds":offset,"recording_errors":errors,
+                    "source_recording_gap_count":gaps.len(),
+                    "source_recording_gaps_secs":gaps.iter().take(16).collect::<Vec<_>>(),
+                    "source_recording_gaps_more":gaps.len()>16})
             }
         }
     }

@@ -7315,3 +7315,134 @@ fn comped_take_does_not_guess_unobserved_or_competing_bank_state() {
         );
     }
 }
+
+#[test]
+fn legacy_same_file_takes_keep_file_wide_recording_diagnostics() {
+    let mut p = Project::demo_4bar();
+    p.transport.bpm = 120.0;
+    let t = p.tracks[0].id;
+    let c = p
+        .add_audio_clip(t, "Legacy recording", "passes.wav", 0, 3840)
+        .unwrap();
+    let clip = p.audio_clip_mut(t, c).unwrap();
+    let gaps = vec![(0.32, 0.47), (2.65, 2.88)];
+    clip.recording_gaps = gaps.clone();
+    clip.recording_errors = 2;
+    clip.source_window_secs = Some(2.0);
+    clip.takes = [("passes.wav", 0.0), ("passes.wav", 2.0), ("clean.wav", 0.0)]
+        .into_iter()
+        .map(|(file, offset)| AudioTake {
+            name: file.into(),
+            file_path: file.into(),
+            offset_secs: offset,
+            recording_gaps: vec![],
+            recording_errors: 0,
+        })
+        .collect();
+    let mut j = serde_json::to_value(&p).unwrap();
+    j["format_version"] = serde_json::json!(5);
+    for take in j["tracks"][0]["audio_clips"][0]["takes"]
+        .as_array_mut()
+        .unwrap()
+    {
+        take.as_object_mut().unwrap().remove("recording_gaps");
+        take.as_object_mut().unwrap().remove("recording_errors");
+    }
+    let mut loaded = Project::from_json(&j.to_string()).unwrap();
+    assert!(loaded.set_audio_clip_take(t, c, 1));
+    let ac = loaded.audio_clip(t, c).unwrap();
+    assert_eq!(ac.recording_gaps, gaps);
+    assert_eq!(ac.recording_errors, 2);
+    assert_eq!(
+        ac.gap_ticks(&loaded.tempo_map(), 0, u64::MAX),
+        [(1248, 1690)]
+    );
+    let mut reopened = Project::from_json(&loaded.to_json_pretty().unwrap()).unwrap();
+    assert_eq!(reopened.audio_clip(t, c).unwrap().recording_gaps, gaps);
+    assert!(reopened.set_audio_clip_take(t, c, 2));
+    let clean = reopened.audio_clip(t, c).unwrap();
+    assert!(clean.recording_gaps.is_empty());
+    assert_eq!(clean.recording_errors, 0);
+    // An old build may already have switched to the later pass and saved
+    // empty active metadata, while another same-file pass still has it.
+    let mut stale = loaded;
+    let active = stale.audio_clip_mut(t, c).unwrap();
+    active.recording_gaps.clear();
+    active.recording_errors = 0;
+    active.takes[1].recording_gaps.clear();
+    active.takes[1].recording_errors = 0;
+    let recovered = Project::from_json(&stale.to_json_pretty().unwrap()).unwrap();
+    assert_eq!(recovered.audio_clip(t, c).unwrap().recording_gaps, gaps);
+    assert_eq!(recovered.audio_clip(t, c).unwrap().recording_errors, 2);
+}
+
+#[test]
+fn recording_gap_ticks_follow_each_natural_speed_loop_tempo() {
+    let mut p = Project::demo_4bar();
+    p.transport.bpm = 120.0;
+    p.tempo_points.push(TempoPoint {
+        tick: 1920,
+        bpm: 60.0,
+    });
+    let t = p.tracks[0].id;
+    let c = p
+        .add_audio_clip(t, "Loop recording", "loop.wav", 0, 3840)
+        .unwrap();
+    let clip = p.audio_clip_mut(t, c).unwrap();
+    clip.looped = true;
+    clip.loop_length_ticks = Some(960);
+    clip.source_window_secs = Some(0.5);
+    clip.recording_gaps = vec![(0.3, 0.45), (0.8, 0.95)];
+    let tempo = p.tempo_map();
+    let clip = p.audio_clip(t, c).unwrap();
+    assert_eq!(
+        clip.gap_ticks(&tempo, 0, u64::MAX),
+        [
+            (576, 864),
+            (1536, 1824),
+            (2208, 2352),
+            (2688, 2832),
+            (3168, 3312),
+            (3648, 3792)
+        ]
+    );
+    assert_eq!(
+        clip.gap_ticks(&tempo, 2300, 3000),
+        [(2208, 2352), (2688, 2832)]
+    );
+    let mut partial = clip.clone();
+    partial.length_ticks = 2800;
+    assert_eq!(
+        partial.gap_ticks(&tempo, 1920, u64::MAX),
+        [(2208, 2352), (2688, 2800)]
+    );
+}
+
+#[test]
+fn ambiguous_same_file_recording_diagnostics_are_not_invented() {
+    let mut p = Project::demo_4bar();
+    let t = p.tracks[0].id;
+    let id = p
+        .add_audio_clip(t, "Ambiguous", "same.wav", 0, 1920)
+        .unwrap();
+    let c = p.audio_clip_mut(t, id).unwrap();
+    c.recording_gaps = vec![(0.1, 0.2)];
+    c.recording_errors = 1;
+    c.takes = [(vec![(0.1, 0.2)], 1), (vec![(1.1, 1.2)], 2), (vec![], 0)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (recording_gaps, recording_errors))| AudioTake {
+            name: format!("Pass {i}"),
+            file_path: "same.wav".into(),
+            offset_secs: i as f64,
+            recording_gaps,
+            recording_errors,
+        })
+        .collect();
+    let p = Project::from_json(&p.to_json_pretty().unwrap()).unwrap();
+    let c = p.audio_clip(t, id).unwrap();
+    assert_eq!(c.takes[1].recording_gaps, vec![(1.1, 1.2)]);
+    assert_eq!(c.takes[1].recording_errors, 2);
+    assert!(c.takes[2].recording_gaps.is_empty());
+    assert_eq!(c.takes[2].recording_errors, 0);
+}

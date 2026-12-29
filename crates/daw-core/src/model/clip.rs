@@ -1059,46 +1059,86 @@ impl AudioClip {
     /// Map source-file gaps through trims, take offsets, warp and loop repeats.
     /// Limit the number emitted for extremely short loops in long arrangements.
     pub fn gap_ticks(&self, tempo: &TempoMap, from: u64, until: u64) -> Vec<(u64, u64)> {
+        const LIMIT: usize = 4096;
         let mut result = Vec::new();
+        let end = self.end_tick().min(until);
+        if from >= end || end <= self.start_tick {
+            return result;
+        }
         let cycle = if self.looped {
             self.loop_cycle_ticks()
         } else {
             self.length_ticks
         }
         .max(1);
-        let source = |i| self.source_secs_at_cycle_offset(i, tempo);
-        let inverse = |s: f64| {
-            let (mut lo, mut hi) = (0, cycle);
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                if source(mid) + 1e-10 < s {
-                    lo = mid + 1;
+        // Source diagnostics are file-relative. Sort once so each cycle
+        // can stop when a later gap begins beyond its actual source window.
+        // Skip gaps wholly before the shared source offset up front.
+        let mut gaps: Vec<_> = self
+            .recording_gaps
+            .iter()
+            .take(LIMIT)
+            .copied()
+            .filter(|&(a, b)| a.is_finite() && b.is_finite() && b > a && b > self.offset_secs)
+            .collect();
+        gaps.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        if gaps.is_empty() {
+            return result;
+        }
+        let first = from.saturating_sub(self.start_tick) / cycle;
+        let mut base = self.start_tick.saturating_add(first.saturating_mul(cycle));
+        // Natural-speed unwarped loop iterations use their own elapsed
+        // tempo, not the first cycle's tick/source conversion. Other loop
+        // modes repeat the authored source mapping in musical time.
+        let natural = self.looped && !self.follow_tempo && self.warp_markers.is_empty();
+        for _ in 0..MAX_LOOP_ITERATIONS_PER_CLIP {
+            if base >= end {
+                break;
+            }
+            let span = cycle.min(self.end_tick().saturating_sub(base));
+            if span == 0 {
+                break;
+            }
+            let base_secs = tempo.tick_to_seconds(base);
+            let source = |i: u64| {
+                if natural {
+                    self.offset_secs + (tempo.tick_to_seconds(base.saturating_add(i)) - base_secs)
+                } else if self.looped {
+                    self.source_secs_at_cycle_offset(i, tempo)
                 } else {
-                    hi = mid;
+                    self.source_secs_at_tick(self.start_tick.saturating_add(i), tempo)
                 }
-            }
-            lo
-        };
-        let end = self.end_tick().min(until);
-        for &(a, b) in self.recording_gaps.iter().take(4096) {
-            if b <= source(0) || a >= source(cycle) || b <= a {
-                continue;
-            }
-            let left = inverse(a).min(cycle - 1);
-            let right = inverse(b).max(left + 1);
-            let first = from.saturating_sub(self.start_tick) / cycle;
-            let mut base = self.start_tick.saturating_add(first * cycle);
-            while base < end && result.len() < 4096 {
+            };
+            let source_end = source(span);
+            let inverse = |s: f64| {
+                let (mut lo, mut hi) = (0, span);
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if source(mid) + 1e-10 < s {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                lo
+            };
+            for &(a, b) in &gaps {
+                if a >= source_end {
+                    break;
+                }
+                let left = inverse(a).min(span - 1);
+                let right = inverse(b).max(left + 1).min(span);
                 let start = base.saturating_add(left);
                 let stop = base.saturating_add(right).min(end);
                 if stop > from && start < stop {
                     result.push((start, stop));
+                    if result.len() >= LIMIT {
+                        result.sort_unstable();
+                        return result;
+                    }
                 }
-                base = base.saturating_add(cycle);
             }
-            if result.len() >= 4096 {
-                break;
-            }
+            base = base.saturating_add(cycle);
         }
         result.sort_unstable();
         result
