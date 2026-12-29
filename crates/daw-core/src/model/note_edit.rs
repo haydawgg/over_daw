@@ -204,6 +204,9 @@ impl Project {
             return Ok(0);
         }
         let meter = self.signature_map();
+        let Some(track_channel) = self.track(track_id).map(|t| t.midi_output_channel) else {
+            return Ok(0);
+        };
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
             return Ok(0);
         };
@@ -270,7 +273,9 @@ impl Project {
             note.start_tick = position(note.start_tick);
             note.duration_ticks = scale(note.duration_ticks, num, den).max(1);
         }
-        control_time::scale(clip, &moved, anchor, |offset| scale(offset, num, den));
+        control_time::scale(clip, &moved, anchor, track_channel, |offset| {
+            scale(offset, num, den)
+        });
         if !clip.looped
             && let Some(max_end) = targeted
                 .iter()
@@ -293,6 +298,9 @@ impl Project {
     /// included when every note is targeted. Returns notes moved.
     pub fn reverse_notes(&mut self, track_id: u64, clip_id: u64, note_ids: &[u64]) -> usize {
         let mut next_id = self.next_id;
+        let Some(track_channel) = self.track(track_id).map(|t| t.midi_output_channel) else {
+            return 0;
+        };
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
             return 0;
         };
@@ -308,11 +316,17 @@ impl Project {
             let note = &mut clip.notes[idx];
             note.start_tick = span_start + (span_end - note.end_tick());
         }
-        control_time::reverse(clip, &moved, span_start..span_end, &mut || {
-            let id = next_id.max(1);
-            next_id = id.saturating_add(1);
-            id
-        });
+        control_time::reverse(
+            clip,
+            &moved,
+            span_start..span_end,
+            track_channel,
+            &mut || {
+                let id = next_id.max(1);
+                next_id = id.saturating_add(1);
+                id
+            },
+        );
         self.next_id = next_id;
         targeted.len()
     }
@@ -690,41 +704,25 @@ impl Project {
         if semitones == 0 || note_ids.is_empty() {
             return false;
         }
-        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+        let Some(track) = self.track_mut(track_id).filter(|t| !t.is_frozen()) else {
             return false;
         };
-        let shift = i16::from(semitones);
+        let channel = track.midi_output_channel;
+        let Some(clip) = track.clips.iter_mut().find(|c| c.id == clip_id) else {
+            return false;
+        };
+        let selected = Self::targeted_indices(clip, note_ids);
+        let transpose = |key: u8| (i16::from(key) + i16::from(semitones)).clamp(0, 127) as u8;
+        // Like inversion, this is a simultaneous voicing change. Resolve
+        // the effective channel and protect both the stationary source key
+        // and an occupied destination key before moving any notes.
+        pitch_inversion::remap_pressure(clip, &selected, channel, transpose);
         let mut changed = false;
-        // Poly pressure inside a moved note's span (same key and channel)
-        // follows that note; pressure belonging to unselected notes stays.
-        let moved: Vec<MidiNote> = clip
-            .notes
-            .iter()
-            .filter(|note| note_ids.contains(&note.id))
-            .copied()
-            .collect();
-        for point in &mut clip.control_events {
-            if let MidiControlKind::PolyPressure(pitch) = point.kind
-                && let Some(note) = moved.iter().find(|note| {
-                    note.pitch == pitch
-                        && note.channel == point.channel
-                        && (note.start_tick..note.end_tick().max(note.start_tick + 1))
-                            .contains(&point.tick)
-                })
-            {
-                let next_pitch = (i16::from(note.pitch) + shift).clamp(0, 127) as u8;
-                point.kind = MidiControlKind::PolyPressure(next_pitch);
-            }
-        }
-        for note in &mut clip.notes {
-            if !note_ids.contains(&note.id) {
-                continue;
-            }
-            let next_pitch = (i16::from(note.pitch) + shift).clamp(0, 127) as u8;
-            if next_pitch != note.pitch {
-                note.pitch = next_pitch;
-                changed = true;
-            }
+        for i in selected {
+            let note = &mut clip.notes[i];
+            let next = transpose(note.pitch);
+            changed |= next != note.pitch;
+            note.pitch = next;
         }
         changed
     }

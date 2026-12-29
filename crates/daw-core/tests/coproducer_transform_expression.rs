@@ -230,3 +230,49 @@ fn trimmed_pedal_chase_respects_effective_channel_and_restores_source() {
         1
     );
 }
+
+#[test]
+fn selective_transpose_respects_effective_channels_and_stationary_voices() {
+    let (mut p, t, c) = fixture();
+    p.track_mut(t).unwrap().midi_output_channel = 3;
+    let a = p.add_note(t, c, 61, 90, 100, 1100).unwrap();
+    p.add_note_with_channel(t, c, 61, 77, 500, 450, Some(3))
+        .unwrap();
+    let b = p
+        .add_note_with_channel(t, c, 66, 86, 1700, 700, Some(3))
+        .unwrap();
+    let d = p
+        .add_note_with_channel(t, c, 70, 91, 2900, 700, Some(3))
+        .unwrap();
+    p.add_note(t, c, 72, 76, 3050, 520).unwrap();
+    let expected = [
+        (250, 61, 120, Some(3), 63),
+        (650, 61, 85, None, 61),
+        (1920, 66, 105, None, 68),
+        (3150, 70, 116, Some(3), 70),
+        (3310, 72, 54, None, 72),
+    ];
+    let mut points = Vec::new();
+    for (tick, old, value, channel, new) in expected {
+        let id = p
+            .add_control_point_with_channel(
+                t,
+                c,
+                MidiControlKind::PolyPressure(old),
+                tick,
+                value,
+                channel,
+            )
+            .unwrap();
+        points.push((id, tick, value, channel, new));
+    }
+    assert!(p.transpose_notes(t, c, &[a, b, d], 2));
+    let clip = p.clip(t, c).unwrap();
+    for (id, tick, value, channel, new) in points {
+        let e = clip.control_events.iter().find(|e| e.id == id).unwrap();
+        assert_eq!(
+            (e.tick, e.value, e.channel, e.kind),
+            (tick, value, channel, MidiControlKind::PolyPressure(new))
+        );
+    }
+}

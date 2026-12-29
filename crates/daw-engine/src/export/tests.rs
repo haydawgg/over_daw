@@ -531,6 +531,60 @@ fn masked_missing_clip_only_blocks_export_when_a_send_reaches_master() {
 }
 
 #[test]
+fn reversing_pedal_at_clip_end_does_not_hold_the_next_clip_notes() {
+    use daw_core::MidiControlKind as K;
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = Project::default();
+    p.tracks.clear();
+    p.transport.bpm = 120.;
+    let t = p.add_track("Keys").unwrap();
+    let a = p.add_clip(t, "Opening", 0, 3840).unwrap();
+    let b = p.add_clip(t, "Answer", 3840, 3840).unwrap();
+    for (tick, pitch, dur) in [
+        (0, 60, 960),
+        (1120, 67, 800),
+        (1920, 64, 750),
+        (3000, 69, 840),
+    ] {
+        p.add_note(t, a, pitch, 100, tick, dur).unwrap();
+    }
+    for tick in [140, 1090, 2130, 3160] {
+        p.add_note(t, b, 72, 90, tick, 315).unwrap();
+    }
+    p.add_control_point(t, a, K::ControlChange(64), 0, 127)
+        .unwrap();
+    p.add_control_point(t, a, K::ControlChange(64), 1920, 0)
+        .unwrap();
+    let mut reference = p.clone();
+    for n in &mut reference.clip_mut(t, a).unwrap().notes {
+        n.start_tick = 3840 - n.end_tick();
+    }
+    reference.clip_mut(t, a).unwrap().control_events.clear();
+    for (tick, value) in [(0, 0), (1920, 127), (3839, 0)] {
+        reference
+            .add_control_point(t, a, K::ControlChange(64), tick, value)
+            .unwrap();
+    }
+    p.reverse_notes(t, a, &[]);
+    let render = |q: &Project, name: &str| {
+        let path = dir.path().join(name);
+        let cfg = ExportConfig {
+            sample_rate: 48000,
+            format: WavFormat::Pcm16,
+            tail_secs: 0.,
+            dither: false,
+            ..ExportConfig::default()
+        };
+        export_project_to_wav(q, &path, cfg).unwrap();
+        std::fs::read(path).unwrap()
+    };
+    assert!(
+        render(&p, "reverse.wav") == render(&reference, "reference.wav"),
+        "reversing the opening leaked sustain into its independent answer"
+    );
+}
+
+#[test]
 fn trimming_silent_gm_setup_keeps_both_audible_banks_sample_exact() {
     use daw_core::{ClapPluginConfig, MidiControlKind as K};
     let dir = tempfile::tempdir().unwrap();
