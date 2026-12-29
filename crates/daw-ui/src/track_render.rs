@@ -683,8 +683,10 @@ mod tests {
     #[test]
     fn freeze_keeps_post_fader_send_automation_live() {
         check_bounce_mix("freeze-send", TrackRenderMode::Freeze, |source, ret| {
-            let mut lane = daw_core::AutomationLane::default();
-            lane.enabled = true;
+            let mut lane = daw_core::AutomationLane {
+                enabled: true,
+                ..Default::default()
+            };
             lane.insert_point(0, 0.8);
             lane.insert_point(1920, 0.0);
             lane.insert_point(3840, 0.6);
