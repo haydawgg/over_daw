@@ -379,12 +379,35 @@ fn bounce_with_stem_renderer(
                 .iter()
                 .any(|clip| !clip.muted && overlaps(clip.start_tick, clip.length_ticks))
     };
-    // A review cue names stems that compete in the bounce, so it only counts
-    // tracks that reach it: not muted, not silenced by solo, routed to Master.
+    // Dry stems omit downstream gain gates. Only compare a measured window
+    // when both have a possible open Master path throughout it. Do not
+    // guess how a downstream processor's stored signal, latency or tail
+    // behaves across a closed fader: retain the previous conservative
+    // whole-window evidence for those mixes or a bounded route-scan fallback.
+    let (cue_routes, route_filter_mode) = if analyze_tracks {
+        cue_sample_routes(project, start_tick, end_tick, sample_rate)
+    } else {
+        (None, "disabled")
+    };
+    let review_frames = tempo
+        .tick_to_sample(end_tick, sample_rate)
+        .saturating_sub(tempo.tick_to_sample(start_tick, sample_rate));
+    let has_render_tail = mix.frames as u64 > review_frames;
     let any_solo = project.tracks.iter().any(|t| t.solo && !t.is_return());
     let audible = |track: &daw_core::Track| {
-        crate::tools::master_path_during(project, track, [start_tick, end_tick])
-            && (!any_solo || daw_core::Track::solo_audible(track, &project.tracks))
+        let path = |during| {
+            crate::tools::master_path_during(project, track, during)
+                && (!any_solo || daw_core::Track::solo_audible(track, &project.tracks))
+        };
+        if let Some(routes) = &cue_routes {
+            // The track status covers the whole bounce, including a held
+            // endpoint during a rendered tail. Listening/FFT cues below
+            // still cover only the musical interval.
+            routes.get(&track.id).is_some_and(|spans| !spans.is_empty())
+                || (has_render_tail && path([end_tick, end_tick]))
+        } else {
+            path([start_tick, end_tick])
+        }
     };
     let mut eligible: Vec<&daw_core::Track> = project
         .tracks
@@ -402,9 +425,6 @@ fn bounce_with_stem_renderer(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut review_stems = Vec::new();
-    let review_frames = tempo
-        .tick_to_sample(end_tick, sample_rate)
-        .saturating_sub(tempo.tick_to_sample(start_tick, sample_rate));
     let mut track_reports = Vec::new();
     let mut local_spectra = std::collections::HashMap::new();
     let mut stem_failures = Vec::new();
@@ -469,11 +489,17 @@ fn bounce_with_stem_renderer(
             if musical_review && !is_audible {
                 inaudible_skipped.push(track.id);
             } else if musical_review {
-                review_stems.push(review::Stem::measure(
+                let mut stem = review::Stem::measure(
                     track.id,
                     &stem_audio,
                     usize::try_from(review_frames).unwrap_or(usize::MAX),
-                ));
+                );
+                if let Some(routes) = &cue_routes {
+                    stem.restrict_to_routes(
+                        routes.get(&track.id).map(Vec::as_slice).unwrap_or_default(),
+                    );
+                }
+                review_stems.push(stem);
             }
             let (peak_amp, rms_amp) = peak_and_rms(&stem_audio);
             let peak = stem_summary.peak_amplitude.max(peak_amp);
@@ -501,7 +527,7 @@ fn bounce_with_stem_renderer(
                 reuse,
             );
             if compare {
-                let windows = if reuse {
+                let mut windows = if reuse {
                     windows
                 } else {
                     measure_spectrum(
@@ -513,6 +539,15 @@ fn bounce_with_stem_renderer(
                     )
                     .1
                 };
+                if let Some(routes) = &cue_routes {
+                    let spans = routes.get(&track.id).map(Vec::as_slice).unwrap_or_default();
+                    for window in &mut windows {
+                        if !window_inside_route(spans, window.start, window.len) {
+                            // Preserve alignment of all sampled FFT windows.
+                            window.activity = 0;
+                        }
+                    }
+                }
                 local_spectra.insert(track.id, windows);
             }
             track_reports.push(TrackAnalysisDto {
@@ -659,7 +694,7 @@ fn bounce_with_stem_renderer(
                         + (window.start + window.len) as f64 / f64::from(sample_rate))
                     .min(tempo.tick_to_seconds(end_tick)),
                 ];
-                overlap.push(json!({"tracks":[left.track_id,right.track_id],"band":band,"shared_min_pct":round1(share as f32),"range_ticks":ticks,"song_seconds":seconds,"measurement":"sampled aligned FFT window; possible overlap, not a masking verdict"}));
+                overlap.push(json!({"tracks":[left.track_id,right.track_id],"band":band,"shared_min_pct":round1(share as f32),"range_ticks":ticks,"song_seconds":seconds,"measurement":"sampled aligned isolated dry-stem FFT window; possible overlap, not a masking verdict"}));
                 if overlap.len() <= 4 {
                     diagnostics.push(format!("{} (#{}), {} (#{}): both concentrate energy at {band} near {:.2}s. Listen together for possible masking before adjusting EQ.",left.name,left.track_id,right.name,right.track_id,seconds[0]));
                 }
@@ -675,6 +710,7 @@ fn bounce_with_stem_renderer(
             !summary.omissions.is_empty(),
         );
         report["audio_coverage"]["inaudible_tracks_skipped"] = json!(inaudible_skipped);
+        report["audio_coverage"]["route_filter_mode"] = json!(route_filter_mode);
         report
     });
     // A racing writer can still claim the name after preflight. Never
@@ -706,6 +742,8 @@ fn bounce_with_stem_renderer(
         "latency_capped": summary.latency_capped,
         "stem_coverage": {
             "enabled": analyze_tracks, "limit": MAX_STEM_ANALYSIS_TRACKS,
+            "route_filter_mode": route_filter_mode,
+            "measurements": "isolated dry stems; Master route filtering applies to cue windows, not peak or RMS",
             "eligible": eligible_count, "measured": track_reports.len(),
             "failed": stem_failures.len(),
             "skipped": eligible_count - track_reports.len() - stem_failures.len(),
@@ -842,6 +880,53 @@ pub fn analyze_decoded_audio(audio: &DecodedAudio, summary_peak: Option<f32>) ->
             None,
         ),
     }
+}
+
+/// Use the shared bounded route partition in sample rather than tick
+/// coordinates, matching the exact bounce origin. An isolated dry-stem
+/// cue is credible only if the complete measurement window fits an open
+/// route; omitting a gate-crossing window is not a verdict of no masking.
+/// Active bus/master devices can store or delay signal, so retain
+/// conservative coverage instead of treating their gain gates as a
+/// sample-accurate reconstruction of downstream audio.
+fn cue_sample_routes(
+    project: &Project,
+    start: u64,
+    end: u64,
+    rate: u32,
+) -> (Option<crate::tools::RouteSpans>, &'static str) {
+    let has_downstream_processing = project.master_effects.iter().any(|cfg| !cfg.bypassed)
+        || project.tracks.iter().any(|t| {
+            (t.is_group() || t.is_return()) && t.clap_effects.iter().any(|cfg| !cfg.bypassed)
+        });
+    if has_downstream_processing {
+        return (None, "conservative_downstream_processing");
+    }
+    let (mut routes, partial) = crate::tools::master_route_spans(project, start, end);
+    if partial {
+        return (None, "conservative_route_budget");
+    }
+    let tempo = project.tempo_map();
+    let origin = tempo.tick_to_sample(start, rate);
+    for spans in routes.values_mut() {
+        for (a, b) in &mut *spans {
+            *a = tempo.tick_to_sample(*a, rate).saturating_sub(origin);
+            *b = tempo.tick_to_sample(*b, rate).saturating_sub(origin);
+        }
+        spans.retain(|(a, b)| a < b);
+    }
+    (Some(routes), "time_local_gain_routes")
+}
+
+/// Half-open sample window fully covered by one of the sorted route spans.
+fn window_inside_route(spans: &[(u64, u64)], start: usize, len: usize) -> bool {
+    let start = start as u64;
+    let end = start.saturating_add(len as u64);
+    let i = spans.partition_point(|&(_, to)| to <= start);
+    len > 0
+        && spans
+            .get(i)
+            .is_some_and(|&(from, to)| from <= start && end <= to)
 }
 
 /// One sampled FFT window. Small, bounded and aligned across stems, without
@@ -1127,6 +1212,228 @@ mod tests {
         );
     }
 
+    // The mixer alternation is encoded only in the downstream group gates.
+    // Isolated dry stems still contain both written basses in both bars.
+    fn gate_case() -> (Project, u64, u64, u64, u64) {
+        let mut p = Project::demo_4bar();
+        p.tracks.clear();
+        p.transport.bpm = 120.;
+        let left = p.add_track("Copper").unwrap();
+        let right = p.add_track("Indigo").unwrap();
+        let a = p.add_group_track("A").unwrap();
+        let b = p.add_group_track("B").unwrap();
+        assert!(p.set_output_bus(left, Some(a)));
+        assert!(p.set_output_bus(right, Some(b)));
+        for id in [left, right] {
+            let t = p.track_mut(id).unwrap();
+            t.patch.waveform = daw_core::Waveform::Sine;
+            t.patch.adsr.release_secs = 0.025;
+            t.patch.gain = 0.45;
+            t.volume = 0.6;
+            for bar in 0..2 {
+                let clip = p
+                    .add_clip(id, format!("Bar {bar}"), bar * 3840, 3840)
+                    .unwrap();
+                p.add_note(id, clip, if id == left { 40 } else { 43 }, 88, 120, 1440)
+                    .unwrap();
+                p.add_note(id, clip, if id == left { 47 } else { 48 }, 83, 1900, 1440)
+                    .unwrap();
+            }
+        }
+        (p, left, right, a, b)
+    }
+
+    fn gate_lane(points: &[(u64, f32)]) -> daw_core::AutomationLane {
+        let mut lane = daw_core::AutomationLane {
+            enabled: true,
+            ..Default::default()
+        };
+        for &(tick, value) in points {
+            lane.insert_point(tick, value);
+        }
+        lane
+    }
+
+    fn gate_review(p: &Project, file: &Path) -> Value {
+        let args = json!({"output_path":file,"range":"song","tail_secs":0.,"format":"pcm16","analyze_tracks":true,"musical_review":true});
+        bounce_and_analyze_project(p, None, args.as_object().unwrap()).unwrap()
+    }
+
+    fn has_low_masking(report: &Value) -> bool {
+        report["musical_review"]["cues"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|cue| cue["code"] == "possible_low_masking")
+    }
+
+    #[test]
+    fn alternate_group_gates_do_not_report_simultaneous_bass_overlap() {
+        let (mut p, left, right, a, b) = gate_case();
+        p.track_mut(a).unwrap().volume_automation =
+            gate_lane(&[(0, 0.75), (3500, 0.75), (3550, 0.), (7680, 0.)]);
+        p.track_mut(b).unwrap().volume_automation =
+            gate_lane(&[(0, 0.), (3840, 0.), (3880, 0.75), (7680, 0.75)]);
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("base.wav");
+        let report = gate_review(&p, &old);
+        let mut control = p.clone();
+        control.track_mut(left).unwrap().clips[1].muted = true;
+        control.track_mut(right).unwrap().clips[0].muted = true;
+        let expected = dir.path().join("control.wav");
+        let ref_report = gate_review(&control, &expected);
+        assert_eq!(fs::read(&old).unwrap(), fs::read(expected).unwrap());
+        assert!(
+            ref_report["spectral_overlap"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!has_low_masking(&ref_report));
+        assert!(
+            report["spectral_overlap"].as_array().unwrap().is_empty(),
+            "{}",
+            report["spectral_overlap"]
+        );
+        assert!(!has_low_masking(&report));
+        assert_eq!(
+            report["tracks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|t| t["audible_in_mix"] == true)
+                .count(),
+            2
+        );
+        p.track_mut(a).unwrap().volume_automation.enabled = false;
+        p.track_mut(b).unwrap().volume_automation.enabled = false;
+        let open = dir.path().join("open.wav");
+        let positive = gate_review(&p, &open);
+        assert_ne!(fs::read(old).unwrap(), fs::read(open).unwrap());
+        assert!(!positive["spectral_overlap"].as_array().unwrap().is_empty());
+        assert!(has_low_masking(&positive));
+    }
+
+    #[test]
+    fn disjoint_source_and_group_gates_do_not_report_audible_bass_or_masking() {
+        let (mut p, left, right, a, b) = gate_case();
+        p.track_mut(left).unwrap().volume_automation =
+            gate_lane(&[(0, 0.6), (3500, 0.6), (3550, 0.), (7680, 0.)]);
+        p.track_mut(a).unwrap().volume_automation =
+            gate_lane(&[(0, 0.), (3840, 0.), (3880, 0.8), (7680, 0.8)]);
+        p.track_mut(b).unwrap().volume = 0.8;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("disjoint.wav");
+        let report = gate_review(&p, &file);
+        let mut control = p.clone();
+        control.track_mut(left).unwrap().muted = true;
+        let expected = dir.path().join("muted.wav");
+        let other = gate_review(&control, &expected);
+        assert_eq!(fs::read(&file).unwrap(), fs::read(expected).unwrap());
+        let track = report["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["track_id"] == left)
+            .unwrap();
+        assert_eq!(track["audible_in_mix"], false, "{track}");
+        assert!(track["rms_dbfs"].as_f64().unwrap() > -60.); // raw isolated stem unchanged
+        assert!(report["spectral_overlap"].as_array().unwrap().is_empty());
+        assert!(!has_low_masking(&report));
+        assert!(!has_low_masking(&other));
+        p.track_mut(a).unwrap().volume_automation.enabled = false;
+        let positive = gate_review(&p, &dir.path().join("open.wav"));
+        assert!(
+            positive["tracks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["track_id"] == left && t["audible_in_mix"] == true)
+        );
+        assert!(
+            positive["tracks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["track_id"] == right && t["audible_in_mix"] == true)
+        );
+        assert!(!positive["spectral_overlap"].as_array().unwrap().is_empty());
+        assert!(has_low_masking(&positive));
+    }
+
+    #[test]
+    fn cue_route_filter_keeps_half_open_bounds_and_conservative_processing_fallbacks() {
+        assert!(window_inside_route(&[(10, 30), (40, 80)], 10, 20));
+        assert!(!window_inside_route(&[(10, 30), (40, 80)], 29, 2));
+        assert!(!window_inside_route(&[(10, 30), (40, 80)], 30, 10));
+        assert!(window_inside_route(&[(10, 30), (40, 80)], 40, 40));
+        let (mut p, left, right, a, _) = gate_case();
+        assert!(p.set_output_bus(left, None));
+        p.track_mut(left).unwrap().hardware_output = Some(1);
+        let (routes, mode) = cue_sample_routes(&p, 3840, 7680, 48000);
+        assert_eq!(mode, "time_local_gain_routes");
+        let routes = routes.unwrap();
+        assert!(!routes.contains_key(&left)); // not a Master input
+        assert_eq!(routes[&right], vec![(0, 96000)]);
+        let (mut cfg, _) =
+            crate::plugins::resolve_plugin_mount("reverb", &[], Some(false)).unwrap();
+        p.track_mut(a).unwrap().clap_effects.push(cfg.clone());
+        let (routes, mode) = cue_sample_routes(&p, 0, 7680, 48000);
+        assert!(routes.is_none()); // a bus insert can retain signal
+        assert_eq!(mode, "conservative_downstream_processing");
+        p.track_mut(a).unwrap().clap_effects.clear();
+        p.master_effects.push(cfg.clone());
+        assert_eq!(
+            cue_sample_routes(&p, 0, 7680, 48000).1,
+            "conservative_downstream_processing"
+        );
+        cfg.bypassed = true;
+        p.master_effects[0] = cfg;
+        assert_eq!(
+            cue_sample_routes(&p, 0, 7680, 48000).1,
+            "time_local_gain_routes"
+        );
+        p.track_mut(right).unwrap().volume_automation = gate_lane(
+            &(0..600)
+                .map(|i| (i * 10, (i % 2) as f32))
+                .collect::<Vec<_>>(),
+        );
+        let (routes, mode) = cue_sample_routes(&p, 0, 7680, 48000);
+        assert!(routes.is_none());
+        assert_eq!(mode, "conservative_route_budget");
+    }
+
+    #[test]
+    fn gain_route_endpoint_can_still_reach_the_rendered_tail_without_musical_cues() {
+        let (mut p, left, right, a, _) = gate_case();
+        p.track_mut(right).unwrap().muted = true;
+        let t = p.track_mut(left).unwrap();
+        t.patch.adsr.release_secs = 0.3;
+        t.clips[1].notes[1].duration_ticks = 3840 - 1900;
+        p.track_mut(a).unwrap().volume_automation = gate_lane(&[(0, 0.), (7679, 0.), (7680, 0.8)]);
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("tail.wav");
+        let args = json!({"output_path":file,"range":"song","tail_secs":0.5,"format":"pcm16","analyze_tracks":true,"musical_review":true});
+        let report = bounce_and_analyze_project(&p, None, args.as_object().unwrap()).unwrap();
+        let track = report["tracks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["track_id"] == left)
+            .unwrap();
+        assert_eq!(track["audible_in_mix"], true);
+        assert!(report["spectral_overlap"].as_array().unwrap().is_empty());
+        assert!(!has_low_masking(&report));
+        let decoded = decode_audio_file(&file).unwrap();
+        assert!(decoded.frame_count() > 192000);
+        assert!(
+            decoded.left_slice()[192000..]
+                .iter()
+                .any(|v| v.abs() > 1e-4),
+            "expected actual held-endpoint tail"
+        );
+    }
+
     #[test]
     fn offline_lufs_maxima_require_complete_windows() {
         // 25 ms attack, then a quiet tone. FFmpeg ebur128 on the same stereo
@@ -1330,6 +1637,8 @@ mod tests {
             json!({
                 "enabled": true, "limit": 16, "eligible": 3,
                 "measured": 1, "failed": 2, "skipped": 0,
+                "route_filter_mode": "time_local_gain_routes",
+                "measurements": "isolated dry stems; Master route filtering applies to cue windows, not peak or RMS",
             })
         );
         let failures = report["stem_failures"].as_array().unwrap();
@@ -1456,6 +1765,8 @@ mod tests {
                 json!({
                     "enabled": enabled, "limit": 16, "eligible": 17,
                     "measured": measured, "failed": 0, "skipped": skipped,
+                    "route_filter_mode": if enabled { "time_local_gain_routes" } else { "disabled" },
+                    "measurements": "isolated dry stems; Master route filtering applies to cue windows, not peak or RMS",
                 })
             );
             assert_eq!(report["tracks"].as_array().unwrap().len(), measured);

@@ -123,21 +123,26 @@ fn eligible_tracks(p: &Project) -> Vec<&Track> {
 /// Find tracks with a possible path to a destination within one interval.
 /// Walk backwards so shared group/return paths are visited once. The result
 /// is MIDI-gate route evidence, not sample or plug-in playback analysis.
-fn audible_tracks(p: &Project, eligible: &[&Track], during: [u64; 2]) -> HashSet<u64> {
+fn audible_tracks(
+    p: &Project,
+    eligible: &[&Track],
+    during: [u64; 2],
+    include_external: bool,
+) -> HashSet<u64> {
     let mut sources = HashMap::<u64, Vec<u64>>::new();
     let mut sinks = Vec::new();
     let mut external_midi = Vec::new();
     let master_open = level_may_open(&p.master_volume_automation, p.master_volume, Some(during));
     for &t in eligible {
         // Hardware MIDI uses mute/VCA-mute/solo gates, not the audio fader.
-        if t.midi_output_port.is_some() {
+        if include_external && t.midi_output_port.is_some() {
             external_midi.push(t.id);
         }
         let post = crate::tools::fader_may_open_during(p, t, during);
         if post {
             if let Some(bus) = t.output_bus {
                 sources.entry(bus).or_default().push(t.id);
-            } else if t.hardware_output.is_some() || master_open {
+            } else if t.hardware_output.map_or(master_open, |_| include_external) {
                 sinks.push(t.id);
             }
         }
@@ -159,7 +164,14 @@ fn audible_tracks(p: &Project, eligible: &[&Track], during: [u64; 2]) -> HashSet
     audible
 }
 
-type RouteSpans = HashMap<u64, Vec<(u64, u64)>>;
+pub(crate) type RouteSpans = HashMap<u64, Vec<(u64, u64)>>;
+
+/// Possible simultaneous gain routes to native Master only, excluding
+/// hardware-only monitors and MIDI outputs. Downstream DSP tails are not
+/// modeled; callers must use conservative coverage if those matter.
+pub(crate) fn master_route_spans(p: &Project, start: u64, end: u64) -> (RouteSpans, bool) {
+    route_spans(p, start, end, false)
+}
 
 /// Partition only at positive/zero gain transitions: nonzero gain changes
 /// do not change whether there is a potential route. A monotonic ramp from
@@ -167,7 +179,7 @@ type RouteSpans = HashMap<u64, Vec<(u64, u64)>>;
 /// ramp to zero closes at its zero endpoint. Held zero spans stay closed.
 /// Evaluate every gain gate in the same interval (including VCA, return,
 /// send and master), rather than connecting individually open disjoint times.
-fn route_spans(p: &Project, start: u64, end: u64) -> (RouteSpans, bool) {
+fn route_spans(p: &Project, start: u64, end: u64, include_external: bool) -> (RouteSpans, bool) {
     const MAX_ROUTE_CUTS: usize = 256;
     const MAX_ROUTE_WORK: usize = 2_000_000;
     let eligible = eligible_tracks(p);
@@ -211,7 +223,7 @@ fn route_spans(p: &Project, start: u64, end: u64) -> (RouteSpans, bool) {
     let mut routes = RouteSpans::new();
     for pair in cuts.windows(2) {
         let (from, to) = (pair[0], pair[1]);
-        for id in audible_tracks(p, &eligible, [from, to - 1]) {
+        for id in audible_tracks(p, &eligible, [from, to - 1], include_external) {
             let spans = routes.entry(id).or_default();
             if let Some(last) = spans.last_mut().filter(|last| last.1 == from) {
                 last.1 = to;
@@ -242,7 +254,7 @@ pub(in crate::tools) fn harmony(p: &Project, a: &Map<String, Value>) -> Result<V
     let mut remaining = 50_000_u64;
     // A note's written gate contributes evidence only where its route may
     // open. Tails, fractional ticks and rendered loudness are not inferred.
-    let (routes, mut partial) = route_spans(p, start, end);
+    let (routes, mut partial) = route_spans(p, start, end, true);
     'tracks: for t in p
         .tracks
         .iter()

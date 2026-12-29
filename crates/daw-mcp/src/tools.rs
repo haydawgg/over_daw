@@ -47,6 +47,7 @@ pub(crate) use beat_report::review::score_cues;
 pub(crate) use beat_report::{WARNING_CODES, for_bounce as beat_report_for_bounce};
 mod clip_placement;
 mod context;
+pub(crate) use context::{RouteSpans, master_route_spans};
 pub mod eval;
 mod expression;
 pub mod headless;
