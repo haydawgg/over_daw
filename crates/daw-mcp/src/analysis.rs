@@ -84,6 +84,31 @@ pub struct TrackAnalysisDto {
     pub spectral_balance: SpectralBalanceDto,
 }
 
+/// Headless sessions can open a portable .overdaw project directly, unlike
+/// the desktop's already-resolved load path. Resolve local relative timeline
+/// media against the song folder without rewriting persisted project paths.
+/// Keep the common already-absolute project borrowed (no COW track copies).
+fn resolve_timeline_media<'a>(
+    project: &'a Project,
+    project_path: Option<&Path>,
+) -> std::borrow::Cow<'a, Project> {
+    if let Some(path) = project_path
+        && project.tracks.iter().any(|track| {
+            track.all_media_paths().any(|reference| {
+                !reference.is_empty()
+                    && Path::new(reference).is_relative()
+                    && !daw_save::paths::is_foreign_absolute(reference)
+            })
+        })
+    {
+        let mut resolved = project.clone();
+        daw_save::resolve_paths(&mut resolved, path);
+        std::borrow::Cow::Owned(resolved)
+    } else {
+        std::borrow::Cow::Borrowed(project)
+    }
+}
+
 fn custom_wav_path(
     project: &Project,
     project_path: Option<&Path>,
@@ -103,7 +128,8 @@ fn custom_wav_path(
                 .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
         })
         .ok_or("output_path must be a new .wav file")?;
-    validate_export_destination(project, &path, project_path)
+    let resolved = resolve_timeline_media(project, project_path);
+    validate_export_destination(&resolved, &path, project_path)
         .map_err(|err| format!("invalid bounce destination: {err}"))?;
     if path
         .try_exists()
@@ -183,6 +209,8 @@ fn bounce_with_stem_renderer(
         &[u64],
     ) -> Result<ExportSummary, ExportError>,
 ) -> Result<Value, String> {
+    let resolved = resolve_timeline_media(project, project_path);
+    let project = resolved.as_ref();
     project
         .validate_loop_budgets()
         .map_err(|err| format!("project cannot be rendered: {err}"))?;
@@ -1027,6 +1055,47 @@ mod tests {
         }
         assert_eq!(fs::read(existing).unwrap(), b"KEEP");
         assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn project_relative_audio_bounces_against_song_folder_without_rewriting_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let song = dir.path().join("relocated.overdaw.json");
+        let media = dir.path().join("Media");
+        fs::create_dir(&media).unwrap();
+        let source = media.join("Portable tone.wav");
+        let wave: Vec<f32> = (0..24_000)
+            .map(|i| (i as f32 * std::f32::consts::TAU * 220.0 / 48_000.0).sin() * 0.2)
+            .collect();
+        crate::test_support::write_test_stereo_wav(&source, 48_000, &wave, &wave);
+        let mut relative = short_loop();
+        let t = relative.tracks[0].id;
+        relative.track_mut(t).unwrap().clips.clear();
+        let c = relative
+            .add_audio_clip(t, "Portable", "Media/Portable tone.wav", 0, 960)
+            .unwrap();
+        let mut absolute = relative.clone();
+        absolute.audio_clip_mut(t, c).unwrap().file_path = source.to_string_lossy().into_owned();
+        let original = relative.to_json_pretty().unwrap();
+        let bounce = |p: &Project, name: &str| {
+            let output = dir.path().join(name);
+            let args = json!({"output_path":output,"range":"song","format":"pcm16","tail_secs":0});
+            let report =
+                bounce_and_analyze_project(p, Some(&song), args.as_object().unwrap()).unwrap();
+            assert_eq!(report["stem_failures"], json!([]));
+            assert!(report["mix"]["peak_amplitude"].as_f64().unwrap() > 0.001);
+            fs::read(output).unwrap()
+        };
+        assert_eq!(
+            bounce(&relative, "relative.wav"),
+            bounce(&absolute, "absolute.wav")
+        );
+        assert_eq!(relative.to_json_pretty().unwrap(), original);
+        let missing = media.join("Missing.wav");
+        relative.audio_clip_mut(t, c).unwrap().file_path = "Media/Missing.wav".into();
+        let args = json!({"output_path":missing});
+        assert!(bounce_workspace(&relative, Some(&song), args.as_object().unwrap()).is_err());
+        assert!(!missing.exists());
     }
 
     #[test]

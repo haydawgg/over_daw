@@ -343,3 +343,30 @@ fn apply_preview_rejects_place_audio_sample_when_wav_changes_after_dry_run() {
     assert!(err.contains("Source audio changed"), "{err}");
     assert!(h.project.track(track).unwrap().audio_clips.is_empty());
 }
+
+#[test]
+fn existing_edited_audio_clip_receipt_checks_unchanged_path_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("Owned.wav");
+    write_test_stereo_wav(&wav, 48_000, &vec![0.1; 12_000], &vec![0.1; 12_000]);
+    let bytes = std::fs::read(&wav).unwrap();
+    let mut h = TestHost::default();
+    let track = h.project.tracks[0].id;
+    let clip = h
+        .project
+        .add_audio_clip(track, "Owned", wav.to_str().unwrap(), 0, 480)
+        .unwrap();
+    let original = h.project.to_json_pretty().unwrap();
+    let staged = call(&mut h,"batch",json!({"dry_run":true,"actions":[
+        {"tool":"edit_audio_clips","args":{"track":track,"clip_id":clip,"operation":"gain","gain":0.64}}
+    ]})).unwrap();
+    assert_eq!(h.project.to_json_pretty().unwrap(), original);
+    write_test_stereo_wav(&wav, 48_000, &vec![0.25; 12_000], &vec![0.25; 12_000]);
+    let args = json!({"preview_id": staged["preview_id"]});
+    let err = call(&mut h, "apply_preview", args.clone()).unwrap_err();
+    assert!(err.contains("Source audio changed"), "{err}");
+    assert_eq!(h.project.to_json_pretty().unwrap(), original);
+    std::fs::write(&wav, bytes).unwrap();
+    call(&mut h, "apply_preview", args).unwrap();
+    assert_eq!(h.project.audio_clip(track, clip).unwrap().gain, 0.64);
+}

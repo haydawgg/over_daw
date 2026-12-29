@@ -2,19 +2,21 @@
 
 use super::*;
 
-fn move_with_pressure(clip: &mut Clip, id: u64, start: u64, pitch: u8) {
+fn move_with_pressure(clip: &mut Clip, id: u64, start: u64, pitch: u8, track_channel: u8) {
     let Some(index) = clip.notes.iter().position(|n| n.id == id) else {
         return;
     };
     let original = clip.notes[index];
+    let effective_channel = original.channel.unwrap_or(track_channel);
     for p in &mut clip.control_events {
-        if p.kind != MidiControlKind::PolyPressure(original.pitch) || p.channel != original.channel
+        if p.kind != MidiControlKind::PolyPressure(original.pitch)
+            || p.channel.unwrap_or(track_channel) != effective_channel
         {
             continue;
         }
         let owns = |n: &MidiNote| {
             n.pitch == original.pitch
-                && n.channel == original.channel
+                && n.channel.unwrap_or(track_channel) == effective_channel
                 && p.tick >= n.start_tick
                 && p.tick - n.start_tick < n.duration_ticks
         };
@@ -410,6 +412,9 @@ impl Project {
         pitch: u8,
     ) -> bool {
         let pitch = pitch.min(127);
+        let Some(track_channel) = self.track(track_id).map(|t| t.midi_output_channel) else {
+            return false;
+        };
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
             return false;
         };
@@ -419,7 +424,7 @@ impl Project {
         if note.start_tick == start_tick && note.pitch == pitch {
             return false;
         }
-        move_with_pressure(clip, note_id, start_tick, pitch);
+        move_with_pressure(clip, note_id, start_tick, pitch, track_channel);
         true
     }
 
@@ -432,6 +437,9 @@ impl Project {
         note_id: u64,
         target: u64,
     ) -> bool {
+        let Some(track_channel) = self.track(track_id).map(|t| t.midi_output_channel) else {
+            return false;
+        };
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
             return false;
         };
@@ -459,7 +467,7 @@ impl Project {
             }
         }
         let pitch = note.pitch;
-        move_with_pressure(clip, note_id, target, pitch);
+        move_with_pressure(clip, note_id, target, pitch, track_channel);
         true
     }
 

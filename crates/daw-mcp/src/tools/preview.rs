@@ -194,7 +194,7 @@ fn file_digest(path: &std::path::Path) -> Result<Option<[u8; 32]>, String> {
     Ok(Some(hash.finalize().into()))
 }
 
-fn capture_new_media_receipt(
+fn capture_changed_media_receipt(
     before: &Project,
     after: &Project,
     origin: Option<&std::path::Path>,
@@ -211,7 +211,10 @@ fn capture_new_media_receipt(
                     o.audio_clips
                         .iter()
                         .chain(&o.frozen)
-                        .any(|v| v.id == c.id && v.file_path == c.file_path)
+                        // The same file may be trimmed, moved, faded or
+                        // gain-edited in place. Its reviewed bytes still
+                        // matter even if the clip's ID and path did not change.
+                        .any(|v| v == c)
                 })
             {
                 paths.insert(root.join(&c.file_path));
@@ -361,7 +364,7 @@ pub(super) fn stage(
         result["preview_id"] = Value::Null;
         return Ok(result);
     }
-    let media_receipt = capture_new_media_receipt(&before, &after, host.project_path())?;
+    let media_receipt = capture_changed_media_receipt(&before, &after, host.project_path())?;
     if !alternative {
         host.memory().expire_others();
     }

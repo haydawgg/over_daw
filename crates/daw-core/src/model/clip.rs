@@ -573,6 +573,17 @@ impl Clip {
     /// Left-trims the clip, allocating materialised loop repeat IDs from
     /// `allocate` so they can never collide with IDs elsewhere in a project.
     pub fn trim_left_with(&mut self, next: u64, allocate: &mut impl FnMut() -> u64) -> bool {
+        self.trim_left_with_channel(next, 0, allocate)
+    }
+
+    /// Project callers provide the track's actual channel so inherited and
+    /// explicitly recorded controller messages on that channel chase once.
+    pub(super) fn trim_left_with_channel(
+        &mut self,
+        next: u64,
+        track_channel: u8,
+        allocate: &mut impl FnMut() -> u64,
+    ) -> bool {
         if self.looped && !self.materialize_loop(allocate) {
             return false;
         }
@@ -597,6 +608,7 @@ impl Clip {
             &mut self.trimmed_control_events,
             &old_chase,
             &mut self.trim_chase_ids,
+            track_channel,
             allocate,
         );
         self.trimmed_takes
@@ -617,6 +629,7 @@ impl Clip {
                     &mut prefix.control_events,
                     &old_chase,
                     &mut self.trim_chase_ids,
+                    track_channel,
                     allocate,
                 );
             }
@@ -1415,8 +1428,11 @@ impl MidiTrim {
         hidden: &mut Vec<MidiControlPoint>,
         old_chase: &std::collections::HashSet<u64>,
         chase: &mut Vec<u64>,
+        track_channel: u8,
         allocate: &mut impl FnMut() -> u64,
     ) {
+        let effective =
+            |p: &MidiControlPoint| (p.channel.unwrap_or(track_channel), p.kind.order_key());
         // Remove a previously chased boundary value when revealing its source.
         if self.old_offset > 0 {
             visible.retain(|p| {
@@ -1425,7 +1441,7 @@ impl MidiTrim {
                     || !hidden
                         .iter()
                         .rev()
-                        .find(|q| q.kind == p.kind && q.channel == p.channel)
+                        .find(|q| effective(q) == effective(p))
                         .is_some_and(|q| q.value == p.value)
             });
         }
@@ -1446,7 +1462,7 @@ impl MidiTrim {
         let mut seen = visible
             .iter()
             .filter(|p| p.tick == 0)
-            .map(|p| (p.channel, p.kind.order_key()))
+            .map(effective)
             .collect::<std::collections::BTreeSet<_>>();
         hidden.sort_by_key(|p| p.tick);
         for &point in hidden.iter().rev() {
@@ -1456,7 +1472,7 @@ impl MidiTrim {
                     | MidiControlKind::ChannelPressure
                     | MidiControlKind::ProgramChange
                     | MidiControlKind::ControlChange(0 | 1 | 7 | 10 | 11 | 32 | 64 | 66 | 67 | 74)
-            ) && seen.insert((point.channel, point.kind.order_key()))
+            ) && seen.insert(effective(&point))
             {
                 let id = allocate();
                 chase.push(id);

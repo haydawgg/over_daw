@@ -617,11 +617,12 @@ impl Project {
         else {
             return false;
         };
+        let track_channel = track.midi_output_channel;
         let Some(clip) = track.clips.iter_mut().find(|c| c.id == clip_id) else {
             return false;
         };
         let next_id = &mut self.next_id;
-        clip.trim_left_with(next, &mut || {
+        clip.trim_left_with_channel(next, track_channel, &mut || {
             let id = (*next_id).max(1);
             *next_id = id.saturating_add(1);
             id

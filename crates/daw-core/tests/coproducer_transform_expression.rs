@@ -149,3 +149,84 @@ fn humanize_keeps_the_audible_gate_in_a_partially_repeated_loop() {
         );
     }
 }
+
+#[test]
+fn individual_note_moves_and_quantize_follow_effective_channels() {
+    let (mut p, t, c) = fixture();
+    p.track_mut(t).unwrap().midi_output_channel = 3;
+    let a = p.add_note(t, c, 61, 90, 0, 500).unwrap();
+    let b = p
+        .add_note_with_channel(t, c, 66, 90, 1020, 480, Some(3))
+        .unwrap();
+    p.add_control_point_with_channel(t, c, MidiControlKind::PolyPressure(61), 120, 100, Some(3))
+        .unwrap();
+    p.add_control_point(t, c, MidiControlKind::PolyPressure(66), 1120, 90)
+        .unwrap();
+    // A different channel cannot be retargeted.
+    p.add_control_point_with_channel(t, c, MidiControlKind::PolyPressure(61), 120, 60, Some(4))
+        .unwrap();
+    // At this tick, a stationary explicit-channel voice shares the moved
+    // note's inherited key, so pressure is ambiguous and must stay put.
+    p.add_note_with_channel(t, c, 61, 90, 240, 180, Some(3))
+        .unwrap();
+    p.add_control_point(t, c, MidiControlKind::PolyPressure(61), 300, 104)
+        .unwrap();
+    assert!(p.move_note(t, c, a, 100, 63));
+    assert!(p.quantize_note_to(t, c, b, 960));
+    let points = &p.clip(t, c).unwrap().control_events;
+    for (value, tick, key, channel) in [
+        (100, 220, 63, Some(3)),
+        (90, 1060, 66, None),
+        (60, 120, 61, Some(4)),
+        (104, 300, 61, None),
+    ] {
+        let event = points.iter().find(|x| x.value == value).unwrap();
+        assert_eq!(
+            (event.tick, event.kind, event.channel),
+            (tick, MidiControlKind::PolyPressure(key), channel)
+        );
+    }
+}
+
+#[test]
+fn trimmed_pedal_chase_respects_effective_channel_and_restores_source() {
+    let (mut p, t, c) = fixture();
+    p.track_mut(t).unwrap().midi_output_channel = 3;
+    p.add_control_point_with_channel(t, c, MidiControlKind::ControlChange(64), 100, 127, Some(3))
+        .unwrap();
+    p.add_control_point(t, c, MidiControlKind::ControlChange(64), 200, 0)
+        .unwrap();
+    p.add_control_point_with_channel(t, c, MidiControlKind::ControlChange(64), 150, 127, Some(4))
+        .unwrap();
+    let original = p.clip(t, c).unwrap().control_events.clone();
+    assert!(p.trim_clip_left(t, c, 300));
+    let chased = &p.clip(t, c).unwrap().control_events;
+    assert_eq!(chased.len(), 2);
+    assert!(
+        chased
+            .iter()
+            .any(|v| v.tick == 0 && v.channel.is_none() && v.value == 0)
+    );
+    assert!(
+        chased
+            .iter()
+            .any(|v| v.tick == 0 && v.channel == Some(4) && v.value == 127)
+    );
+    // Serialize/reload so the generated chase point cannot accidentally
+    // become ordinary recorded expression on a later outward trim.
+    let mut p = Project::from_json(&p.to_json_pretty().unwrap()).unwrap();
+    assert!(p.trim_clip_left(t, c, 0));
+    assert_eq!(p.clip(t, c).unwrap().control_events, original);
+    assert!(p.clip(t, c).unwrap().trim_chase_ids.is_empty());
+    // An authored boundary release on the inherited channel also prevents
+    // an already-held explicit-channel copy from being chased at that tick.
+    assert!(p.trim_clip_left(t, c, 200));
+    let visible = &p.clip(t, c).unwrap().control_events;
+    assert_eq!(
+        visible
+            .iter()
+            .filter(|v| v.channel.unwrap_or(3) == 3)
+            .count(),
+        1
+    );
+}

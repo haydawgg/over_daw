@@ -365,6 +365,7 @@ pub fn resolve_param_updates(
     updates: &Map<String, Value>,
 ) -> Result<Vec<(u32, f64)>, String> {
     let mut resolved = Vec::with_capacity(updates.len());
+    let mut selectors = std::collections::HashMap::with_capacity(updates.len());
     for (key, val) in updates {
         let num = val
             .as_f64()
@@ -427,6 +428,12 @@ pub fn resolve_param_updates(
             return Err(format!(
                 "parameter {:?} expects {}..={} (got {num}{hint})",
                 spec.name, spec.min, spec.max
+            ));
+        }
+        if let Some(previous) = selectors.insert(spec.id, key) {
+            return Err(format!(
+                "Selectors {previous:?} and {key:?} resolve to the same parameter {:?} (ID {}); use just one",
+                spec.name, spec.id
             ));
         }
         let final_val = if spec.stepped { num.round() } else { num };
@@ -626,6 +633,26 @@ mod tests {
         let after = inspect_builtin_params(&cfg.plugin_id, &updated_blob).unwrap();
         assert!((after.iter().find(|p| p.name == "Kick Tune").unwrap().value - 48.0).abs() < 1e-6);
         assert!((after.iter().find(|p| p.name == "Drive").unwrap().value - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn conflicting_param_aliases_cannot_resolve_the_same_id_twice() {
+        let cfg = resolve_plugin_config("reverb", &[], Some(false)).unwrap();
+        let params = inspect_builtin_params(&cfg.plugin_id, &cfg.state_blob).unwrap();
+        let mix = params.iter().find(|p| p.name == "Mix").unwrap();
+        let mut updates = Map::new();
+        updates.insert(mix.id.to_string(), Value::from(0.14));
+        updates.insert("Mix".into(), Value::from(0.82));
+        let err = resolve_param_updates(&params, &updates).unwrap_err();
+        assert!(
+            err.contains("same parameter") || err.contains("duplicate"),
+            "{err}"
+        );
+        updates.remove("Mix");
+        assert_eq!(
+            resolve_param_updates(&params, &updates).unwrap(),
+            vec![(mix.id, 0.14)]
+        );
     }
 
     #[test]
