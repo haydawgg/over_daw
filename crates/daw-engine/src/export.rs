@@ -222,8 +222,8 @@ pub struct ExportConfig {
     /// Container override. `None` keeps the legacy `format` (WAV) behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container: Option<ExportFormat>,
-    /// When true, extend the export tail to at least the longest CLAP
-    /// `PluginTail` reported by active plug-ins in the rendered graph
+    /// When true, extend the export tail for sounding native synth releases
+    /// and CLAP `PluginTail` reports along the rendered signal paths
     /// (capped at `MAX_AUTO_TAIL_SECS`).
     #[serde(default)]
     pub auto_plugin_tail: bool,
@@ -318,9 +318,9 @@ fn mounted_tail_frames(
     tracks: &[daw_core::Shared<daw_core::Track>],
     plugins: &mut [(u64, Option<u64>, LoadedClapPlugin)],
     cap: u64,
+    mut chains: std::collections::HashMap<u64, u64>,
     mut reported: impl FnMut(u64, &mut LoadedClapPlugin) -> u32,
 ) -> u64 {
-    let mut chains = std::collections::HashMap::new();
     let mut master = 0;
     for (id, _, plugin) in plugins {
         let amount = reported(*id, plugin);
@@ -1633,6 +1633,7 @@ fn render_to_wav_inner(
             &render_project.tracks,
             offline.plugins,
             max_auto_tail_frames,
+            Default::default(),
             |_, plugin| plugin.tail_frames(),
         ));
     }
@@ -1698,10 +1699,20 @@ fn render_to_wav_inner(
                     end_sample
                 } else {
                     if config.auto_plugin_tail {
+                        // The fallback synth continues feeding its inserts and buses
+                        // after Stop. Count only voices sounding at the range boundary,
+                        // and only on tracks involved in this Master or stem render.
+                        let ids = if rendering_stems {
+                            track_flags.audible_ids
+                        } else {
+                            &master_ids
+                        };
+                        let sources = engine.pending_synth_tails(ids);
                         let actual = mounted_tail_frames(
                             &render_project.tracks,
                             mounted_claps,
                             max_auto_tail_frames,
+                            sources,
                             |id, plugin| {
                                 engine
                                     .processed_local_tail(id, plugin.role)

@@ -730,7 +730,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "range": { "type": "string", "enum": ["loop", "song", "full"], "description": "Defaults to the enabled loop if valid, otherwise the full song." },
                     "sample_rate": { "type": "integer", "enum": daw_engine::STANDARD_SAMPLE_RATES, "default": 48000 },
                     "format": { "type": "string", "enum": ["float32", "pcm24", "pcm16"], "description": "Defaults to pcm24 with output_path and float32 otherwise." },
-                    "auto_plugin_tail": { "type": "boolean", "default": false },
+                    "auto_plugin_tail": { "type": "boolean", "default": false, "description": "Extend the requested tail for sounding native synth releases and reported plug-in tails along the rendered routes (up to 30 seconds)." },
                     "tail_secs": { "type": "number", "minimum": 0.0, "maximum": 30.0, "default": 0.5, "description": "The renderer caps the configured tail at 10 seconds." },
                     "output_path": { "type": "string", "description": "Optional new .wav file. Existing files cannot be replaced. Defaults to a unique file in the system temp directory." },
                     "overwrite": { "type": "boolean", "description": "Only false is accepted: a bounce never replaces an existing file." },

@@ -1,21 +1,23 @@
 //! Writing a project file without blocking the caller.
 
-use std::hash::Hasher;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 
 use daw_core::Project;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::paths::{check_destination, prepare_for_save};
 use crate::recovery::file_modified_nanos;
 
 /// What a song file held when this session last read or wrote it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FileStamp {
     modified: Option<u64>,
     len: u64,
-    contents: u64,
+    // Persisted in recovery snapshots, so this fingerprint must stay stable across builds.
+    sha256: [u8; 32],
 }
 
 impl FileStamp {
@@ -26,7 +28,7 @@ impl FileStamp {
     pub fn read(path: &Path) -> Option<Self> {
         let modified = file_modified_nanos(path);
         let mut file = std::fs::File::open(path).ok()?;
-        let mut hasher = std::hash::DefaultHasher::new();
+        let mut hasher = Sha256::new();
         let mut buffer = vec![0_u8; 1 << 16];
         let mut len = 0;
         loop {
@@ -34,13 +36,13 @@ impl FileStamp {
             if read == 0 {
                 break;
             }
-            hasher.write(&buffer[..read]);
+            hasher.update(&buffer[..read]);
             len += read as u64;
         }
         Some(Self {
             modified,
             len,
-            contents: hasher.finish(),
+            sha256: hasher.finalize().into(),
         })
     }
 
@@ -62,7 +64,7 @@ impl FileStamp {
         if std::fs::metadata(path).is_err() {
             return !path.exists();
         }
-        Self::read(path).is_some_and(|now| (now.len, now.contents) == (self.len, self.contents))
+        Self::read(path).is_some_and(|now| (now.len, now.sha256) == (self.len, self.sha256))
     }
 }
 

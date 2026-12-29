@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::thread::JoinHandle;
 use std::time::SystemTime;
 
+use crate::FileStamp;
 use daw_core::Project;
 use daw_core::file_io::write_atomically;
 use serde::{Deserialize, Serialize};
@@ -27,10 +28,13 @@ pub const SNAPSHOT_INTERVAL_SECS: f64 = 10.0;
 pub struct RecoverySnapshot {
     pub origin: Option<PathBuf>,
     /// The origin file's modification time (nanoseconds since the Unix
-    /// epoch) when this session last opened or saved it. Another time at
-    /// restore means another window, machine or sync client changed the song.
+    /// epoch) when this session last opened or saved it. Kept as a fallback
+    /// for snapshots written by older versions that have no content stamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_modified: Option<u64>,
+    /// Content identity from opening or saving, never from the later autosave tick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_stamp: Option<FileStamp>,
     pub project: Project,
 }
 
@@ -40,6 +44,9 @@ impl RecoverySnapshot {
     /// saving would replace newer work.
     #[must_use]
     pub fn origin_changed_on_disk(&self) -> bool {
+        if let (Some(origin), Some(stamp)) = (&self.origin, self.origin_stamp) {
+            return !stamp.still_matches(origin);
+        }
         match (&self.origin, self.origin_modified) {
             (Some(origin), Some(recorded)) => {
                 file_modified_nanos(origin).is_some_and(|now| now != recorded)
@@ -369,7 +376,7 @@ impl RecoveryStore {
     }
 
     /// Starts writing `project` (opened from or saved to `origin`, whose
-    /// file was then last modified at `origin_modified`) as this session's
+    /// contents were then `origin_stamp`) as this session's
     /// snapshot on a worker thread. Returns [`std::io::ErrorKind::WouldBlock`]
     /// until the previous write is collected by [`Self::reap`]. If the
     /// thread cannot start, nothing is remembered as written, so the next
@@ -377,7 +384,7 @@ impl RecoveryStore {
     pub fn start_write(
         &mut self,
         origin: Option<PathBuf>,
-        origin_modified: Option<u64>,
+        origin_stamp: Option<FileStamp>,
         project: &Project,
     ) -> std::io::Result<()> {
         if self.writer.is_some() {
@@ -391,7 +398,8 @@ impl RecoveryStore {
         backup_project.sanitize_floats_for_save();
         let backup = RecoverySnapshot {
             origin,
-            origin_modified,
+            origin_modified: origin_stamp.and_then(|stamp| stamp.modified()),
+            origin_stamp,
             project: backup_project,
         };
         let path = self.path.clone();

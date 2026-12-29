@@ -1272,6 +1272,7 @@ dependencies = [
  "daw-plugins",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
 ]
 

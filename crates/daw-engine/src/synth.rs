@@ -688,6 +688,30 @@ impl Synth {
         self.smoothed_sustain = self.adsr.sustain_level;
     }
 
+    /// Conservative native envelope remaining if transport stops now. A voice
+    /// already releasing contributes only its remaining level, not a full ADSR.
+    pub(crate) fn pending_release_frames(&self) -> u64 {
+        let duration = (self.adsr.release_secs * self.sample_rate as f32).max(1.);
+        self.voices
+            .iter()
+            .filter(|v| v.active && v.stage != EnvStage::Idle)
+            .map(|v| {
+                let start = if v.stage == EnvStage::Release {
+                    v.release_start_level
+                } else {
+                    v.env_level.max(1e-5)
+                };
+                // Bound each rounded f32 subtraction conservatively, including
+                // multi-second patches rendered at high rates; the level only falls.
+                let step = (start / duration).max(1e-9);
+                let min_step =
+                    f64::from(step) - f64::from(v.env_level) * f64::from(f32::EPSILON) * 0.5;
+                (f64::from(v.env_level) / min_step).ceil() as u64
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Counts currently sounding (non-idle) voices.
     #[must_use]
     pub fn active_voice_count(&self) -> u8 {

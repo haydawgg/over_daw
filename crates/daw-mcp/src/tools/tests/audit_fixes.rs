@@ -365,3 +365,52 @@ fn groove_retimes_unique_key_pressure_from_original_note_positions() {
     call(&mut h, "undo", json!({}));
     assert_eq!(h.project, before);
 }
+
+#[test]
+fn humanize_keeps_owned_pressure_with_each_jittered_note() {
+    use daw_core::model::MidiControlKind::{ControlChange, PolyPressure};
+    let mut h = TestHost::default();
+    let t = h.project.add_track("Paper reed").unwrap();
+    let id = h
+        .project
+        .add_clip(t, "Two articulated notes", 0, 3360)
+        .unwrap();
+    h.project.track_mut(t).unwrap().midi_output_channel = 5;
+    let a = h.project.add_note(t, id, 73, 92, 1560, 235).unwrap();
+    let b = h.project.add_note(t, id, 73, 96, 2100, 290).unwrap();
+    h.project.add_note(t, id, 73, 70, 1680, 60).unwrap();
+    for (kind, tick, channel) in [
+        (PolyPressure(73), 1584, None),
+        (PolyPressure(73), 1690, None), // two original same-key owners
+        (PolyPressure(73), 2116, Some(5)),
+        (PolyPressure(73), 1585, Some(2)),
+        (ControlChange(1), 2240, None),
+    ] {
+        h.project
+            .add_control_point_with_channel(t, id, kind, tick, 88, channel)
+            .unwrap();
+    }
+    let before = h.project.clone();
+    for seed in 1..=4 {
+        let r = call(
+            &mut h,
+            "transform_notes",
+            json!({"track":t,"clip":id,"operation":"humanize","note_ids":[a,b],"timing_ticks":160,"velocity_range":0,"seed":seed}),
+        );
+        let c = h.project.clip(t, id).unwrap();
+        let at = |id| c.notes.iter().find(|n| n.id == id).unwrap().start_tick;
+        let has = |kind, tick, ch| {
+            c.control_events
+                .iter()
+                .any(|p| p.kind == kind && p.tick == tick && p.channel == ch)
+        };
+        assert!(at(a) != 1560 || at(b) != 2100, "{r}");
+        assert!(has(PolyPressure(73), at(a) + 24, None));
+        assert!(has(PolyPressure(73), at(b) + 16, Some(5)));
+        assert!(has(PolyPressure(73), 1690, None));
+        assert!(has(PolyPressure(73), 1585, Some(2)));
+        assert!(has(ControlChange(1), 2240, None));
+        call(&mut h, "undo", json!({}));
+        assert_eq!(h.project, before);
+    }
+}

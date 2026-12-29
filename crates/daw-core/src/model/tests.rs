@@ -2723,6 +2723,65 @@ fn return_track_does_not_shield_the_last_instrument_track() {
 }
 
 #[test]
+fn full_midi_import_preserves_controller_only_performance_timing() {
+    let signature = |numerator, denominator| TimeSignature {
+        numerator,
+        denominator,
+    };
+    let mut source = Project::default();
+    source.tracks.clear();
+    source.transport.bpm = 118.0;
+    source.transport.time_signature = signature(5, 8);
+    source.tempo_points = vec![TempoPoint {
+        tick: 9600,
+        bpm: 101.0,
+    }];
+    source.signature_points = vec![crate::SignaturePoint {
+        tick: 9600,
+        signature: signature(4, 4),
+    }];
+    let track = source.add_track("Incoming part").unwrap();
+    let clip = source.add_clip(track, "Phrase", 0, 10_000).unwrap();
+    source.add_note(track, clip, 64, 79, 9600, 120).unwrap();
+    let imported =
+        crate::import_midi_bytes(&crate::export_project_to_midi_bytes(&source).unwrap()).unwrap();
+
+    let mut project = Project::default();
+    project.tracks.clear();
+    project.transport.bpm = 76.0;
+    project.transport.time_signature = signature(3, 4);
+    let track = project.add_track("Expression").unwrap();
+    let clip = project.add_clip(track, "Clock", 0, 3840).unwrap();
+    for (tick, value) in [(0, 64), (960, 97), (1920, 73)] {
+        project
+            .add_control_point(track, clip, MidiControlKind::ControlChange(11), tick, value)
+            .unwrap();
+    }
+    let mut empty = project.clone();
+    empty.clip_mut(track, clip).unwrap().control_events.clear();
+    let mut project = Project::from_json(&project.to_json_pretty().unwrap()).unwrap();
+    let transport = project.tempo_map();
+    let meter = project.signature_map();
+    let before_clip = project.clip(track, clip).unwrap().clone();
+    let created = project.import_midi(imported.clone());
+    assert_eq!(created.len(), 1);
+    assert_eq!(project.tempo_map(), transport);
+    assert_eq!(project.signature_map(), meter);
+    assert_eq!(project.clip(track, clip), Some(&before_clip));
+    assert_eq!(project.track(created[0]).unwrap().clips[0].notes.len(), 1);
+
+    // A truly empty setup should still use the complete incoming conductor.
+    assert_eq!(empty.import_midi(imported.clone()).len(), 1);
+    assert_eq!(empty.transport.bpm, imported.bpm.unwrap());
+    assert_eq!(
+        empty.transport.time_signature,
+        imported.time_signature.unwrap()
+    );
+    assert_eq!(empty.tempo_points, imported.tempo_points);
+    assert_eq!(empty.signature_points, imported.signature_points);
+}
+
+#[test]
 fn midi_import_keeps_tempo_when_project_has_audio_but_no_notes() {
     use crate::midi::{ImportedMidi, ImportedMidiTrack};
 
