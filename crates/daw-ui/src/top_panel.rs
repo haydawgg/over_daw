@@ -1,7 +1,46 @@
 use super::*;
 use CommandId as Id;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Workspace {
+    Arrange,
+    Patterns,
+    Mix,
+    Perform,
+}
+
 impl DawApp {
+    fn switch_workspace(&mut self, workspace: Workspace) {
+        if self.bottom_tab != BottomTab::Mixer {
+            self.last_pane_tab = self.bottom_tab;
+        }
+        if workspace != Workspace::Perform {
+            self.timeline.cue_panel_open = false;
+            if self.leave_perform() && workspace == Workspace::Arrange {
+                return;
+            }
+        }
+        if workspace == Workspace::Mix {
+            self.bottom_tab = BottomTab::Mixer;
+            self.focus.editor = EditorFocus::Mixer;
+            return;
+        }
+        if workspace == Workspace::Patterns {
+            self.set_desk_open(true);
+            if !self.on_desk_board() {
+                self.desk_show_board(self.desk.board.unwrap_or(crate::pattern_desk::Board::Rack));
+            }
+            return;
+        }
+        self.set_desk_open(false);
+        if workspace == Workspace::Perform {
+            self.enter_perform();
+        } else {
+            self.reveal_timeline();
+            self.restore_arrange_panes();
+        }
+    }
+
     fn command_item(&mut self, ui: &mut egui::Ui, id: Id, time: f64) {
         let ctx = ui.ctx().clone();
         let button = id.button(&ctx);
@@ -152,8 +191,8 @@ impl DawApp {
                         ui.separator();
                         let inspector_open = *self.inspector_open_mut(compact);
                         self.command_toggle(ui, Id::Inspector, inspector_open, ui_time);
-                        if ui.selectable_label(self.coproducer.panel_open, "Co-Producer").clicked() {
-                            self.coproducer.panel_open = !self.coproducer.panel_open;
+                        if ui.selectable_label(self.coproducer.visible(), "Co-Producer").clicked() {
+                            self.coproducer.toggle_panel();
                             ui.close();
                         }
                         for (arrange, label) in [(false, "Co-Producer clip ideas"), (true, "Co-Producer arrangement")] {
@@ -443,9 +482,16 @@ impl DawApp {
                     let narrow = ui.max_rect().width() < 1180.0;
                     let row = ui.max_rect();
                     let left_end = ui.cursor().left();
-                    let view_labels = ["Arrange", "Mixer"];
+                    // Keep the four workspaces at 1080p / 150% zoom. Search
+                    // yields its label first, then the panel icons give way.
+                    let wide_nav = width >= 1152.;
+                    let view_labels: &[&str] = if wide_nav {
+                        &["Arrange", "Patterns", "Mixer", "Perform"]
+                    } else {
+                        &["Arrange", "Mixer"]
+                    };
                     let view_size = if micro { theme::Size::Small } else { theme::Size::Medium };
-                    let view_w = theme::segmented_width(ui, &view_labels, view_size);
+                    let view_w = theme::segmented_width(ui, view_labels, view_size);
                     let show_panel_icons = row.width() > 1180.;
                     // Right group: status/actions, panel toggles, then search. Widths
                     // follow the window only, so the view switch never shifts when the
@@ -467,6 +513,8 @@ impl DawApp {
                     let search_room = (row.width() - view_w) * 0.5 - actions_w - icons_w - 24.;
                     let search_w = if search_room >= 220.0 {
                         220.0
+                    } else if search_room >= 150.0 {
+                        search_room.floor()
                     } else if row.width() >= 1120.0 {
                         24.0
                     } else {
@@ -480,29 +528,52 @@ impl DawApp {
                         ((left_end + right_start - view_w) / 2.0).max(left_end + 8.0)
                     };
                     ui.add_space((view_left - left_end).max(8.0));
-                    // Arrange shows the arrangement with the clip editor or devices
-                    // below it (tabs in that pane); Mixer takes the whole area.
-                    let options = [(false, view_labels[0]), (true, view_labels[1])];
-                    let mut mixer = self.bottom_tab == BottomTab::Mixer;
+                    use Workspace::*;
+                    let mut view = if self.bottom_tab == BottomTab::Mixer {
+                        Mix
+                    } else if wide_nav && self.desk.open {
+                        Patterns
+                    } else if wide_nav && self.timeline.cue_panel_open
+                        && self.layout.panes == crate::app_state::Panes::Timeline
+                    {
+                        Perform
+                    } else {
+                        Arrange
+                    };
+                    let arrange_tip = Id::Arrangement.hint(&ctx, "Arrangement and clip editor");
+                    let mix_tip = Id::Mixer.hint(&ctx, "Mixing console");
+                    let options: &[(Workspace, &str)] = if wide_nav {
+                        &[
+                            (Arrange, "Arrange"),
+                            (Patterns, "Patterns"),
+                            (Mix, "Mixer"),
+                            (Perform, "Perform"),
+                        ]
+                    } else {
+                        &[(Arrange, "Arrange"), (Mix, "Mixer")]
+                    };
+                    let tips: &[&str] = if wide_nav {
+                        &[
+                            &arrange_tip,
+                            "Pattern Desk · Rack and Playlist",
+                            &mix_tip,
+                            "Cue Desk · Launch and hold sections",
+                        ]
+                    } else {
+                        &[&arrange_tip, &mix_tip]
+                    };
                     if theme::segmented_with_tips(
                         ui,
                         "workspace_view",
-                        &mut mixer,
-                        &options,
-                        &[
-                            &Id::Arrangement.hint(&ctx, "Arrangement with the clip editor or devices below"),
-                            &Id::Mixer.hint(&ctx, "Mixing console"),
-                        ],
+                        &mut view,
+                        options,
+                        tips,
                         view_size,
                     ) {
-                        if self.bottom_tab != BottomTab::Mixer {
-                            self.last_pane_tab = self.bottom_tab;
-                        }
-                        if self.desk.open && !mixer {
+                        if !wide_nav && view == Arrange && self.desk.open {
                             self.run_command(Id::Arrangement, &ctx, ui_time);
                         } else {
-                            self.bottom_tab =
-                                if mixer { BottomTab::Mixer } else { self.last_pane_tab };
+                            self.switch_workspace(view);
                         }
                     }
 
@@ -546,12 +617,12 @@ impl DawApp {
                                 Button::new(if full_ai { "Co-Producer" } else { "AI" })
                                     .pill()
                                     .leading_dot(self.coproducer.activity_color(ui_time, self.doc.generation))
-                                    .toggled(self.coproducer.panel_open, role::ACCENT, OnStyle::Tint)
-                                    .tooltip("Co-Producer: let an AI client work in this project, and see what it did"),
+                                    .toggled(self.coproducer.visible(), role::ACCENT, OnStyle::Tint)
+                                    .tooltip("Co-Producer · Try local ideas, review edits or connect an AI client"),
                             )
                             .clicked()
                         {
-                            self.coproducer.panel_open = !self.coproducer.panel_open;
+                            self.coproducer.toggle_panel();
                         }
                         if quick_export && ui
                             .add(
@@ -925,7 +996,9 @@ mod tests {
 
     #[test]
     fn header_has_one_centered_view_switcher_that_never_overlaps() {
-        for width in [1104.0, 1280.0, 1340.0, 1424.0, 1600.0, 1784.0, 1920.0] {
+        for width in [
+            1104.0, 1180.0, 1200.0, 1210.0, 1280.0, 1340.0, 1424.0, 1600.0, 1784.0, 1920.0,
+        ] {
             let header = Header::new(width);
             let mut views: Vec<_> = header
                 .nodes
@@ -935,7 +1008,20 @@ mod tests {
             views.sort_by(|a, b| a.2.left().total_cmp(&b.2.left()));
             let labels: Vec<&str> = views.iter().map(|(label, ..)| label.as_str()).collect();
             // Layout presets live in View › Layouts, not in a second switcher.
-            assert_eq!(labels, ["Arrange", "Mixer"], "{width}");
+            let expected: &[&str] = if width >= 1180. {
+                &["Arrange", "Patterns", "Mixer", "Perform"]
+            } else {
+                &["Arrange", "Mixer"]
+            };
+            assert_eq!(labels, expected, "{width}");
+            for pair in views.windows(2) {
+                assert!(pair[0].2.right() <= pair[1].2.left(), "{width}: {pair:?}");
+            }
+            if width == 1280. {
+                let search = header.bounds("Search commands…");
+                assert!(search.width() < 64. && search.left() > views[3].2.right());
+                assert!(views.iter().all(|v| header.screen.contains_rect(v.2)));
+            }
             let switcher = views
                 .iter()
                 .map(|(_, _, rect)| *rect)

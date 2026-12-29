@@ -144,7 +144,11 @@ impl DawApp {
             ui.label("Add a track to place it in the stereo field.");
             return;
         }
-        let height = ui.available_height().clamp(170., 460.);
+        let selected = self.field_source(&sources);
+        let reveal = self.live_views.field_selection != selected;
+        self.live_views.field_selection = selected;
+        let available = ui.available_height().min(ui.clip_rect().height());
+        let height = available.max(170.);
         if ui.available_width() >= 620. {
             let controls_w = 270.;
             let column = egui::Layout::top_down(egui::Align::Min);
@@ -157,13 +161,13 @@ impl DawApp {
                 ui.add_space(12.);
                 ui.allocate_ui_with_layout(vec2(controls_w, height), column, |ui| {
                     ui.set_width(controls_w);
-                    self.field_controls(ui, &sources, time, edits);
+                    self.field_controls(ui, &sources, time, edits, reveal);
                 });
             });
         } else {
             self.field_plot(ui, &sources, height.min(240.), time, edits);
             ui.add_space(6.);
-            self.field_controls(ui, &sources, time, edits);
+            self.field_controls(ui, &sources, time, edits, reveal);
         }
     }
 
@@ -226,6 +230,7 @@ impl DawApp {
             );
         }
         let dots = dot_positions(plot, sources);
+        field_labels(&painter, plot, sources, &dots, source);
         for selected in [false, true] {
             for (n, s) in sources
                 .iter()
@@ -234,7 +239,7 @@ impl DawApp {
             {
                 let p = dots[n];
                 let c = if s.muted { MUTED } else { s.color };
-                let r = if selected { 11. } else { 8. };
+                let r = if selected { 14. } else { 11. };
                 if s.vca {
                     // A group handle: a bar across the centre, level only.
                     let handle = Rect::from_center_size(p, vec2(46., 12.));
@@ -281,23 +286,8 @@ impl DawApp {
                 .input(|i| i.pointer.press_origin())
                 .or(response.interact_pointer_pos());
             if let Some(p) = hit {
-                // A roster-selected dot wins ties when sources have identical positions.
-                if let Some((s, _)) = sources
-                    .iter()
-                    .zip(&dots)
-                    .filter(|(s, at)| {
-                        if s.vca {
-                            (at.x - p.x).abs() <= 27. && (at.y - p.y).abs() <= 12.
-                        } else {
-                            at.distance(p) <= 18.
-                        }
-                    })
-                    .min_by(|(a, at_a), (b, at_b)| {
-                        at_a.distance_sq(p)
-                            .total_cmp(&at_b.distance_sq(p))
-                            .then_with(|| (Some(b.id) == source).cmp(&(Some(a.id) == source)))
-                    })
-                {
+                if let Some(index) = hit_source(sources, &dots, p, source, response.clicked()) {
+                    let s = &sources[index];
                     self.selected_track_id = Some(s.id);
                     ui.ctx().data_mut(|d| {
                         d.insert_temp(
@@ -364,7 +354,7 @@ impl DawApp {
         });
         ui.label(
             RichText::new(
-                "Left–right: pan · height: level · drag a dot, arrows nudge, Shift for fine steps",
+                "Left–right: pan · height: level · click overlaps to cycle · drag or use arrows · Shift for fine steps",
             )
             .size(12.0)
             .color(MUTED),
@@ -377,6 +367,7 @@ impl DawApp {
         sources: &[Source],
         time: f64,
         edits: &mut FrameEdits,
+        reveal: bool,
     ) {
         let source = self.field_source(sources);
         eyebrow(ui, "SOUND FIELD  /  TRACKS", FIELD);
@@ -386,13 +377,14 @@ impl DawApp {
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     for (i, s) in sources.iter().enumerate() {
-                        if ui
-                            .selectable_label(
-                                Some(s.id) == source,
-                                format!("{:02}  {}", i + 1, s.name),
-                            )
-                            .clicked()
-                        {
+                        let row = ui.selectable_label(
+                            Some(s.id) == source,
+                            format!("{:02}  {}", i + 1, s.name),
+                        );
+                        if reveal && source == Some(s.id) {
+                            row.scroll_to_me(None);
+                        }
+                        if row.clicked() {
                             self.selected_track_id = Some(s.id);
                         }
                     }
@@ -404,7 +396,7 @@ impl DawApp {
         };
         {
             ui.separator();
-            ui.label(RichText::new(&s.name).size(15.0).strong());
+            ui.label(RichText::new(&s.name).size(20.0).strong());
             if s.vca {
                 ui.label("VCA · scales its tracks' level; they keep their own positions");
             } else if let Some(vca) = &s.under_vca {
@@ -506,60 +498,131 @@ impl DawApp {
                     self.perform_redo(time);
                 }
             });
-        }
-    }
-}
-
-/// Where each dot is drawn: its pan and level, except that dots sharing a spot
-/// fan out around it so every one can be seen and grabbed.
-pub(super) fn dot_positions(plot: Rect, sources: &[Source]) -> Vec<Pos2> {
-    const TOUCHING: f32 = 12.;
-    let true_at: Vec<Pos2> = sources.iter().map(|s| point(plot, s.pan, s.gain)).collect();
-    let mut shown = true_at.clone();
-    let mut placed = vec![false; sources.len()];
-    for first in 0..sources.len() {
-        if placed[first] || sources[first].vca {
-            continue;
-        }
-        let group: Vec<usize> = (first..sources.len())
-            .filter(|&i| {
-                !placed[i] && !sources[i].vca && true_at[i].distance(true_at[first]) < TOUCHING
-            })
-            .collect();
-        for &i in &group {
-            placed[i] = true;
-        }
-        if group.len() < 2 {
-            continue;
-        }
-        // Neighbours on the ring clear the selected dot's outline.
-        let step = std::f32::consts::TAU / group.len() as f32;
-        let radius = 13. / (step * 0.5).sin();
-        for (slot, &i) in group.iter().enumerate() {
-            let angle = std::f32::consts::PI + step * slot as f32;
-            shown[i] = true_at[first] + radius * egui::Vec2::angled(angle);
-        }
-    }
-    // Dots close by, but not on the same spot, can still touch that ring:
-    // ease overlapping pairs apart. Dots nobody touches do not move.
-    const APART: f32 = 24.;
-    for _ in 0..12 {
-        for a in 0..sources.len() {
-            for b in 0..a {
-                if sources[a].vca || sources[b].vca {
-                    continue;
+            if let Some(track) = self.project.track(s.id) {
+                ui.separator();
+                eyebrow(ui, "SIGNAL PATH", FIELD);
+                if let Some(inst) = &track.clap_instrument {
+                    ui.label(crate::clap_ui::plugin_label(inst));
                 }
-                let gap = shown[a] - shown[b];
-                let distance = gap.length();
-                if distance > 0.01 && distance < APART {
-                    let push = gap / distance * (APART - distance) * 0.5;
-                    shown[a] += push;
-                    shown[b] -= push;
+                ui.label(format!(
+                    "Inserts  {}   ·   Sends  {}",
+                    track.clap_effects.len(),
+                    track.sends.len()
+                ));
+                for fx in track.clap_effects.iter().take(3) {
+                    ui.add(egui::Label::new(crate::clap_ui::plugin_label(fx)).truncate());
                 }
             }
         }
     }
-    shown
+}
+
+/// Reserve the handles first, then give the selected name first choice of space.
+fn field_labels(
+    painter: &egui::Painter,
+    plot: Rect,
+    sources: &[Source],
+    dots: &[Pos2],
+    selected: Option<u64>,
+) {
+    let mut used: Vec<_> = dots
+        .iter()
+        .zip(sources)
+        .map(|(p, s)| {
+            Rect::from_center_size(
+                *p,
+                if s.vca {
+                    vec2(52., 20.)
+                } else {
+                    vec2(36., 36.)
+                },
+            )
+        })
+        .collect();
+    for priority in [true, false] {
+        for (s, p) in sources
+            .iter()
+            .zip(dots)
+            .filter(|(s, _)| (Some(s.id) == selected) == priority)
+        {
+            let color = if priority {
+                FIELD
+            } else if s.muted {
+                MUTED
+            } else {
+                theme::palette::TEXT
+            };
+            let name: String = s.name.chars().take(24).collect();
+            let galley = painter.layout_no_wrap(name, FontId::proportional(12.0), color);
+            let size = galley.size() + vec2(10., 4.);
+            let x = size.x / 2. + if s.vca { 29. } else { 21. };
+            let y = size.y / 2. + 21.;
+            for offset in [
+                vec2(x, 0.),
+                vec2(-x, 0.),
+                vec2(0., -y),
+                vec2(0., y),
+                vec2(x, -y),
+                vec2(-x, -y),
+                vec2(x, y),
+                vec2(-x, y),
+            ] {
+                let tag = Rect::from_center_size(*p + offset, size);
+                if plot.contains_rect(tag) && !used.iter().any(|r| r.intersects(tag)) {
+                    used.push(tag.expand(2.));
+                    painter.line_segment([*p, tag.clamp(*p)], (1., theme::alpha(s.color, 165)));
+                    painter.rect_filled(tag, 4., theme::palette::BG1);
+                    painter.galley(tag.min + vec2(5., 2.), galley, color);
+                    break;
+                }
+            }
+        }
+    }
+}
+
+pub(super) fn dot_positions(plot: Rect, sources: &[Source]) -> Vec<Pos2> {
+    sources.iter().map(|s| point(plot, s.pan, s.gain)).collect()
+}
+
+/// A click cycles the handles under the pointer. Dragging the visible selection
+/// instead keeps that exact source, including a VCA selected via the roster.
+pub(super) fn hit_source(
+    sources: &[Source],
+    dots: &[Pos2],
+    p: Pos2,
+    selected: Option<u64>,
+    click: bool,
+) -> Option<usize> {
+    let mut hits = sources
+        .iter()
+        .zip(dots)
+        .enumerate()
+        .filter_map(|(i, (s, at))| {
+            let hit = if s.vca {
+                (at.x - p.x).abs() <= 27. && (at.y - p.y).abs() <= 12.
+            } else {
+                at.distance(p) <= 18.
+            };
+            hit.then_some(i)
+        });
+    let first = hits.next()?;
+    let mut nearest = first;
+    let mut current = first;
+    loop {
+        if selected == Some(sources[current].id) {
+            return Some(if click {
+                hits.next().unwrap_or(first)
+            } else {
+                current
+            });
+        }
+        if dots[current].distance_sq(p) < dots[nearest].distance_sq(p) {
+            nearest = current;
+        }
+        let Some(next) = hits.next() else { break };
+        current = next;
+    }
+    Some(nearest)
 }
 
 fn point(r: Rect, pan: f32, gain: f32) -> Pos2 {

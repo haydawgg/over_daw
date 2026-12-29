@@ -943,6 +943,61 @@ impl DawApp {
         }
     }
 
+    /// Keep the selected comparison available when scrolling through review details.
+    pub(super) fn audition_transport(&mut self, ui: &mut egui::Ui) {
+        let Some(active) = self.coproducer.preview.as_ref() else {
+            return;
+        };
+        let Some(a) = self.coproducer.audition.as_ref() else {
+            return;
+        };
+        let Some(index) = a.ids.iter().position(|id| id == active.id()) else {
+            return;
+        };
+        if !matches!(a.result, Some(Ok(_))) {
+            return;
+        }
+        let playing = self.playing_direction();
+        let enabled = self.coproducer_mutation_guard().is_ok()
+            && !self.transport.playing_target(&self.project.transport)
+            && active.is_current(
+                (self.doc.generation, self.edits.history().revision()),
+                &self.project,
+            );
+        let mut action = None;
+        ui.push_id(("compare", active.id()), |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (label, name, slot) in [
+                    ("▶ Original", "original", 0),
+                    ("▶ Proposed", "proposed", index + 1),
+                ] {
+                    if ui
+                        .add_enabled(
+                            enabled,
+                            egui::Button::new(label).selected(playing == Some(slot)),
+                        )
+                        .clicked()
+                    {
+                        action = Some(name);
+                    }
+                }
+                if ui
+                    .add_enabled(playing.is_some(), egui::Button::new("Stop"))
+                    .clicked()
+                {
+                    action = Some("stop_playback");
+                }
+            })
+        });
+        if let Some(name) = action {
+            let args = json!({"action":name,"matched":a.matched,"preview_id":active.id()});
+            if let Err(e) = self.audition(ui.ctx(), &args) {
+                self.coproducer.record_activity(&e);
+                self.set_status(e, true, self.last_ui_time);
+            }
+        }
+    }
+
     pub(super) fn draw_audition(&mut self, ui: &mut egui::Ui) {
         let Some(active) = self.coproducer.preview.as_ref() else {
             return;
@@ -1094,9 +1149,6 @@ impl DawApp {
                     Some(Ok(audio)) => {
                         ui.checkbox(&mut a.matched, "Match loudness");
                         matched = a.matched;
-                        let stats=&audio.render_stats;
-                        ui.small(format!("{:.2} s · {} renders reused",stats["elapsed_ms"].as_f64().unwrap_or_default()/1000.,stats["reused"]))
-                            .on_hover_text("Time for the comparison, including verification. Reused renders still go through the same checks.");
                         if audio.protected {
                             ui.label(format!(
                                 "Editable bars {}–{}",
@@ -1116,14 +1168,6 @@ impl DawApp {
                                 verify = true;
                                 action = Some(("prepare", id));
                             }
-                        }
-                        if playing.is_some()
-                            && ui
-                                .button("Stop")
-                                .on_hover_text("Keep all versions ready to replay")
-                                .clicked()
-                        {
-                            action = Some(("stop_playback", id));
                         }
                         ready = Some((a.ids.as_slice(), audio));
                         review = a.parts.as_ref();
@@ -1151,18 +1195,28 @@ impl DawApp {
                 });
             }
         });
-        if let Some((_, audio)) = ready {
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .add_enabled(
-                        enabled,
-                        egui::Button::new("▶ Original").selected(playing == Some(0)),
-                    )
-                    .clicked()
-                {
-                    action = Some(("original", id));
+        if let Some((ids, audio)) = ready {
+            ui.collapsing("Technical details", |ui| {
+                let stats = &audio.render_stats;
+                ui.small(format!(
+                    "{:.2} s · {} renders reused",
+                    stats["elapsed_ms"].as_f64().unwrap_or_default() / 1000.,
+                    stats["reused"]
+                ));
+                for (i, v) in audio.versions.iter().enumerate() {
+                    ui.horizontal_wrapped(|ui| {
+                        if i == 0 {
+                            ui.weak("Original");
+                        } else if multiple
+                            && let Some(p) = directions.iter().find(|p| p.id() == ids[i - 1])
+                        {
+                            ui.weak(format!("Version {}", p.direction()));
+                        } else {
+                            ui.weak("Proposed");
+                        }
+                        show_peak(ui, &v.mix);
+                    });
                 }
-                show_peak(ui, &audio.versions[0].mix);
             });
         }
         for p in &directions {
@@ -1174,21 +1228,17 @@ impl DawApp {
                     if let Some((ids, audio)) = ready
                         && let Some(index) = ids.iter().position(|x| x == p.id())
                     {
-                        let label = if multiple {
-                            format!("▶ {letter}")
-                        } else {
-                            "▶ Proposed".to_owned()
-                        };
-                        if ui
-                            .add_enabled(
-                                enabled && current,
-                                egui::Button::new(label).selected(playing == Some(index + 1)),
-                            )
-                            .clicked()
+                        if multiple
+                            && ui
+                                .add_enabled(
+                                    enabled && current,
+                                    egui::Button::new(format!("▶ {letter}"))
+                                        .selected(playing == Some(index + 1)),
+                                )
+                                .clicked()
                         {
                             action = Some(("proposed", p.id()));
                         }
-                        show_peak(ui, &audio.versions[index + 1].mix);
                         if audio.versions[index + 1].replaced_id.is_some() {
                             ui.colored_label(theme::role::ONLINE, "Repaired · rechecked");
                         }

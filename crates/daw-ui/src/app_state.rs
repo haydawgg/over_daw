@@ -132,8 +132,24 @@ impl Document {
     }
 }
 
+/// Pane selection within the arrangement workspace.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) enum Panes {
+    Timeline,
+    #[default]
+    Split,
+    Editor,
+}
+
 /// Window layout, panel visibility and persisted preferences.
 pub(crate) struct Layout {
+    pub(crate) panes: Panes,
+    /// Explicit Arrange choice, independent of temporary layouts such as Perform.
+    pub(crate) arrange_panes: Panes,
+    pub(crate) producer_width: f32,
+    pub(crate) producer_cap: Option<f32>,
+    /// Detect an opening transition without fighting a manual Library reopen.
+    pub(crate) producer_was_visible: bool,
     /// Settings as last written to disk; layout changes are saved when they differ.
     pub(crate) persisted_settings: app_settings::AppSettings,
     /// Layout autosave is on (off in screenshot mode so captures never touch settings).

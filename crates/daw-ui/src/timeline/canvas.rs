@@ -282,6 +282,8 @@ impl TimelineView {
                     if on_header {
                         self.start_clip_rename(project, track_id, hit);
                     } else {
+                        out.edit_tick =
+                            Some(((pos.x - lane_rect.left()).max(0.) / px_per_tick).floor() as u64);
                         out.open_clip_editor = true;
                     }
                 } else {
@@ -615,6 +617,13 @@ impl TimelineView {
                     CLIP_HEADER_RADIUS,
                     theme::alpha(theme::palette::SHADOW, 56),
                 );
+                if self.review_clips.contains(&(track_id, clip.id)) {
+                    lp.hline(
+                        header_rect.x_range(),
+                        header_rect.bottom() - 2.,
+                        (4., theme::role::SOLO),
+                    );
+                }
                 if self
                     .clip_renaming
                     .as_ref()
@@ -748,6 +757,13 @@ impl TimelineView {
                     CLIP_HEADER_RADIUS,
                     theme::alpha(theme::palette::SHADOW, 56),
                 );
+                if self.review_clips.contains(&(track_id, ac.id)) {
+                    lp.hline(
+                        header_rect.x_range(),
+                        header_rect.bottom() - 2.,
+                        (4., theme::role::SOLO),
+                    );
+                }
                 if self
                     .clip_renaming
                     .as_ref()
@@ -798,7 +814,11 @@ impl TimelineView {
                         buf,
                         ac,
                         tempo,
-                        lerp_color(clip_accent, theme::palette::HIGHLIGHT, 0.72),
+                        lerp_color(
+                            clip_accent,
+                            theme::palette::HIGHLIGHT,
+                            if selected { 0.68 } else { 0.42 },
+                        ),
                     );
                 }
                 paint_fades(&lp, cr, ac, px_per_tick);

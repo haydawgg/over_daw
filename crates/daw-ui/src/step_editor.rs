@@ -1,6 +1,7 @@
 //! Clip-local step sequencer. Only view state lives here. The pattern and the
 //! MIDI take it produces are committed together through the normal frame undo.
 use super::*;
+use crate::app_state::Panes;
 use crate::theme::{palette, role};
 #[cfg(test)]
 use daw_core::steps::MAX_NUDGE;
@@ -79,6 +80,7 @@ pub(super) struct StepEditor {
     /// Accent Press in progress: the last step and velocity the stroke set.
     press: Option<(u8, u8)>,
     reveal_cursor: bool,
+    /// A compact window opens a new pattern full-height until the user chooses Split.
     expanded: bool,
     /// Open this selected clip below the arrangement, even on a compact screen.
     split_on_open: Option<(u64, u64)>,
@@ -225,6 +227,8 @@ impl DawApp {
             ui.weak("Finish recording or unfreeze this track to edit the pattern.");
             return;
         }
+        let compact = modal_focus::compact(ui.ctx());
+        let expanded = !self.timeline_visible(compact);
         let view = &mut self.step_editor;
         if view.clip != Some((tid, cid)) {
             let (lane, step) = view
@@ -235,7 +239,7 @@ impl DawApp {
                 });
             *view = StepEditor {
                 clip: Some((tid, cid)),
-                expanded: view.expanded((tid, cid), modal_focus::compact(ui.ctx())),
+                expanded: view.expanded((tid, cid), compact),
                 bank: source.chain.first().copied().unwrap_or(source.solo),
                 lane,
                 step,
@@ -244,8 +248,8 @@ impl DawApp {
             };
         }
         if view.verified.as_ref() != Some(clip) && !clip.pattern_in_sync() {
-            if view.expanded && ui.button("Show arrangement").clicked() {
-                view.expanded = false;
+            if expanded && ui.button("Show arrangement").clicked() {
+                self.set_panes(Panes::Split);
             }
             ui.label("The MIDI has changed outside the sequencer. Keep the current notes to continue editing.");
             if ui.button("Keep MIDI and open piano roll").clicked() {
@@ -348,32 +352,28 @@ impl DawApp {
             {
                 view.bank = bank;
             }
-            // Use spare header space, never take a row away from the pads.
-            for (key, action) in [
-                ("Arrows", "Move"),
-                ("Enter", "Toggle"),
-                ("Shift + ← →", "Jump 4"),
-                ("Shift + ↑ ↓", "Velocity"),
-                ("Alt + ← →", "Timing"),
-            ] {
-                if ui.available_size_before_wrap().x < 150. {
-                    break;
-                }
-                theme::keycap(ui, key);
-                theme::caption(ui, action);
+            if ui.available_size_before_wrap().x > 95. {
+                ui.menu_button("Grid keys", |ui| {
+                    ui.label(GRID_KEYS);
+                });
             }
         });
         let ms_per_tick =
             60_000. / (self.project.tempo_map().bpm_at_tick(start_tick) * f64::from(daw_core::PPQ));
-        let (convert, loop_clicked) = view.toolbar(ui, p, play, loop_active);
+        let (convert, loop_clicked, toggle_layout) =
+            view.toolbar(ui, p, play, loop_active, expanded);
         view.keyboard(ui, p);
         view.inspector(ui, p, &labels, ms_per_tick, edits);
         // The velocity lane stays in view under the grid; the grid scrolls.
         let lane = lane_height(ui.available_height());
         let room = ui.available_height() - lane - ui.spacing().item_spacing.y;
+        // A compact split can leave less than three rows after the inspector
+        // wraps. Scroll those rows instead of pushing velocity below the pane.
+        let minimum = 22. + 28. * if expanded { 3. } else { 1. };
         egui::ScrollArea::vertical()
             .id_salt(("steps", tid, cid))
-            .max_height(room.max(22. + 28. * 3.))
+            .min_scrolled_height(minimum)
+            .max_height(room.max(minimum))
             .show(ui, |ui| view.grid(ui, p, &labels, play, edits));
         view.velocity_lane(ui, p, &labels, lane, edits);
         if ui.memory(|m| m.has_focus(view.grid_id())) {
@@ -393,6 +393,13 @@ impl DawApp {
             view.verified = self.project.clip(tid, cid).cloned();
             edits.discrete = true;
             self.edits.queue_sync(edit::Sync::SEQUENCE);
+        }
+        if toggle_layout {
+            self.set_panes(if expanded {
+                Panes::Split
+            } else {
+                Panes::Editor
+            });
         }
         if loop_clicked || follow_length {
             let end_tick =
@@ -445,13 +452,12 @@ impl StepEditor {
         p: &mut Pattern,
         play: Option<usize>,
         loop_active: bool,
-    ) -> (bool, bool) {
+        expanded: bool,
+    ) -> (bool, bool, bool) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.;
             ui.label(theme::heading("Steps"));
-            if ui.button(if self.expanded { "Show arrangement" } else { "Expand" }).clicked() {
-                self.expanded = !self.expanded;
-            }
+            let toggle_layout = ui.button(if expanded { "Show arrangement" } else { "Expand" }).clicked();
             self.pages(ui, p);
             ui.separator();
             self.banks(ui, p, play);
@@ -465,7 +471,7 @@ impl StepEditor {
             let convert = ui.button("To MIDI")
                 .on_hover_text("Keep the rendered notes and open the piano roll. Undo restores all variations.")
                 .clicked();
-            (convert, loop_clicked)
+            (convert, loop_clicked, toggle_layout)
         }).inner
     }
 
@@ -763,7 +769,7 @@ impl StepEditor {
                     let r = ui.add(egui::DragValue::new(value).range(range).suffix(suffix));
                     track_slider_undo(&r, &mut edits.gesture, &mut edits.discrete);
                 };
-            ui.add_enabled_ui(hit.is_some(), |ui| {
+            if hit.is_some() {
                 ui.horizontal_wrapped(|ui| {
                     control(ui, "Vel", &mut h.velocity, 1..=127, "");
                     control(ui, "Chance", &mut h.chance, 0..=100, "%");
@@ -779,8 +785,6 @@ impl StepEditor {
                     ));
                     theme::caption(ui, &describe_nudge(h.nudge, ms_per_tick));
                 });
-            });
-            if hit.is_some() {
                 p.set(self.bank, self.lane, self.step, Some(h));
             }
             let mut grid = p.grid(self.lane);
@@ -1974,6 +1978,29 @@ mod tests {
         assert!(lane.height() >= 38., "{lane:?}");
         // The grid's three-row minimum sits right above the lane.
         assert!(lane.top() - (22. + 28. * 3.) > 0., "{lane:?}");
+    }
+
+    #[test]
+    fn compact_split_keeps_velocity_above_the_status_bar() {
+        let ctx = egui::Context::default();
+        theme::install(&ctx);
+        let mut app = DawApp::new();
+        app.apply_capture_scenario(crate::capture::Scenario::Steps);
+        app.set_panes(Panes::Split);
+        let mut frame = eframe::Frame::_new_kittest();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(960., 720.));
+        for _ in 0..4 {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| eframe::App::ui(&mut app, ui, &mut frame))
+                .textures_delta
+                .clear();
+        }
+        assert!(app.timeline_visible(true));
+        let lane = app.step_editor.lane_plot.expect("velocity lane drawn");
+        assert!(lane.bottom() <= screen.bottom() - 20., "{lane:?}");
     }
 
     #[test]

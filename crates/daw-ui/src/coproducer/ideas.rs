@@ -290,13 +290,9 @@ impl DawApp {
         Ok(())
     }
 
-    pub(crate) fn draw_clip_ideas(&mut self, ui: &mut egui::Ui) {
-        if !self.coproducer.ideas_open {
-            return;
-        }
+    pub(super) fn draw_ideas_content(&mut self, ui: &mut egui::Ui) {
         let focus = self.idea_focus();
         let blocked = self.idea_guard().err();
-        let pending = self.coproducer.preview.is_some();
         let sidebar = &mut self.coproducer.ideas;
         if sidebar.cached.as_ref().map(|c| c.0) != Some(focus) {
             *sidebar = Sidebar {
@@ -304,92 +300,24 @@ impl DawApp {
                 ..Default::default()
             };
         }
-        let mut open = true;
-        let mut review = false;
-        let mut content = |ui: &mut egui::Ui| {
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    ui.add_space(6.);
-                    ui.horizontal(|ui| {
-                        ui.label(theme::micro_heading("Co-Producer").color(theme::role::ACCENT));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            review = ui
-                                .add(
-                                    theme::Button::new(if pending {
-                                        "Review edit"
-                                    } else {
-                                        "Controls"
-                                    })
-                                    .small(),
-                                )
-                                .clicked();
-                        });
-                    });
-                    ui.add_space(8.);
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut self.coproducer.arrangement_open, false, "Clip");
-                        ui.selectable_value(
-                            &mut self.coproducer.arrangement_open,
-                            true,
-                            "Arrangement",
-                        );
-                    });
-                    ui.add_space(8.);
-                    if self.coproducer.arrangement_open {
-                        self.coproducer.arrangement.draw(
-                            ui,
-                            &self.project,
-                            (focus.document, focus.revision),
-                            blocked.as_deref(),
-                        );
-                    } else {
-                        sidebar.draw(ui, blocked.as_deref());
-                    }
-                    ui.add_space(10.);
-                    ui.separator();
-                    ui.weak("Ideas are generated locally. Only Apply changes the song.");
-                });
-        };
-        // Keep the arrangement usable on narrow screens or with the library open.
-        let available = ui.available_width();
-        if available >= 680. {
-            egui::Panel::right("coproducer_ideas")
-                .default_size(300.)
-                .min_size(246.)
-                .max_size(380_f32.min(available - 420.))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(theme::heading("Production ideas"));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    theme::Button::new("×")
-                                        .small()
-                                        .kind(theme::Kind::Ghost)
-                                        .tooltip("Close production ideas"),
-                                )
-                                .clicked()
-                            {
-                                open = false;
-                            }
-                        });
-                    });
-                    content(ui);
-                });
-        } else if !self.coproducer.panel_open {
-            egui::Window::new("Production ideas")
-                .open(&mut open)
-                .default_width(280.)
-                .default_pos(egui::pos2(
-                    (ui.ctx().content_rect().right() - 300.).max(8.),
-                    100.,
-                ))
-                .default_height(470.)
-                .show(ui.ctx(), content);
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.coproducer.arrangement_open, false, "Clip");
+            ui.selectable_value(&mut self.coproducer.arrangement_open, true, "Arrangement");
+        });
+        ui.add_space(8.);
+        if self.coproducer.arrangement_open {
+            self.coproducer.arrangement.draw(
+                ui,
+                &self.project,
+                (focus.document, focus.revision),
+                blocked.as_deref(),
+            );
+        } else {
+            sidebar.draw(ui, blocked.as_deref());
         }
-        self.coproducer.ideas_open = open;
-        self.coproducer.panel_open |= review;
+
+        ui.add_space(10.);
+        ui.weak("Local ideas · Only Apply changes your song.");
     }
 
     pub(crate) fn preview_requested_idea(&mut self, ctx: &egui::Context) {
@@ -398,6 +326,14 @@ impl DawApp {
             self.coproducer.ideas.error =
                 self.stage_idea(ctx, focus, index, audition::offline).err();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stage_first_idea_for_test(&mut self, ctx: &egui::Context) {
+        self.stage_idea(ctx, self.idea_focus(), 0, |job, _| {
+            daw_mcp::analysis::bounce_and_analyze_project(&job.project, None, &job.args)
+        })
+        .unwrap();
     }
 
     fn stage_idea(
@@ -443,7 +379,7 @@ impl DawApp {
             let _ = discard_preview(&mut DawAppMcpAdapter { app: self, ui_time }, id);
             return Err(error);
         }
-        self.coproducer.panel_open = true;
+        self.coproducer.review_local_preview();
         Ok(())
     }
 }
@@ -476,7 +412,7 @@ impl Sidebar {
             ui.colored_label(theme::role::DANGER, error);
         }
         if passage.ideas.is_empty() {
-            ui.weak("No suggestions for this passage. Try a different clip.");
+            ui.weak("No quick edits for this passage. Try another ending below or select a different clip.");
         }
         for (index, idea) in passage.ideas.iter().enumerate() {
             if self.hidden.contains(&index) {
@@ -604,6 +540,14 @@ mod tests {
         let mut expected = before.clone();
         expected.clip_mut(43, 44).unwrap().notes[2].velocity = 84;
         assert_eq!(preview.projects().1, &expected);
+        app.coproducer.tab = super::super::ProducerTab::Review;
+        app.sync_review_marks();
+        assert!(app.timeline.review_clips.contains(&(43, 44)));
+        assert_eq!(
+            app.piano_roll.review.changed,
+            [expected.clip(43, 44).unwrap().notes[2]]
+        );
+        assert_eq!(app.project, before);
         for verify in [false, true] {
             if verify {
                 app.audition_with(
@@ -634,6 +578,30 @@ mod tests {
             }
             assert_eq!(app.project, before);
         }
+        let mut frame = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1920., 1080.),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| app.draw_batch_preview(ui));
+            },
+        );
+        frame.textures_delta.clear();
+        let labels = frame
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .filter_map(|(_, n)| n.label().or(n.value()).map(str::to_owned))
+            .collect::<Vec<_>>();
+        assert!(labels.iter().any(|n| n == "Technical details"));
+        assert!(!labels.iter().any(|n| n.contains("renders reused")));
+        assert!(labels.iter().any(|n| n == "▶ Original"));
         assert_eq!(app.verification_status(&id).unwrap()["state"], "verified");
         let mut host = DawAppMcpAdapter {
             app: &mut app,
@@ -643,6 +611,9 @@ mod tests {
         assert_eq!(host.app.project, expected);
         assert_eq!(host.app.edits.undo_len(), 1);
         host.undo().unwrap();
+        app.sync_review_marks();
+        assert!(app.timeline.review_clips.is_empty());
+        assert!(app.piano_roll.review.changed.is_empty());
         assert_eq!(app.project, before);
     }
 

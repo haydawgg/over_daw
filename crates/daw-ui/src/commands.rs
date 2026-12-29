@@ -536,6 +536,20 @@ impl DawApp {
         if !self.command_enabled(id, ctx) {
             return;
         }
+        if matches!(
+            id,
+            OpenPiano
+                | ShowDevices
+                | ToggleDevices
+                | DevicesUnderEditor
+                | EditClip
+                | CreateClip
+                | NewPattern
+                | DrumTrack
+                | Arrangement
+        ) {
+            self.layout.panes = Default::default();
+        }
         if self.desk.open {
             self.route_desk_command(id);
         }

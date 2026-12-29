@@ -124,8 +124,37 @@ impl DawApp {
         true
     }
 
+    fn rotate_voice(&mut self, tid: u64, cid: u64, bank: u8, lane: u8, right: bool) {
+        if self.desk_edit_lock().is_some()
+            || !self.project.track(tid).is_some_and(|t| t.accepts_clips())
+        {
+            return;
+        }
+        let Some(p) = self
+            .project
+            .clip(tid, cid)
+            .and_then(|c| c.pattern.as_deref())
+        else {
+            return;
+        };
+        if p.length < 2 || p.grid(lane) != daw_core::steps::StepGrid::Sixteenth {
+            return;
+        }
+        let mut draft = p.clone();
+        let by = if right { 1 } else { p.length - 1 };
+        for step in 0..p.length {
+            draft.set(bank, lane, (step + by) % p.length, p.hit(bank, lane, step));
+        }
+        if draft != *p {
+            self.edit(edit::Sync::SEQUENCE, |app| {
+                app.project.update_pattern(tid, cid, draft)
+            });
+        }
+    }
+
     pub(super) fn desk_rack(&mut self, ui: &mut Ui, time: f64, edits: &mut FrameEdits) {
         let mut edit_cell = None;
+        let mut shift = None;
         let mut stroke = None;
         let mut to_native = false;
         let mut to_playlist = false;
@@ -163,7 +192,7 @@ impl DawApp {
                     listen = true;
                 }
                 self.pattern_actions(ui, time);
-                if chip(ui, "Arrange →", false, "Place this clip in the playlist").clicked() {
+                if chip(ui, "Open playlist →", false, "Place this clip in the playlist").clicked() {
                     to_playlist = true;
                 }
             });
@@ -239,6 +268,23 @@ impl DawApp {
                             }
                         }
                     }
+                    let lane = self.desk.lane.min(15);
+                    ui.label(RichText::new(format!("Shift {}",name(usize::from(lane)))).strong().color(BRASS));
+                    let can_shift = !locked
+                        && p.grid(lane) == daw_core::steps::StepGrid::Sixteenth
+                        && (0..p.length).any(|step| p.hit(bank, lane, step).is_some());
+                    for (right, button) in [(false, "Shift left"), (true, "Shift right")] {
+                        if ui
+                            .add_enabled(can_shift, egui::Button::new(button).small())
+                            .on_hover_text(format!(
+                                "Rotate {} one step across the whole variation, wrapping at the ends",
+                                name(usize::from(lane))
+                            ))
+                            .clicked()
+                        {
+                            shift = Some((tid, cid, bank, lane, right));
+                        }
+                    }
                     if !shallow || ui.available_width() > 265. {
                         caption(ui, "CLICK: HIT     SHIFT + CLICK: ACCENT");
                     }
@@ -276,7 +322,7 @@ impl DawApp {
                         let gap = 3.;
                         let cell_w = ((width - lane_w - gap * (f32::from(per_page) + 2.))
                             / f32::from(per_page))
-                        .clamp(12., 56.);
+                        .clamp(12., 104.);
                         ui.spacing_mut().item_spacing = egui::vec2(gap, 3.);
                         ui.horizontal(|ui| {
                             ui.add_sized(
@@ -304,7 +350,7 @@ impl DawApp {
                             }
                         });
                         for lane in 0..16 {
-                            ui.horizontal(|ui| {
+                            let row = ui.horizontal(|ui| {
                                 let chosen = self.desk.lane == lane as u8;
                                 let voice = ui
                                     .add_sized(
@@ -414,6 +460,10 @@ impl DawApp {
                                     }
                                 }
                             });
+                            if self.desk.lane == lane as u8 {
+                                ui.painter().rect_stroke(row.response.rect.expand(1.), 4.,
+                                    (1., BRASS.gamma_multiply(0.75)), egui::StrokeKind::Inside);
+                            }
                         }
                     });
                 let lane = self.desk.lane.min(15);
@@ -454,6 +504,9 @@ impl DawApp {
                 });
             }
         });
+        if let Some((tid, cid, bank, lane, right)) = shift {
+            self.rotate_voice(tid, cid, bank, lane, right);
+        }
         if let Some((tid, cid, bank, lane, from, to)) = stroke {
             self.desk_press_velocity(tid, cid, bank, lane, from, to, edits);
         }

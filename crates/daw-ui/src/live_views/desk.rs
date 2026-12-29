@@ -32,6 +32,9 @@ impl DawApp {
                 &mut self.project.transport,
                 self.audio.engine.as_mut().map(|ch| &mut ch.cmd_tx),
             );
+            if self.piano_roll.link_seeks {
+                self.reveal_midi_tick(s.start_tick);
+            }
             self.live_views.notice = format!("Start set to {}. Press Play when ready.", s.name);
             return;
         }
@@ -154,7 +157,7 @@ impl DawApp {
         ui.add(
             egui::Label::new(
                 RichText::new(current)
-                    .size(if slim { 15. } else { 18. })
+                    .size(if slim { 15. } else { 20. })
                     .strong(),
             )
             .truncate(),
@@ -164,7 +167,14 @@ impl DawApp {
         }
         if let Some(s) = queued {
             eyebrow(ui, "NEXT DOWNBEAT", DESK);
-            ui.add(egui::Label::new(RichText::new(&s.name).strong()).truncate());
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&s.name)
+                        .size(if slim { 13. } else { 15. })
+                        .strong(),
+                )
+                .truncate(),
+            );
         } else {
             ui.label(
                 RichText::new("NEXT  /  none queued")
@@ -236,18 +246,18 @@ impl DawApp {
                     "Hold repeats the section and follows its next launch".into(),
                     DESK,
                 )
-            } else if playing {
-                (
-                    "Pick the next section: it starts on the downbeat · 1–9 with the pointer here"
-                        .into(),
-                    MUTED,
-                )
             } else {
-                (
-                    "Pick a starting section, then press Play (Space) · 1–9 with the pointer here"
-                        .into(),
-                    MUTED,
-                )
+                let hint = if self.layout.panes == crate::app_state::Panes::Timeline {
+                    "1–9 launch sections 1–9"
+                } else {
+                    "1–9 with the pointer here"
+                };
+                let action = if playing {
+                    "Launch on the downbeat"
+                } else {
+                    "Pick a section, then press Space"
+                };
+                (format!("{action} · {hint}"), MUTED)
             };
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -285,8 +295,7 @@ impl DawApp {
             egui::Key::Num8,
             egui::Key::Num9,
         ];
-        // Only while the pointer is over the Cue Desk: elsewhere 1–3 pick the
-        // note editor's tools. A held key's repeats are swallowed too, but
+        // A held key's repeats are swallowed too, but
         // never re-pick: a second pick of the same section cancels its cue.
         let key = self.live_views.cue_keys.then(|| {
             ui.input_mut(|i| {
@@ -308,15 +317,149 @@ impl DawApp {
         });
         let key = key.flatten();
         let meter = self.project.signature_map();
-        let mut pick = None;
+        let mut pick = key.and_then(|i| sections.get(i)).filter(|s| {
+            !locked
+                && (!project_loop.enabled
+                    || (project_loop.start_tick..project_loop.end_tick).contains(&s.start_tick))
+        });
+        let large = ui.available_height() >= 142. && ui.available_width() >= 420.;
+        // Keep large launch targets, but expose every page without a hidden scroll gesture.
+        let gap = ui.spacing().item_spacing.x;
+        let columns = ((ui.available_width() / (148. + gap)).floor() as usize).max(1);
+        let per_page = if large { columns * 2 } else { sections.len() };
+        let last_page = (sections.len() - 1) / per_page;
+        let page = &mut self.live_views.pad_page;
+        *page = (*page).min(last_page);
+        let browsing = &mut self.live_views.browsing_pads;
+        if large {
+            let focus = self
+                .live_views
+                .pending
+                .as_ref()
+                .map(|q| q.marker)
+                .or_else(|| current.map(|s| s.marker_id));
+            if !*browsing
+                && let Some(marker) = focus
+                && let Some(index) = sections.iter().position(|s| s.marker_id == marker)
+            {
+                *page = index / per_page;
+            }
+            let anchor = self
+                .live_views
+                .pending
+                .as_ref()
+                .map(|q| q.start)
+                .unwrap_or_else(|| self.transport.display_tick());
+            let eligible = |s: &&SongSection| {
+                !project_loop.enabled
+                    || (project_loop.start_tick..project_loop.end_tick).contains(&s.start_tick)
+            };
+            let prev = sections
+                .iter()
+                .filter(eligible)
+                .rev()
+                .find(|s| s.start_tick < anchor && s.end_tick <= anchor);
+            let next = sections
+                .iter()
+                .filter(eligible)
+                .find(|s| s.start_tick > anchor);
+            ui.horizontal(|ui| {
+                let short = last_page > 0 && ui.available_width() < 660.;
+                let nav = if short {
+                    [("Prev", prev), ("Next", next)]
+                } else {
+                    [("Previous section", prev), ("Next section", next)]
+                };
+                for (label, target) in nav {
+                    if ui
+                        .add_enabled(!locked && target.is_some(), egui::Button::new(label))
+                        .on_hover_text(
+                            target.map_or("No section in this direction", |s| s.name.as_str()),
+                        )
+                        .clicked()
+                    {
+                        *browsing = false;
+                        pick = target;
+                    }
+                }
+                if last_page > 0 {
+                    ui.separator();
+                    if ui
+                        .add_enabled(
+                            *page > 0,
+                            egui::Button::new(if short { "Earlier" } else { "Earlier pads" }),
+                        )
+                        .clicked()
+                    {
+                        *browsing = true;
+                        *page -= 1;
+                    }
+                    let first = *page * per_page;
+                    ui.label(
+                        RichText::new(format!(
+                            "{}–{} of {}",
+                            first + 1,
+                            (first + per_page).min(sections.len()),
+                            sections.len()
+                        ))
+                        .strong(),
+                    );
+                    if ui
+                        .add_enabled(
+                            *page < last_page,
+                            egui::Button::new(if short { "More" } else { "More pads" }),
+                        )
+                        .clicked()
+                    {
+                        *browsing = true;
+                        *page += 1;
+                    }
+                    if ui
+                        .add(egui::Button::selectable(!*browsing, "Follow NOW"))
+                        .on_hover_text("Follow the current or queued section as playback advances")
+                        .clicked()
+                    {
+                        *browsing = !*browsing;
+                    }
+                }
+                if let Some(section) = current.filter(|_| ui.available_width() >= 90.) {
+                    let fraction =
+                        self.transport
+                            .playhead_tick
+                            .saturating_sub(section.start_tick) as f32
+                            / section.end_tick.saturating_sub(section.start_tick).max(1) as f32;
+                    let (bar, _) = ui.allocate_exact_size(
+                        vec2((ui.available_width() - 48.).clamp(24., 240.), 6.),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_filled(bar, 3., theme::palette::CUE_RING);
+                    let mut elapsed = bar;
+                    elapsed.set_width(bar.width() * fraction.clamp(0., 1.));
+                    ui.painter().rect_filled(elapsed, 3., DESK);
+                    ui.weak(format!("{:.0}%", 100. * fraction));
+                }
+            });
+        }
         let pads_h = ui.available_height().max(44.);
+        let pad_size = if large {
+            let width = (ui.available_width() / columns.min(sections.len()) as f32 - gap).min(224.);
+            let rows = if sections.len() <= columns { 1. } else { 2. };
+            vec2(width, (pads_h / rows - 5.).clamp(45., 98.))
+        } else {
+            vec2(112., 40.)
+        };
         egui::ScrollArea::vertical()
             .id_salt("cue_stack")
             .max_height(pads_h)
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    for (i, s) in sections.iter().enumerate() {
+                    for (i, s) in sections
+                        .iter()
+                        .enumerate()
+                        .skip(*page * per_page)
+                        .take(per_page)
+                    {
                         let queued = self
                             .live_views
                             .pending
@@ -334,23 +477,64 @@ impl DawApp {
                             || (project_loop.start_tick..project_loop.end_tick)
                                 .contains(&s.start_tick);
                         let span = crate::timeline::bar_span(&meter, s);
-                        let label = format!(
-                            "{}  {}{}\n{} {span}",
-                            i + 1,
-                            s.name,
-                            state,
-                            if span.contains('–') { "bars" } else { "bar" },
-                        );
+                        let title = format!("{}  {}{}", i + 1, s.name, state);
+                        let unit = if span.contains('–') { "bars" } else { "bar" };
+                        let position = format!("{unit} {span}");
+                        let label = format!("{title}\n{position}");
+                        let shortcut = i < digit_keys.len();
+                        let text_width = pad_size.x
+                            - if shortcut {
+                                54.
+                            } else {
+                                2. * ui.spacing().button_padding.x + 6.
+                            };
+                        let title = if shortcut {
+                            format!("{}{state}", s.name)
+                        } else {
+                            title
+                        };
+                        let line = |text| {
+                            theme::fit_label(ui, text, theme::typography::body(), text_width)
+                        };
+                        let display = format!("{}\n{}", line(&title), line(&position));
                         let pad = ui
                             .add_enabled(
                                 !locked && in_loop,
-                                egui::Button::selectable(queued, label).min_size(vec2(112., 40.)),
+                                egui::Button::selectable(queued, display).min_size(pad_size),
                             )
+                            .on_hover_text(&label)
                             .on_disabled_hover_text(if locked {
                                 "Finish recording first"
                             } else {
                                 "Outside the active project loop"
                             });
+                        pad.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::Role::Button,
+                                !locked && in_loop,
+                                queued,
+                                &label,
+                            )
+                        });
+                        if shortcut {
+                            let center = pad.rect.left_center() + vec2(17., 0.);
+                            let keycap = egui::Rect::from_center_size(center, vec2(16., 19.));
+                            let ink = if locked || !in_loop { MUTED } else { DESK };
+                            ui.painter().rect(
+                                keycap,
+                                3.,
+                                theme::alpha(ink, 20),
+                                (1., ink),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                center,
+                                egui::Align2::CENTER_CENTER,
+                                i + 1,
+                                FontId::monospace(12.),
+                                ink,
+                            );
+                        }
                         let color = crate::timeline::section_color(&s.name);
                         ui.painter().rect_filled(
                             egui::Rect::from_min_size(
@@ -368,13 +552,21 @@ impl DawApp {
                                 egui::StrokeKind::Inside,
                             );
                         }
-                        if !locked && in_loop && (pad.clicked() || key == Some(i)) {
+                        if !locked && in_loop && pad.clicked() {
                             pick = Some(s);
                         }
                     }
                 });
             });
         if let Some(s) = pick {
+            if large
+                && !*browsing
+                && let Some(index) = sections
+                    .iter()
+                    .position(|section| section.marker_id == s.marker_id)
+            {
+                *page = index / per_page;
+            }
             self.choose_cue(s);
         }
     }

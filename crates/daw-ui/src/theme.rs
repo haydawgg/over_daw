@@ -21,11 +21,11 @@ pub mod radius {
     /// Notes, value boxes, keycaps, meter wells, progress tracks.
     pub const XS: u8 = 4;
     /// Buttons, track cards, clip cards, workspace wells, segmented tracks.
-    pub const SM: u8 = 8;
+    pub const SM: u8 = 5;
     /// Inspector cards, transport capsules, popovers, snackbars, menus.
-    pub const MD: u8 = 12;
+    pub const MD: u8 = 9;
     /// Dialogs and command palette.
-    pub const LG: u8 = 16;
+    pub const LG: u8 = 12;
 }
 
 /// The opt-in Pattern Desk's names for the shared surfaces and roles.
@@ -54,13 +54,13 @@ pub mod palette {
     /// Alternate bar shading on the canvas (zebra bars).
     pub const CANVAS_ALT: Color32 = Color32::from_rgb(17, 21, 30);
     /// Primary panels (`surface`).
-    pub const BG1: Color32 = Color32::from_rgb(20, 24, 33);
+    pub const BG1: Color32 = Color32::from_rgb(21, 24, 30);
     /// Tonal cards sitting on `BG1` (`surface_container`).
     pub const CARD: Color32 = Color32::from_rgb(27, 32, 44);
     /// Raised surfaces: dialogs, menus, popovers, snackbars (`surface_container_high`).
-    pub const BG2: Color32 = Color32::from_rgb(34, 40, 54);
+    pub const BG2: Color32 = Color32::from_rgb(33, 38, 48);
     /// Controls at rest (`surface_container_highest`).
-    pub const BG3: Color32 = Color32::from_rgb(42, 50, 66);
+    pub const BG3: Color32 = Color32::from_rgb(43, 49, 61);
     /// Controls on hover.
     pub const BG4: Color32 = Color32::from_rgb(51, 61, 79);
     /// Subtle structural hairline between sections (`outline_variant`, ~7% white).
@@ -72,7 +72,7 @@ pub mod palette {
     /// Primary text.
     pub const TEXT: Color32 = Color32::from_rgb(228, 233, 241);
     /// Secondary text and labels (≥ 7:1 on BG1).
-    pub const TEXT_MUTED: Color32 = Color32::from_rgb(166, 176, 194);
+    pub const TEXT_MUTED: Color32 = Color32::from_rgb(177, 187, 202);
     // Live performance views: a mint stereo field and an amber section deck.
     pub const FIELD_ACCENT: Color32 = Color32::from_rgb(141, 236, 182);
     pub const FIELD_SURFACE: Color32 = Color32::from_rgb(14, 31, 30);
@@ -369,9 +369,9 @@ pub(crate) fn medium() -> FontFamily {
 pub mod typography {
     use super::*;
 
-    /// 15 pt Inter SemiBold (Window titles, empty-state heading, Inspector track title).
+    /// 16 pt Inter SemiBold (Window titles, empty-state heading, Inspector track title).
     pub fn title() -> FontId {
-        FontId::new(15.0, semibold())
+        FontId::new(16.0, semibold())
     }
 
     /// 13 pt Inter Regular (Buttons, menu items, settings labels, command palette rows).
@@ -399,9 +399,9 @@ pub mod typography {
         FontId::new(12.0, FontFamily::Monospace)
     }
 
-    /// 10.5 pt Inter SemiBold uppercase (Card overlines, badges).
+    /// 11 pt Inter SemiBold uppercase (Card overlines, badges).
     pub fn micro() -> FontId {
-        FontId::new(10.5, semibold())
+        FontId::new(11.0, semibold())
     }
 
     /// 10.5 pt JetBrains Mono Regular (Meter dB ticks, keycaps, gutter pitch labels).
@@ -467,7 +467,7 @@ fn apply_style(style: &mut egui::Style) {
     style.text_styles = [
         (
             TextStyle::Small,
-            FontId::new(10.5, FontFamily::Proportional),
+            FontId::new(11.5, FontFamily::Proportional),
         ),
         (TextStyle::Body, typography::body()),
         (TextStyle::Button, typography::body_medium()),
@@ -864,6 +864,11 @@ impl Button {
                 } else {
                     mix(TEXT, color, 0.45)
                 },
+            },
+            (Some((false, _, _)), Kind::Ghost) => Look {
+                fill: Color32::TRANSPARENT,
+                border: Color32::TRANSPARENT,
+                text: TEXT_MUTED,
             },
             (Some((false, _, _)), _) | (None, Kind::Secondary) => Look {
                 fill: BG3,
@@ -1351,7 +1356,7 @@ pub fn search_trigger(ui: &mut Ui, placeholder: &str, shortcut: &str, width: f32
                     mix(palette::TEXT_FAINT, palette::TEXT_MUTED, hover),
                 );
             }
-            if !shortcut.is_empty() && width >= 92.0 {
+            if !shortcut.is_empty() && width >= 216.0 {
                 let galley = painter.layout_no_wrap(
                     shortcut.to_owned(),
                     typography::micro_mono(),
@@ -2210,6 +2215,19 @@ pub fn dashed_button(ui: &mut Ui, text: &str) -> Response {
     let galley = painter.layout_no_wrap(format!("+  {text}"), typography::label_regular(), ink);
     painter.galley(rect.center() - galley.size() / 2.0, galley, ink);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// Elide one line before combining it with a second, independently readable line.
+pub(crate) fn fit_label(ui: &Ui, text: &str, font: FontId, width: f32) -> String {
+    let mut job =
+        egui::text::LayoutJob::simple_singleline(text.to_owned(), font, Color32::PLACEHOLDER);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.));
+    let layout = ui.painter().layout_job(job);
+    layout
+        .rows
+        .iter()
+        .flat_map(|row| row.glyphs.iter().map(|g| g.chr))
+        .collect()
 }
 
 /// Section heading in semibold (15 pt Title).

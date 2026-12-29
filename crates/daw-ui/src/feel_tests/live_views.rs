@@ -309,3 +309,72 @@ fn field_two_axis_touch_drag_returns_pan_and_gain_to_the_audible_mix() {
     w.app.perform_undo(w.time);
     assert_eq!(w.app.project.track(id), Some(&before));
 }
+
+#[test]
+fn maximized_workspace_controls_restore_the_editor_and_follow_cues() {
+    use crate::app_state::Panes;
+    let mut w = Window::new(1920., 1032.);
+    w.settle();
+    let key = w.app.project.tracks[0].id;
+    let clip = w.app.project.tracks[0].clips[0].id;
+    w.app.selected_clip = Some(crate::SelectedClip::Midi(clip));
+    let sections = w.app.project.sections();
+    w.choose_segment("Tracks");
+    assert_eq!(w.app.layout.panes, Panes::Timeline);
+    w.choose_segment("Editor");
+    assert!(!w.app.timeline_visible(false));
+    w.choose_segment("Split");
+    assert!(w.app.timeline_visible(false));
+    w.choose_segment("Patterns");
+    assert!(w.app.on_desk_board());
+    w.choose_segment("Mixer");
+    assert_eq!(w.app.bottom_tab, BottomTab::Mixer);
+    w.choose_segment("Perform");
+    assert!(w.app.timeline.cue_panel_open && !w.app.desk.open);
+    let tap = |w: &mut Window, name: &str| {
+        let at = w.find(name).center();
+        assert!(w.screen.contains(at));
+        w.click_at(at);
+        w.settle();
+    };
+    tap(&mut w, "Next section");
+    assert_eq!(w.app.transport.playhead_tick, sections[1].start_tick);
+    assert_eq!(
+        w.app.piano_roll.reveal,
+        Some(((key, clip), sections[1].start_tick))
+    );
+    tap(&mut w, "Previous section");
+    assert_eq!(w.app.transport.playhead_tick, sections[0].start_tick);
+    w.choose_segment("Arrange");
+    assert!(!w.app.timeline.cue_panel_open);
+    assert_eq!(w.app.layout.panes, Panes::Split);
+    assert!(w.app.piano_roll.reveal.is_none());
+    tap(&mut w, "Co-Producer");
+    assert!(w.app.coproducer.visible());
+    let setup = w.nodes.iter().find(|n| n.0 == "Setup").unwrap().2;
+    assert!(setup.left() > w.app.timeline.last_tracks_viewport.0.right());
+    w.click_at(setup.center());
+    w.settle();
+    assert!(w.nodes.iter().any(|n| n.0 == "Allow AI clients"));
+    tap(&mut w, "Co-Producer");
+    assert!(!w.app.coproducer.visible());
+}
+
+#[test]
+fn perform_promotes_an_already_docked_cue_desk() {
+    let mut w = Window::new(1920., 1009.);
+    w.click_at(w.find("Cue Desk").center());
+    w.settle();
+    assert!(w.app.timeline.cue_panel_open);
+    assert!(!w.nodes.iter().any(|n| n.0 == "Next section"));
+    w.choose_segment("Perform");
+    assert!(w.app.timeline.cue_panel_open);
+    assert_eq!(w.app.layout.panes, crate::app_state::Panes::Timeline);
+    for name in ["Previous section", "Next section"] {
+        assert!(w.screen.contains_rect(w.find(name)));
+    }
+    w.view(false);
+    w.settle();
+    assert!(!w.app.timeline.cue_panel_open);
+    assert_eq!(w.app.layout.panes, crate::app_state::Panes::Split);
+}

@@ -35,6 +35,9 @@ pub(crate) struct AppSettings {
     pub inspector_width: f32,
     pub keyboard_open: bool,
     pub mixer_tab: bool,
+    pub mixer_strip_size: crate::mixer::StripSize,
+    pub arrange_panes: crate::app_state::Panes,
+    pub producer_width: f32,
     /// MIDI recording merges into an existing overlapping clip instead of replacing it.
     #[serde(default)]
     pub midi_overdub: bool,
@@ -140,6 +143,9 @@ impl Default for AppSettings {
             inspector_width: 300.0,
             keyboard_open: false,
             mixer_tab: false,
+            mixer_strip_size: Default::default(),
+            arrange_panes: Default::default(),
+            producer_width: 380.,
             midi_overdub: false,
             arm_follows_selection: true,
             midi_input_ports: Vec::new(),
@@ -201,6 +207,7 @@ impl AppSettings {
         } else {
             defaults.ui_zoom
         };
+        settings.producer_width = settings.producer_width.clamp(310., 560.);
         settings.inspector_width = if settings.inspector_width.is_finite() {
             settings.inspector_width.clamp(240.0, 420.0)
         } else {
@@ -304,6 +311,9 @@ mod tests {
             sample_browser_open: true,
             favorite_samples: vec![PathBuf::from("fav.wav")],
             mixer_tab: true,
+            mixer_strip_size: crate::mixer::StripSize::Expanded,
+            arrange_panes: crate::app_state::Panes::Editor,
+            producer_width: 452.,
             coproducer_enabled: false,
             coproducer_follow_ai: false,
             coproducer_read_only: true,
@@ -331,6 +341,9 @@ mod tests {
         assert_eq!(loaded.count_in_bars, 2);
         assert_eq!(loaded.ui_zoom, 2.5);
         assert_eq!(loaded.inspector_width, 240.0);
+        assert_eq!(loaded.producer_width, 380.);
+        assert_eq!(loaded.arrange_panes, crate::app_state::Panes::Split);
+        assert_eq!(loaded.mixer_strip_size, crate::mixer::StripSize::Standard);
         assert!(loaded.inspector_open);
         assert!(!loaded.metronome_enabled);
         // Settings saved by older builds have no channel map: default to the

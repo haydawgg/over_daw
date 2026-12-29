@@ -461,6 +461,22 @@ impl PianoRollView {
                 vp.circle_filled(egui::pos2(x, top_y), 3.5, color);
             }
         }
+        if self.review.clip == Some((track_id, clip_id)) {
+            for (notes, color) in [
+                (&self.review.changed, theme::role::SOLO),
+                (&self.review.proposed, theme::role::ONLINE),
+            ] {
+                for note in notes {
+                    let x = origin_x + note.start_tick as f32 * px_per_tick;
+                    if !vel_rect.x_range().contains(x) {
+                        continue;
+                    }
+                    let norm = f32::from(note.velocity.clamp(1, 127)) / 127.;
+                    let y = vel_rect.bottom() - 4. - norm * (vel_rect.height() - 10.);
+                    vp.hline(x - 5.0..=x + 5.0, y, (2., color));
+                }
+            }
+        }
         if let PianoDrag::VelocityLine { from, to } = self.drag {
             vp.line_segment(
                 [from, to],

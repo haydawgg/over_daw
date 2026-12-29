@@ -203,6 +203,53 @@ fn field_write_mode_records_level_like_the_fader() {
 }
 
 #[test]
+fn queued_section_reveals_its_page_without_seeking() {
+    let mut app = DawApp::new();
+    app.project = crate::demo::Starter::Song.project();
+    app.project.markers.clear();
+    for i in 0..32 {
+        app.project.add_marker(i * 3840);
+    }
+    app.project.transport.loop_region.enabled = false;
+    let _engine = attach_engine(&mut app);
+    app.enter_perform();
+    app.project.transport.playing = true;
+    let ctx = egui::Context::default();
+    theme::install(&ctx);
+    let draw = |app: &mut DawApp| {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1920., 1080.),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                ui.allocate_ui(egui::vec2(1600., 216.), |ui| app.draw_cue_panel(ui));
+            },
+        );
+        output.textures_delta.clear();
+    };
+    draw(&mut app);
+    let target = app.project.sections()[15].clone();
+    app.choose_cue(&target);
+    draw(&mut app);
+    assert_eq!(app.live_views.pad_page, 1);
+    assert_eq!(app.transport.playhead_tick, 0);
+    app.choose_cue(&target);
+    draw(&mut app);
+    assert_eq!(app.live_views.pad_page, 0);
+    app.live_views.browsing_pads = true;
+    app.transport.playhead_tick = target.start_tick;
+    draw(&mut app);
+    assert_eq!(app.live_views.pad_page, 0);
+    app.live_views.browsing_pads = false;
+    draw(&mut app);
+    assert_eq!(app.live_views.pad_page, 1);
+}
+
+#[test]
 fn closing_the_cue_panel_cancels_its_pending_cue() {
     let mut app = DawApp::new();
     app.project = crate::demo::Starter::Song.project();
@@ -304,7 +351,7 @@ fn field_two_axis_latch_stays_held_after_release_until_transport_stops() {
 }
 
 #[test]
-fn coincident_field_dots_fan_out_and_lone_dots_stay_put() {
+fn field_overlaps_cycle_at_true_coordinates_and_drag_the_selected_source() {
     let source = |id, pan| super::field::Source {
         id,
         name: String::new(),
@@ -327,9 +374,26 @@ fn coincident_field_dots_fan_out_and_lone_dots_stay_put() {
         .collect();
     let dots = super::field::dot_positions(plot, &sources);
     assert_eq!(dots[6], lone);
-    for a in 0..6 {
-        for b in 0..a {
-            assert!(dots[a].distance(dots[b]) > 16., "{a} and {b} overlap");
-        }
+    let edge: Vec<_> = (0..6).map(|id| source(id, 1.)).collect();
+    let at_edge = super::field::dot_positions(plot, &edge);
+    assert!(
+        at_edge
+            .iter()
+            .all(|p| p.x == plot.right() && *p == at_edge[0])
+    );
+    assert!(
+        dots[..6]
+            .iter()
+            .all(|p| p.x == plot.center().x && *p == dots[0])
+    );
+    let hit = |id, click| super::field::hit_source(&sources, &dots, dots[0], id, click);
+    assert_eq!(hit(None, true), Some(0));
+    for i in 0..6 {
+        assert_eq!(hit(Some(i as u64), true), Some((i + 1) % 6));
+        assert_eq!(hit(Some(i as u64), false), Some(i));
     }
+    assert_eq!(
+        super::field::hit_source(&sources, &dots, plot.min, None, true),
+        None
+    );
 }

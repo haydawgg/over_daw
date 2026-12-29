@@ -153,7 +153,7 @@ impl MixerView {
         fader_h: f32,
         mute_request: &mut Option<(u64, bool)>,
         out: &mut MixerOutput,
-    ) {
+    ) -> egui::Response {
         let selected = *selected_track_id == Some(track.id);
         let accent = crate::track_accent_color(track);
         let strip = egui::Frame::new()
@@ -297,6 +297,7 @@ impl MixerView {
         if strip.response.contains_pointer() && ui.input(|i| i.pointer.primary_pressed()) {
             *selected_track_id = Some(track.id);
         }
+        strip.response
     }
 
     fn vca_title(

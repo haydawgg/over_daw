@@ -84,6 +84,7 @@ pub struct TimelineOutput {
     pub gesture_active: bool,
     pub discrete_edited: bool,
     pub open_clip_editor: bool,
+    pub edit_tick: Option<u64>,
     pub relink_path: Option<std::path::PathBuf>,
     /// A single-clip command bound to the right-click target.
     pub audio_command: Option<(Id, u64, u64)>,
@@ -166,6 +167,7 @@ struct AutoDrag {
 
 /// Interactive Arrangement View state.
 pub struct TimelineView {
+    pub(crate) review_clips: std::collections::HashSet<(u64, u64)>,
     pub(crate) can_add_pattern: bool,
     pub pixels_per_beat: f32,
     pub snap: GridDivision,
@@ -299,6 +301,7 @@ pub(crate) struct StripPreview {
 impl Default for TimelineView {
     fn default() -> Self {
         Self {
+            review_clips: Default::default(),
             strip_preview: None,
             can_add_pattern: true,
             pixels_per_beat: 48.0,
@@ -497,14 +500,14 @@ const LANE_BG: egui::Color32 = theme::grid::LANE;
 
 /// Clip bodies stay dark so their note previews and labels carry the contrast.
 fn clip_fill(accent: egui::Color32, selected: bool) -> egui::Color32 {
-    lerp_color(LANE_BG, accent, if selected { 0.46 } else { 0.30 })
+    lerp_color(LANE_BG, accent, if selected { 0.44 } else { 0.24 })
 }
 
 fn clip_outline(accent: egui::Color32, selected: bool) -> egui::Color32 {
     if selected {
-        lerp_color(accent, theme::palette::HIGHLIGHT, 0.6)
+        lerp_color(accent, theme::palette::HIGHLIGHT, 0.82)
     } else {
-        accent
+        lerp_color(LANE_BG, accent, 0.68)
     }
 }
 

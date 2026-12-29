@@ -90,13 +90,14 @@ pub(super) fn draw_midi_preview(
     let (min_pitch, max_pitch) = clip.notes.iter().fold((127_u8, 0_u8), |(lo, hi), note| {
         (lo.min(note.pitch), hi.max(note.pitch))
     });
-    let span = f32::from((max_pitch.saturating_sub(min_pitch)).max(12));
+    let range = max_pitch.saturating_sub(min_pitch);
+    let span = f32::from(range.max(7));
     let stroke = egui::Stroke::new(2.0, color);
     let draw = |start, end, pitch| {
         let x0 = preview_tick_x(rect, clip.length_ticks, start);
         let x1 = preview_tick_x(rect, clip.length_ticks, end).max(x0 + 2.0);
-        let norm_y = 1.0 - f32::from(pitch - min_pitch) / span;
-        let y = rect.top() + norm_y * (rect.height() - 2.0);
+        let norm_y = 0.5 + (0.5 * f32::from(range) - f32::from(pitch - min_pitch)) / span;
+        let y = rect.top() + 1.0 + norm_y * (rect.height() - 2.0);
         pp.line_segment([egui::pos2(x0, y), egui::pos2(x1, y)], stroke);
     };
     if clip.looped {
@@ -304,12 +305,16 @@ pub(crate) fn draw_waveform(
             (mid_y - (hi * gain_scale).clamp(-1.0, 1.0) * half_h).clamp(rect.top(), rect.bottom());
         let y_bot =
             (mid_y - (lo * gain_scale).clamp(-1.0, 1.0) * half_h).clamp(rect.top(), rect.bottom());
+        // Keep low-level detail visible. Brighten loud transients with the same
+        // gain used for geometry, without another pass over the source audio.
+        let peak = (hi.abs().max(lo.abs()) * gain_scale).clamp(0., 1.);
+        let ink = lerp_color(color, theme::palette::HIGHLIGHT, 0.38 * peak);
         mesh.add_colored_rect(
             egui::Rect::from_min_max(
                 egui::pos2(x0, y_top),
                 egui::pos2(x1, y_bot.max(y_top + 1.0)),
             ),
-            color,
+            ink,
         );
     }
     if !mesh.is_empty() {

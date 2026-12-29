@@ -227,8 +227,19 @@ pub enum NoteTool {
     Erase,
 }
 
+/// Draw-only changes for the reviewed clip. These never become hit targets.
+#[derive(Default)]
+pub(crate) struct NoteReview {
+    pub id: String,
+    pub clip: Option<(u64, u64)>,
+    pub removed: Vec<MidiNote>,
+    pub proposed: Vec<MidiNote>,
+    pub changed: Vec<MidiNote>,
+}
+
 /// Interactive Piano Roll editor state.
 pub struct PianoRollView {
+    pub(crate) review: NoteReview,
     pub snap: GridDivision,
     /// Quantize swing (`0.0` straight .. `1.0` triplet 2:1) for 1/8 and 1/16 grids.
     pub swing: f32,
@@ -239,6 +250,9 @@ pub struct PianoRollView {
     pub(crate) saved_grooves: std::collections::BTreeMap<String, Vec<i64>>,
     /// Name typed for the next saved groove.
     groove_name: String,
+    pub(crate) reveal: Option<((u64, u64), u64)>,
+    pub(crate) link_seeks: bool,
+    fit_time: bool,
     pub pixels_per_beat: f32,
     pub row_height: f32,
     last_duration_ticks: u64,
@@ -294,12 +308,16 @@ pub struct PianoRollView {
 impl Default for PianoRollView {
     fn default() -> Self {
         Self {
+            review: Default::default(),
             snap: GridDivision::Sixteenth,
             swing: 0.0,
             groove: vec![],
             groove_strength: 0.,
             saved_grooves: std::collections::BTreeMap::new(),
             groove_name: String::new(),
+            reveal: None,
+            link_seeks: true,
+            fit_time: false,
             pixels_per_beat: 88.0,
             row_height: 15.0,
             last_duration_ticks: 240,

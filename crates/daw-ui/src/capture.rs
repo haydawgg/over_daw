@@ -35,6 +35,7 @@ pub(crate) enum Scenario {
     Energy,
     SoundField,
     CueDesk,
+    Perform,
     /// Four bars of the demo inside a sixteen-bar loop.
     Repeat,
     /// The demo with extra tracks and a multi-clip selection.
@@ -109,6 +110,7 @@ impl Capture {
             Ok("live-baseline") => Scenario::LiveBaseline,
             Ok("sound-field") => Scenario::SoundField,
             Ok("cue-desk") => Scenario::CueDesk,
+            Ok("perform") => Scenario::Perform,
             Ok("tracks") => Scenario::Tracks,
             Ok("mixer") => Scenario::Mixer,
             Ok("palette") => Scenario::Palette,
@@ -253,6 +255,7 @@ impl DawApp {
                 | Scenario::Transitions
                 | Scenario::SoundField
                 | Scenario::CueDesk
+                | Scenario::Perform
         ) {
             let review_path = (scenario != Scenario::Sections)
                 .then(|| std::env::var_os("OVERDAW_CAPTURE_PROJECT"))
@@ -283,8 +286,11 @@ impl DawApp {
                 }
                 Scenario::ClipIdeas => self.coproducer.ideas_open = true,
                 Scenario::SoundField => self.open_live_view(crate::live_views::View::Field),
-                Scenario::CueDesk => {
+                Scenario::CueDesk | Scenario::Perform => {
                     self.open_live_view(crate::live_views::View::Desk);
+                    if scenario == Scenario::Perform {
+                        self.enter_perform();
+                    }
                     self.focus.editor = EditorFocus::Timeline;
                 }
                 _ => {}
@@ -300,7 +306,8 @@ impl DawApp {
             | Scenario::Energy
             | Scenario::Transitions
             | Scenario::SoundField
-            | Scenario::CueDesk => unreachable!(),
+            | Scenario::CueDesk
+            | Scenario::Perform => unreachable!(),
             Scenario::Repeat => {
                 self.project.transport.loop_region.end_tick *= 4;
                 self.timeline.pixels_per_beat = 11.0;
