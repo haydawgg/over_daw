@@ -499,29 +499,41 @@ impl DawApp {
 
     /// Reserve space before the central panel, but dispatch review actions only
     /// after frame edits commit. This keeps a preview out of the active undo gesture.
-    pub(crate) fn reserve_producer(&self, ui: &mut egui::Ui) -> Option<egui::Ui> {
+    pub(crate) fn reserve_producer(&mut self, ui: &mut egui::Ui) -> Option<egui::Ui> {
         if !self.coproducer.visible() || ui.available_width() < 760. {
             return None;
         }
         let max = (ui.available_width() - 430.).min(560.);
-        Some(
-            egui::Panel::right("producer_dock")
-                .resizable(true)
-                .default_size(380_f32.min(max))
-                .min_size(310.)
-                .max_size(max)
-                .show(ui, |ui| {
-                    let rect = ui.available_rect_before_wrap();
-                    let mut content = ui.new_child(
-                        egui::UiBuilder::new()
-                            .id_salt("producer_content")
-                            .max_rect(rect),
-                    );
-                    content.set_clip_rect(rect.intersect(ui.clip_rect()));
-                    content
-                })
-                .inner,
-        )
+        // A temporary cap (e.g. reopening Library) must not replace the user's width.
+        let preferred = self.layout.producer_width.min(max);
+        // egui remembers the last displayed size. Restore the preferred
+        // width for one frame when the space becomes available again.
+        let restore = self.layout.producer_cap.is_some_and(|cap| max > cap);
+        let dock = egui::Panel::right("producer_dock")
+            .resizable(true)
+            .default_size(preferred)
+            .min_size(if restore { preferred } else { 310. })
+            .max_size(max)
+            .show(ui, |ui| {
+                let rect = ui.available_rect_before_wrap();
+                // Content is painted later into a child, so reserve its full
+                // width here or the panel shrinks to its minimum next frame.
+                ui.set_min_width(rect.width());
+                let mut content = ui.new_child(
+                    egui::UiBuilder::new()
+                        .id_salt("producer_content")
+                        .max_rect(rect),
+                );
+                content.set_clip_rect(rect.intersect(ui.clip_rect()));
+                content
+            });
+        let width = dock.response.rect.width();
+        self.layout.producer_cap =
+            (self.layout.producer_width > max && width >= max - 1.).then_some(max);
+        if self.layout.producer_cap.is_none() && !ui.input(|i| i.pointer.any_down()) {
+            self.layout.producer_width = width.round().clamp(310., 560.);
+        }
+        Some(dock.inner)
     }
 
     pub(crate) fn draw_producer(&mut self, ui: &mut egui::Ui) {
@@ -531,9 +543,9 @@ impl DawApp {
         if !producer.visible() {
             return;
         }
-        if producer.ideas_open && !producer.panel_open {
-            producer.tab = Ideas;
-        } else if producer.preview.is_none() && producer.tab == Review && producer.had_preview {
+        if (producer.ideas_open && !producer.panel_open)
+            || (producer.preview.is_none() && producer.tab == Review && producer.had_preview)
+        {
             producer.tab = Ideas;
         }
         producer.had_preview = producer.preview.is_some();

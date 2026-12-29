@@ -1015,7 +1015,9 @@ impl DawApp {
         self.desk.reset_document();
         self.timeline.cue_panel_open = false;
         self.studio.last_takes.clear();
+        let strip_size = self.mixer.strip_size;
         self.mixer = Default::default();
+        self.mixer.strip_size = strip_size;
         self.submix_prompt = None;
         self.doc.path = path;
         self.doc.on_disk = None;
@@ -1045,14 +1047,16 @@ impl DawApp {
         self.selected_track_id = self.project.tracks.first().map(|track| track.id);
         self.selected_clip = first_selected_clip(&self.project, self.selected_track_id);
         self.piano_roll.reveal = None;
-        self.layout.panes = Default::default();
         self.bottom_tab = crate::BottomTab::PianoRoll;
+        self.restore_arrange_panes();
         // Mirror the startup rule (see `DawApp::new`): with no clip to edit,
         // focus lands on the Arrangement so its shortcuts own the keys —
         // stale Piano Roll focus would swallow Delete/arrows/Ctrl+Shift+D.
         // A project switch can also land here from the recovery dialog,
         // after the central panel already ran its tab-change focus reset.
-        self.focus.editor = if self.selected_clip.is_some() {
+        self.focus.editor = if self.selected_clip.is_some()
+            && self.layout.panes != crate::app_state::Panes::Timeline
+        {
             crate::EditorFocus::PianoRoll
         } else {
             crate::EditorFocus::Timeline

@@ -18,7 +18,9 @@ In **Patterns → Rack**, choose a voice name. Check the outlined row and the na
 
 ## Choose a channel width
 
-In **Mixer → Faders**, use the width menu to switch between Compact, Standard and Expanded. Compact folds the effects controls by default. **Effects** brings them back.
+In **Mixer → Faders**, use the width menu to switch between Compact, Standard and Expanded. Compact folds the effects controls by default. **Effects** brings them back. **Sends on Faders** uses a fixed width. Choose **Main Mix** to change the width again.
+
+OverDAW remembers the strip width, your Arrange pane choice and the Co-Producer dock width in app preferences. With no clip to edit, a saved Editor view opens in Split so you can reach the arrangement.
 
 ![Thirteen Compact mixer channels with Effects visible and Master on the right](mixer.webp)
 

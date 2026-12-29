@@ -121,6 +121,20 @@ impl DawApp {
 
     /// Release interactions when switching away from their owner.
     pub(crate) fn set_panes(&mut self, panes: Panes) {
+        self.layout.arrange_panes = panes;
+        self.display_panes(panes);
+    }
+
+    pub(super) fn restore_arrange_panes(&mut self) {
+        // Keep the arrangement reachable when launching without a clip.
+        let panes = match self.layout.arrange_panes {
+            Panes::Editor if self.selected_clip.is_none() => Panes::Split,
+            panes => panes,
+        };
+        self.display_panes(panes);
+    }
+
+    pub(super) fn display_panes(&mut self, panes: Panes) {
         if panes != Panes::Editor {
             self.reveal_timeline();
         }
@@ -236,6 +250,11 @@ impl DawApp {
             if self.bottom_tab == BottomTab::PianoRoll && !self.desk.open {
                 ui.add_space(6.0);
                 self.draw_target_chips(ui);
+            }
+            // A right-to-left child cannot wrap itself out of the preceding
+            // target chips when the dock takes most of the available width.
+            if ui.available_size_before_wrap().x < 116. {
+                ui.end_row();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let on = self.layout.devices_under;

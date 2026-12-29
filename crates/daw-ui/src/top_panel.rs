@@ -37,6 +37,7 @@ impl DawApp {
             self.enter_perform();
         } else {
             self.reveal_timeline();
+            self.restore_arrange_panes();
         }
     }
 

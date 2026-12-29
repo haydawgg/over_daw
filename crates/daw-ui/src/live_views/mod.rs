@@ -99,7 +99,7 @@ impl DawApp {
         let previous = self.layout.panes;
         self.set_sample_browser_open(false);
         self.timeline.cue_panel_open = true;
-        self.set_panes(crate::app_state::Panes::Timeline);
+        self.display_panes(crate::app_state::Panes::Timeline);
         self.live_views.perform_return = Some(previous);
     }
 
@@ -108,7 +108,7 @@ impl DawApp {
             && self.layout.panes == crate::app_state::Panes::Timeline
         {
             self.timeline.cue_panel_open = false;
-            self.set_panes(panes);
+            self.display_panes(panes);
             return true;
         }
         false

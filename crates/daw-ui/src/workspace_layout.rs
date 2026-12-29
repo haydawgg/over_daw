@@ -115,6 +115,9 @@ impl DawApp {
             inspector_width: self.layout.inspector_width,
             keyboard_open: self.layout.show_keyboard_panel,
             mixer_tab: self.bottom_tab == BottomTab::Mixer,
+            mixer_strip_size: self.mixer.strip_size,
+            arrange_panes: self.layout.arrange_panes,
+            producer_width: self.layout.producer_width,
             midi_overdub: self.recording.midi_overdub,
             arm_follows_selection: self.recording.arm_follows,
             midi_input_ports: self.midi.enabled_ports.clone(),
@@ -171,6 +174,10 @@ impl DawApp {
         self.layout.show_synth_panel = saved.inspector_open;
         self.layout.show_keyboard_panel = saved.keyboard_open;
         self.layout.inspector_width = saved.inspector_width;
+        self.mixer.strip_size = saved.mixer_strip_size;
+        self.layout.producer_width = saved.producer_width;
+        self.layout.arrange_panes = saved.arrange_panes;
+        self.restore_arrange_panes();
         if saved.mixer_tab {
             self.bottom_tab = BottomTab::Mixer;
             self.focus.editor = EditorFocus::Mixer;

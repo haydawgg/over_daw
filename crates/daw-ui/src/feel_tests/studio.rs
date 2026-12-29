@@ -105,6 +105,18 @@ fn library_yields_on_entry_but_can_be_reopened_in_each_workspace() {
         tap(&mut w, producer);
         assert!(w.app.coproducer.visible());
         assert_eq!(w.app.samples.open, width >= 1650.);
+        let devices = w.find("Devices below");
+        for (name, _, rect) in &w.nodes {
+            if ["ARMED ", "REC ", "EDITING ", "LOOP "]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+            {
+                assert!(
+                    !devices.intersects(*rect),
+                    "{name}: {rect:?} overlaps {devices:?}"
+                );
+            }
+        }
         if !w.app.samples.open {
             tap(&mut w, "Sample Browser");
         }
@@ -197,6 +209,74 @@ fn compact_mixer_fits_twelve_full_channels() {
             .count()
             >= 12
     );
+}
+
+#[test]
+fn send_mix_keeps_the_width_picker_visible_but_disabled() {
+    let mut w = mix();
+    w.app.project.add_return_track("Hall").unwrap();
+    w.settle();
+    let click = |w: &mut Window, name: &str| {
+        let rect = w.nodes.iter().find(|n| n.0 == name).unwrap().2;
+        assert!(w.screen.contains_rect(rect));
+        w.click_at(rect.center());
+        w.settle();
+    };
+    click(&mut w, "Sends on Faders");
+    click(&mut w, "1 · Hall");
+    click(&mut w, "Standard");
+    assert!(!w.nodes.iter().any(|n| n.0 == "Expanded"));
+    tap(&mut w, "Main Mix");
+    click(&mut w, "Standard");
+    click(&mut w, "Expanded");
+    assert_eq!(
+        w.app.current_settings().mixer_strip_size,
+        crate::mixer::StripSize::Expanded
+    );
+    tap(&mut w, "Field");
+    assert!(!w.nodes.iter().any(|n| n.0 == "Expanded"));
+}
+
+#[test]
+fn dock_drag_and_pane_choice_survive_restart_without_saving_perform() {
+    let mut w = Window::new(1920., 1080.);
+    let project = w.app.project.clone();
+    w.choose_segment("Tracks");
+    tap(&mut w, "Co-Producer");
+    let start = egui::pos2(w.screen.right() - w.app.layout.producer_width, 410.);
+    let end = start - egui::vec2(80., 0.);
+    let press = |pos, pressed| egui::Event::PointerButton {
+        pos,
+        pressed,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    };
+    w.step(vec![egui::Event::PointerMoved(start)]);
+    w.step(vec![press(start, true)]);
+    w.step(vec![egui::Event::PointerMoved(end)]);
+    w.step(vec![press(end, false)]);
+    w.settle();
+    assert!(
+        (w.app.layout.producer_width - 460.).abs() < 3.,
+        "{}",
+        w.app.layout.producer_width
+    );
+    w.choose_segment("Split");
+    w.choose_segment("Perform");
+    assert_eq!(w.app.current_settings().arrange_panes, Panes::Split);
+    w.choose_segment("Arrange");
+    w.choose_segment("Tracks");
+    w.app.mixer.strip_size = crate::mixer::StripSize::Compact;
+    let saved = w.app.current_settings();
+    assert_eq!(saved.arrange_panes, Panes::Timeline);
+    assert_eq!(w.app.project, project);
+    assert_eq!(w.app.edits.undo_len(), 0);
+    let mut restored = DawApp::from_settings(saved.clone(), vec![]);
+    restored.restore_layout(&egui::Context::default());
+    assert_eq!(restored.layout.panes, Panes::Timeline);
+    assert_eq!(restored.layout.producer_width, saved.producer_width);
+    assert_eq!(restored.mixer.strip_size, crate::mixer::StripSize::Compact);
+    assert!(!restored.coproducer.enabled && !restored.desk.open);
 }
 
 #[test]

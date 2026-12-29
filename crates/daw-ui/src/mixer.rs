@@ -143,8 +143,8 @@ impl StereoMeterState {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-enum StripSize {
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) enum StripSize {
     Compact,
     #[default]
     Standard,
@@ -165,7 +165,7 @@ impl StripSize {
 /// Interactive multi-track Mixer + Master bus UI state.
 #[derive(Default)]
 pub struct MixerView {
-    strip_size: StripSize,
+    pub(crate) strip_size: StripSize,
     /// Playhead tick mirrored from the transport each frame, for live
     /// automation ghost values (defaults to 0 in tests).
     pub playhead_tick: u64,
@@ -366,35 +366,38 @@ impl MixerView {
         let has_returns = project.return_count() != 0;
         ui.horizontal_wrapped(|ui| {
             self.view_toggle(ui);
-            // Keep this picker in place when the channel width menu disappears in send mode.
             if has_returns && !self.field_mode {
                 self.send_picker(ui, project);
             }
-            if !self.field_mode && self.send_return.is_none() {
+            if !self.field_mode {
                 let before = self.strip_size;
                 let title = match before {
                     StripSize::Compact => "Compact",
                     StripSize::Standard => "Standard",
                     StripSize::Expanded => "Expanded",
                 };
-                theme::Dropdown::new("channel_width", title)
-                    .small()
-                    .width(108.)
-                    .tooltip("Channel strip width")
-                    .show(ui, |ui| {
-                        for (size, label) in [
-                            (StripSize::Compact, "Compact"),
-                            (StripSize::Standard, "Standard"),
-                            (StripSize::Expanded, "Expanded"),
-                        ] {
-                            if ui
-                                .selectable_value(&mut self.strip_size, size, label)
-                                .clicked()
-                            {
-                                ui.close();
+                ui.add_enabled_ui(self.send_return.is_none(), |ui| {
+                    theme::Dropdown::new("channel_width", title)
+                        .small()
+                        .width(108.)
+                        .tooltip("Channel strip width")
+                        .show(ui, |ui| {
+                            for (size, label) in [
+                                (StripSize::Compact, "Compact"),
+                                (StripSize::Standard, "Standard"),
+                                (StripSize::Expanded, "Expanded"),
+                            ] {
+                                if ui
+                                    .selectable_value(&mut self.strip_size, size, label)
+                                    .clicked()
+                                {
+                                    ui.close();
+                                }
                             }
-                        }
-                    });
+                        })
+                        .0
+                        .on_disabled_hover_text("Send faders use a fixed width. Choose Main Mix to adjust channel width.");
+                });
                 if before != self.strip_size {
                     self.strip_overhead = [None; 2];
                 }

@@ -523,6 +523,9 @@ impl DawApp {
             },
             layout: app_state::Layout {
                 panes: Default::default(),
+                arrange_panes: settings.arrange_panes,
+                producer_width: settings.producer_width,
+                producer_cap: None,
                 producer_was_visible: false,
                 restored: false,
                 ui_zoom: 1.0,
