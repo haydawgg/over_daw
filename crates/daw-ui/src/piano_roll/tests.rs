@@ -2591,3 +2591,34 @@ fn linked_seek_reveals_a_late_bar_and_fit_shows_the_whole_clip() {
     assert!(scroll.x < 1.);
     assert!(e.view.pixels_per_beat * 80. <= rect.width() + 1.);
 }
+
+#[test]
+fn fit_includes_late_seeks_even_with_more_beats_than_screen_points() {
+    let mut e = Editor::new();
+    let beat = e.project.transport.time_signature.ticks_per_beat();
+    for beats in [1024, 16384] {
+        e.project.clip_mut(e.track, e.clip).unwrap().length_ticks = beat * beats;
+        e.view.fit_time = true;
+        for _ in 0..4 {
+            e.frame(vec![]);
+        }
+        let late = beat * (beats - 24);
+        e.view.reveal = Some(((e.track, e.clip), late));
+        for _ in 0..4 {
+            e.frame(vec![]);
+        }
+        let (rect, scroll) = e.view.last_viewport.unwrap();
+        let scale = e.view.pixels_per_beat / beat as f32;
+        assert!(scroll.x < 1.);
+        assert!(e.view.pixels_per_beat * beats as f32 <= rect.width());
+        let x = late as f32 * scale;
+        assert!((0.0..rect.width()).contains(&x));
+        assert!(x_to_tick(0., x, scale).abs_diff(late) <= 1);
+        let fitted = e.view.pixels_per_beat;
+        e.view.zoom_time(1.25, fitted);
+        assert!(!e.view.fit_time);
+        assert!(e.view.pixels_per_beat > fitted);
+        e.view.zoom_time(0.8, fitted);
+        assert!((e.view.pixels_per_beat - fitted).abs() < 1e-5);
+    }
+}

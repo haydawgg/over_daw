@@ -105,12 +105,17 @@ impl PianoRollView {
             x_to_tick(grid_rect.left(), vis.right(), px_per_tick).min(display_ticks),
         );
         let mut tick = meter.floor(first, GridDivision::Bar);
+        // Fit can put thousands of beats in a single pixel. Thin the painted
+        // grid without changing the snap division used for editing.
+        let min_bar_spacing = (8. / px_per_tick).ceil() as u64;
         while tick <= last {
             let x =
                 grid_rect.left() + (tick as i128 - clip_start_tick as i128) as f32 * px_per_tick;
             let bar_idx = meter.bar_index(tick);
             let is_bar = meter.bar_tick(bar_idx) == tick;
-            if is_bar {
+            let sig = meter.at(tick);
+            let dense = GridDivision::Bar.ticks(sig) < min_bar_spacing;
+            if is_bar && !dense {
                 let x1 = x + meter.bar_tick(bar_idx + 1).saturating_sub(tick) as f32 * px_per_tick;
                 painter.rect_filled(
                     egui::Rect::from_min_max(
@@ -136,9 +141,17 @@ impl PianoRollView {
                 [egui::pos2(x, vis.top()), egui::pos2(x, vis.bottom())],
                 egui::Stroke::new(width, color),
             );
-            let next = meter
-                .next(tick, division)
-                .min(meter.next(tick, GridDivision::Beat));
+            let next = if dense {
+                meter.next(tick.saturating_add(min_bar_spacing - 1), GridDivision::Bar)
+            } else if sig.ticks_per_beat() as f32 * px_per_tick < 2. {
+                meter.next(tick, GridDivision::Bar)
+            } else if division.ticks(sig) as f32 * px_per_tick < 2. {
+                meter.next(tick, GridDivision::Beat)
+            } else {
+                meter
+                    .next(tick, division)
+                    .min(meter.next(tick, GridDivision::Beat))
+            };
             if next <= tick {
                 break;
             }
@@ -580,17 +593,13 @@ pub(super) fn paint_piano_ruler(
     }
     let left_tick = (scroll_x / px_per_tick) as u64;
     let right_tick = ((scroll_x + ruler.width()) / px_per_tick).ceil() as u64;
-    let mut label_x = f32::NEG_INFINITY;
-    let first = meter.bar_index(clip_start_tick.saturating_add(left_tick));
+    let label_ticks = (36. / px_per_tick).ceil() as u64;
+    let mut bar = meter.bar_index(clip_start_tick.saturating_add(left_tick));
     let last = meter.bar_index(clip_start_tick.saturating_add(right_tick));
-    for bar in first..=last {
+    while bar <= last {
         let tick = meter.bar_tick(bar);
         let x =
             ruler.left() + (tick as i128 - clip_start_tick as i128) as f32 * px_per_tick - scroll_x;
-        if x < label_x {
-            continue;
-        }
-        label_x = x + 36.0;
         painter.text(
             egui::pos2(x + 4.0, ruler.center().y),
             egui::Align2::LEFT_CENTER,
@@ -603,5 +612,7 @@ pub(super) fn paint_piano_ruler(
             ruler.y_range(),
             egui::Stroke::new(1.0, theme::grid::RULER_BAR),
         );
+        // Jump directly to the first bar with room for another label.
+        bar = meter.bar_index(tick.saturating_add(label_ticks - 1)) + 1;
     }
 }

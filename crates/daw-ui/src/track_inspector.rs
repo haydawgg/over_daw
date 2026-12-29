@@ -442,7 +442,8 @@ impl DawApp {
                 let mut inspector_tab = self.layout.inspector_tab;
                 let mut show_in_devices = false;
                 let devices_showing = self.devices_strip_visible()
-                    || self.bottom_tab == crate::BottomTab::Devices;
+                    || (self.bottom_tab == crate::BottomTab::Devices
+                        && self.layout.panes != crate::app_state::Panes::Timeline);
                 let generation = self.doc.generation;
                 if let Some(track) = self.active_track_mut() {
                     let tid = track.id;

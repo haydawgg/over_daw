@@ -79,7 +79,7 @@ pub(super) enum PianoDrag {
 impl PianoRollView {
     /// Ctrl+wheel zooms time and Ctrl+Shift+wheel zooms pitch rows, keeping the
     /// point under the mouse fixed.
-    pub(super) fn apply_wheel_zoom(&mut self, ui: &egui::Ui, ticks_per_beat: u64) {
+    pub(super) fn apply_wheel_zoom(&mut self, ui: &egui::Ui, ticks_per_beat: u64, fit_zoom: f32) {
         let Some((viewport, offset)) = self.last_viewport else {
             return;
         };
@@ -98,8 +98,7 @@ impl PianoRollView {
             self.pending_scroll.1 = Some(row * self.row_height - local.y);
         } else {
             let tick = (offset.x + local.x) / (self.pixels_per_beat / ticks_per_beat as f32);
-            self.fit_time = false;
-            self.pixels_per_beat = (self.pixels_per_beat * zoom).clamp(1.0, 240.0);
+            self.zoom_time(zoom, fit_zoom);
             let px_per_tick = self.pixels_per_beat / ticks_per_beat as f32;
             self.pending_scroll.0 = Some(tick * px_per_tick - local.x);
         }

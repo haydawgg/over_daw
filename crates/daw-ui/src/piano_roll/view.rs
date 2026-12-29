@@ -1,6 +1,12 @@
 use super::*;
 
 impl PianoRollView {
+    /// Allow manual zoom all the way back out to a sub-point fit.
+    pub(super) fn zoom_time(&mut self, factor: f32, fit_zoom: f32) {
+        self.pixels_per_beat = (self.pixels_per_beat * factor).clamp(fit_zoom.min(1.), 240.);
+        self.fit_time = false;
+    }
+
     /// Renders the Piano Roll toolbar, vertical key gutter, note grid, and bottom velocity lane.
     #[allow(clippy::too_many_arguments)]
     pub fn ui(
@@ -154,6 +160,7 @@ impl PianoRollView {
         // toolbar stays on one row and the grid keeps its height.
         let compact = ui.available_width() < 940.;
         let narrow = ui.available_width() < 1150.0;
+        let mut zoom_factor = None;
         // Groups: tools · grid · zoom · harmony, then the Notes menu and view options
         // at the far end (the same shape as the Arrangement toolbar).
         let group_gap = |ui: &mut egui::Ui| {
@@ -252,15 +259,13 @@ impl PianoRollView {
                     .add(Button::icon(Icon::Minus).small().kind(Kind::Ghost).tooltip("Zoom out (Ctrl+scroll; add Shift for pitch)"))
                     .clicked()
                 {
-                    self.fit_time = false;
-                    self.pixels_per_beat = (self.pixels_per_beat / 1.25).clamp(1.0, 240.0);
+                    zoom_factor = Some(1. / 1.25);
                 }
                 if ui
                     .add(Button::icon(Icon::Plus).small().kind(Kind::Ghost).tooltip("Zoom in (Ctrl+scroll; add Shift for pitch)"))
                     .clicked()
                 {
-                    self.fit_time = false;
-                    self.pixels_per_beat = (self.pixels_per_beat * 1.25).clamp(1.0, 240.0);
+                    zoom_factor = Some(1.25);
                 }
                 if ui
                     .add(Button::icon(Icon::Fit)
@@ -459,21 +464,24 @@ impl PianoRollView {
         }
         ui.add_space(4.0);
 
-        self.apply_wheel_zoom(ui, ticks_per_beat);
-        self.apply_edge_autoscroll(ui);
-
         // 2. Grid Dimensions & Layout.
-        let view_width = (ui.available_width()
-            - if self.pitch_view_mode == PitchViewMode::DrumKit {
-                100.
-            } else {
-                66.
-            })
-        .max(1.);
+        let gutter_width = if self.pitch_view_mode == PitchViewMode::DrumKit {
+            86.0
+        } else {
+            52.0
+        };
+        // Leave space for the scrollbar. Fit must include the end even on
+        // clips with more beats than the viewport has points.
+        let view_width = (ui.available_width() - gutter_width - 14.).max(1.);
+        let fit_zoom =
+            (view_width * ticks_per_beat as f32 / clip_length_ticks.max(1) as f32).min(240.);
+        if let Some(factor) = zoom_factor {
+            self.zoom_time(factor, fit_zoom);
+        }
+        self.apply_wheel_zoom(ui, ticks_per_beat, fit_zoom);
+        self.apply_edge_autoscroll(ui);
         if self.fit_time {
-            self.pixels_per_beat = (view_width * ticks_per_beat as f32
-                / clip_length_ticks.max(1) as f32)
-                .clamp(1., 240.);
+            self.pixels_per_beat = fit_zoom;
             self.pending_scroll.0 = Some(0.);
         }
         if let Some((_, local)) = self
@@ -498,11 +506,6 @@ impl PianoRollView {
             .max(view_ticks);
         let canvas_width = ((display_ticks as f32) * px_per_tick).max(400.0);
 
-        let gutter_width = if self.pitch_view_mode == PitchViewMode::DrumKit {
-            86.0
-        } else {
-            52.0
-        };
         let avail_h = ui.available_height();
         let velocity_height = (avail_h * 0.18).clamp(20.0, 64.0);
         let (ruler, _) =

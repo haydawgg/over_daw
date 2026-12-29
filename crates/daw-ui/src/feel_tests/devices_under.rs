@@ -369,3 +369,20 @@ fn dragging_an_instrument_preset_replaces_the_instrument() {
         Some("org.overdaw.fm-keys")
     );
 }
+
+#[test]
+fn inspector_reveals_hidden_devices_from_tracks_only() {
+    use crate::track_inspector::InspectorTab;
+    for tab in [InspectorTab::Instrument, InspectorTab::Fx] {
+        let mut w = editing_demo(1600., 900.);
+        w.app.layout.inspector_tab = tab;
+        w.choose_segment("Tracks");
+        assert!(w.app.device_chain.strip_rect.is_none());
+        w.click_at(w.find("Show in Devices").center());
+        w.settle();
+        let strip = w.app.device_chain.strip_rect.expect("device strip visible");
+        assert!(w.screen.contains_rect(strip));
+        assert!(has_text(&w, "Devices · Lead Synth"));
+        assert!(has_text(&w, "4-Bar Synth Groove"));
+    }
+}

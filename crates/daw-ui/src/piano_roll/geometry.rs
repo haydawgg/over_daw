@@ -32,7 +32,7 @@ pub(super) fn y_to_pitch(grid_top: f32, y: f32, row_height: f32, visible: &[u8])
 }
 
 pub(super) fn x_to_tick(grid_left: f32, x: f32, px_per_tick: f32) -> u64 {
-    ((x - grid_left).max(0.0) / px_per_tick.max(1e-4)).round() as u64
+    ((x - grid_left).max(0.0) / px_per_tick.max(f32::MIN_POSITIVE)).round() as u64
 }
 
 pub(super) fn note_rect(

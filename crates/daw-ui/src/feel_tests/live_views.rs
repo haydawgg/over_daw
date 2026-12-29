@@ -315,32 +315,21 @@ fn maximized_workspace_controls_restore_the_editor_and_follow_cues() {
     use crate::app_state::Panes;
     let mut w = Window::new(1920., 1032.);
     w.settle();
-    let choose = |w: &mut Window, name: &str| {
-        let rect = w
-            .nodes
-            .iter()
-            .find(|(text, role, _)| *role == Role::RadioButton && text == name)
-            .unwrap_or_else(|| panic!("missing {name}"))
-            .2;
-        assert!(w.screen.contains_rect(rect), "{name} {rect:?}");
-        w.click_at(rect.center());
-        w.settle();
-    };
     let key = w.app.project.tracks[0].id;
     let clip = w.app.project.tracks[0].clips[0].id;
     w.app.selected_clip = Some(crate::SelectedClip::Midi(clip));
     let sections = w.app.project.sections();
-    choose(&mut w, "Tracks");
+    w.choose_segment("Tracks");
     assert_eq!(w.app.layout.panes, Panes::Timeline);
-    choose(&mut w, "Editor");
+    w.choose_segment("Editor");
     assert!(!w.app.timeline_visible(false));
-    choose(&mut w, "Split");
+    w.choose_segment("Split");
     assert!(w.app.timeline_visible(false));
-    choose(&mut w, "Patterns");
+    w.choose_segment("Patterns");
     assert!(w.app.on_desk_board());
-    choose(&mut w, "Mixer");
+    w.choose_segment("Mixer");
     assert_eq!(w.app.bottom_tab, BottomTab::Mixer);
-    choose(&mut w, "Perform");
+    w.choose_segment("Perform");
     assert!(w.app.timeline.cue_panel_open && !w.app.desk.open);
     let tap = |w: &mut Window, name: &str| {
         let at = w.find(name).center();
@@ -356,7 +345,7 @@ fn maximized_workspace_controls_restore_the_editor_and_follow_cues() {
     );
     tap(&mut w, "Previous section");
     assert_eq!(w.app.transport.playhead_tick, sections[0].start_tick);
-    choose(&mut w, "Arrange");
+    w.choose_segment("Arrange");
     assert!(!w.app.timeline.cue_panel_open);
     assert_eq!(w.app.layout.panes, Panes::Split);
     assert!(w.app.piano_roll.reveal.is_none());
@@ -369,4 +358,23 @@ fn maximized_workspace_controls_restore_the_editor_and_follow_cues() {
     assert!(w.nodes.iter().any(|n| n.0 == "Allow AI clients"));
     tap(&mut w, "Co-Producer");
     assert!(!w.app.coproducer.visible());
+}
+
+#[test]
+fn perform_promotes_an_already_docked_cue_desk() {
+    let mut w = Window::new(1920., 1009.);
+    w.click_at(w.find("Cue Desk").center());
+    w.settle();
+    assert!(w.app.timeline.cue_panel_open);
+    assert!(!w.nodes.iter().any(|n| n.0 == "Next section"));
+    w.choose_segment("Perform");
+    assert!(w.app.timeline.cue_panel_open);
+    assert_eq!(w.app.layout.panes, crate::app_state::Panes::Timeline);
+    for name in ["Previous section", "Next section"] {
+        assert!(w.screen.contains_rect(w.find(name)));
+    }
+    w.view(false);
+    w.settle();
+    assert!(!w.app.timeline.cue_panel_open);
+    assert_eq!(w.app.layout.panes, crate::app_state::Panes::Split);
 }

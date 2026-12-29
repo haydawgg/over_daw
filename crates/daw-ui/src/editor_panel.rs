@@ -140,6 +140,13 @@ impl DawApp {
         self.layout.panes = panes;
     }
 
+    /// Make room for an editor action without shrinking an already maximized editor.
+    fn reveal_editor_pane(&mut self) {
+        if self.layout.panes == Panes::Timeline {
+            self.layout.panes = Panes::Split;
+        }
+    }
+
     /// An explicit edit always goes to the clicked tick. Linking also follows deliberate seeks.
     pub(crate) fn reveal_midi_tick(&mut self, tick: u64) {
         if let (Some(t), Some(SelectedClip::Midi(c))) = (self.selected_track_id, self.selected_clip)
@@ -154,7 +161,15 @@ impl DawApp {
     fn draw_pane_tabs(&mut self, ui: &mut egui::Ui, ui_time: f64) {
         ui.horizontal_wrapped(|ui| {
             let ctx = ui.ctx().clone();
-            let mut panes = self.layout.panes;
+            // A compact step editor can expand on open, and recording can force
+            // the arrangement back on screen. Reflect the actual split in both cases.
+            let mut panes = if !self.timeline_visible(modal_focus::compact(&ctx)) {
+                Panes::Editor
+            } else if self.layout.panes == Panes::Timeline {
+                Panes::Timeline
+            } else {
+                Panes::Split
+            };
             if theme::segmented_with_tips(
                 ui,
                 "pane_layout",
@@ -318,6 +333,9 @@ impl DawApp {
             self.desk.board = None;
         }
         let edit = self.palette.edit.take();
+        if matches!(edit, Some((EditorFocus::PianoRoll, _))) {
+            self.reveal_editor_pane();
+        }
         let command_for = |target| edit.filter(|(owner, _)| *owner == target).map(|(_, id)| id);
         egui::CentralPanel::default().show(ui, |ui| {
             // A parked failed take outranks tips: it is data at risk.
@@ -1087,6 +1105,7 @@ impl DawApp {
                         self.arm_midi_learn(target, ui_time);
                     }
                     if m_out.select_master_devices {
+                        self.reveal_editor_pane();
                         self.bottom_tab = BottomTab::Devices;
                         self.selected_track_id = Some(daw_core::MASTER_BUS_ID);
                     }
@@ -1178,6 +1197,7 @@ impl DawApp {
                         self.edits.queue_sync(edit::Sync::PLUGINS);
                     }
                     if let Some(track_id) = m_out.open_device_chain {
+                        self.reveal_editor_pane();
                         self.selected_track_id = Some(track_id);
                         self.bottom_tab = BottomTab::Devices;
                     }
@@ -1209,7 +1229,8 @@ impl DawApp {
     /// The Devices strip shows under the clip editor (View > Devices Under
     /// Clip Editor, on the Clip tab, with a track or Master to show).
     pub(crate) fn devices_strip_visible(&self) -> bool {
-        self.layout.devices_under
+        self.layout.panes != Panes::Timeline
+            && self.layout.devices_under
             && self.bottom_tab == BottomTab::PianoRoll
             && (self.active_track_id().is_some() || self.master_selected())
     }
@@ -1260,6 +1281,7 @@ impl DawApp {
     /// is in use (the inspector's "Show in Devices"), otherwise in the
     /// Devices tab.
     pub(crate) fn show_selected_track_devices(&mut self) {
+        self.reveal_editor_pane();
         if self.bottom_tab == BottomTab::PianoRoll
             && (self.selected_clip.is_some() || self.layout.devices_under)
         {
@@ -1272,6 +1294,7 @@ impl DawApp {
     /// After loading a plug-in: keep the strip if it already shows the
     /// devices, otherwise switch to the Devices tab.
     pub(crate) fn reveal_devices(&mut self) {
+        self.reveal_editor_pane();
         if !self.devices_strip_visible() {
             self.bottom_tab = BottomTab::Devices;
         }

@@ -154,6 +154,18 @@ impl Window {
         self.step(vec![press(false)]);
     }
 
+    fn choose_segment(&mut self, name: &str) {
+        let rect = self
+            .nodes
+            .iter()
+            .find(|(text, role, _)| *role == Role::RadioButton && text == name)
+            .unwrap_or_else(|| panic!("missing {name}"))
+            .2;
+        assert!(self.screen.contains_rect(rect), "{name} {rect:?}");
+        self.click_at(rect.center());
+        self.settle();
+    }
+
     fn view(&mut self, mixer: bool) {
         let at = self
             .nodes
@@ -1204,4 +1216,73 @@ fn arming_follows_the_selection_without_an_undo_step_or_unsaved_change() {
     w.app.selected_track_id = Some(second);
     w.settle();
     assert_eq!(armed(&w), [first]);
+}
+
+#[test]
+fn quantize_from_the_clip_menu_reaches_the_piano_roll_in_tracks_and_split() {
+    use crate::app_state::Panes;
+    use crate::commands::CommandId::Quantize;
+    for panes in [Panes::Split, Panes::Timeline] {
+        let mut w = Window::new(1600., 900.);
+        w.app.project = crate::Project::from_json(include_str!(
+            "../../../docs/live-views/glass-transit.overdaw.json"
+        ))
+        .unwrap();
+        let track = w.app.project.tracks[0].id;
+        let clip = w.app.project.tracks[0].clips[0].id;
+        w.app.selected_track_id = Some(track);
+        w.app.selected_clip = Some(crate::SelectedClip::Midi(clip));
+        w.app.project.clip_mut(track, clip).unwrap().notes[0].start_tick = 70;
+        w.settle();
+        if panes == Panes::Timeline {
+            w.choose_segment("Tracks");
+        }
+        assert_eq!(w.app.layout.panes, panes);
+        let undo = w.app.edits.undo_len();
+        assert!(w.app.command_enabled(Quantize, &w.ctx));
+        let menu = w
+            .nodes
+            .iter()
+            .find(|n| n.0 == "Clip" && n.2.top() < 40.)
+            .unwrap()
+            .2;
+        w.click_at(menu.center());
+        w.settle();
+        w.click_at(w.find("Quantize Notes").center());
+        w.settle();
+        assert_eq!(
+            w.app.project.clip(track, clip).unwrap().notes[0].start_tick,
+            0
+        );
+        assert_eq!(w.app.edits.undo_len(), undo + 1);
+        assert!(w.app.perform_undo(w.time));
+        assert_eq!(
+            w.app.project.clip(track, clip).unwrap().notes[0].start_tick,
+            70
+        );
+    }
+}
+
+#[test]
+fn split_restores_the_arrangement_after_step_editor_expansion() {
+    for (width, compact) in [(1920., false), (960., true)] {
+        let mut w = Window::new(width, 720.);
+        w.app.new_drum_track();
+        w.settle();
+        let target = w.app.pattern_target().unwrap();
+        if !compact {
+            assert!(w.app.timeline_visible(compact));
+            w.click_at(w.find("Expand").center());
+            w.settle();
+        }
+        assert!(!w.app.timeline_visible(compact));
+        w.choose_segment("Split");
+        assert!(w.app.timeline_visible(compact));
+        w.choose_segment("Editor");
+        assert!(!w.app.timeline_visible(compact));
+        w.click_at(w.find("Show arrangement").center());
+        w.settle();
+        assert!(w.app.timeline_visible(compact));
+        assert_eq!(w.app.pattern_target(), Some(target));
+    }
 }

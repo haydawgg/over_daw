@@ -525,7 +525,9 @@ impl DawApp {
                         Mix
                     } else if wide_nav && self.desk.open {
                         Patterns
-                    } else if wide_nav && self.timeline.cue_panel_open {
+                    } else if wide_nav && self.timeline.cue_panel_open
+                        && self.layout.panes == crate::app_state::Panes::Timeline
+                    {
                         Perform
                     } else {
                         Arrange
