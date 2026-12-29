@@ -1243,6 +1243,9 @@ impl DawApp {
 const DEVICES_DIVIDER_HEIGHT: f32 = 9.0;
 /// Clip-editor height kept above the Devices strip before the strip shrinks.
 const MIN_CLIP_EDITOR_ABOVE_DEVICES: f32 = 170.0;
+/// The editor's share of a pane too short for both minimums: a few rows of
+/// notes and the velocity lane, leaving the strip its first row of buttons.
+const SHORT_PANE_CLIP_EDITOR: f32 = 158.0;
 
 impl DawApp {
     /// The Devices strip shows under the clip editor (View > Devices Under
@@ -1256,7 +1259,8 @@ impl DawApp {
 
     /// Splits the clip pane into `(editor, divider, strip)`, or `None` when
     /// the strip is hidden. The strip keeps its saved height while the editor
-    /// keeps a usable minimum; a short pane splits evenly.
+    /// keeps a usable minimum; in a short pane the strip gives up height
+    /// first, down to a third, so notes and velocity stay on screen.
     fn devices_strip_rects(
         &self,
         pane: egui::Rect,
@@ -1272,7 +1276,10 @@ impl DawApp {
                 (room - MIN_CLIP_EDITOR_ABOVE_DEVICES).min(DEVICES_UNDER_MAX_HEIGHT),
             )
         } else {
-            (room * 0.5).floor()
+            (room - SHORT_PANE_CLIP_EDITOR)
+                .max(room / 3.0)
+                .min(DEVICES_UNDER_MIN_HEIGHT)
+                .floor()
         };
         let divider_top = pane.bottom() - strip_h - DEVICES_DIVIDER_HEIGHT;
         let editor = egui::Rect::from_min_max(pane.min, egui::pos2(pane.right(), divider_top));

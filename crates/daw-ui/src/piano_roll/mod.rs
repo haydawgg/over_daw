@@ -277,7 +277,7 @@ pub struct PianoRollView {
     /// Absolute `(x, y)` scroll offsets to apply next frame (pointer-anchored zoom).
     pending_scroll: (Option<f32>, Option<f32>),
     /// Grid viewport and scroll offset from the previous frame, for zoom anchoring.
-    last_viewport: Option<(egui::Rect, egui::Vec2)>,
+    pub(crate) last_viewport: Option<(egui::Rect, egui::Vec2)>,
     /// Active grid tool (keys 1, 2, 3).
     pub tool: NoteTool,
     /// Highlighted scale as `(root pitch class, kind)`; `None` shows plain keys.
@@ -301,6 +301,9 @@ pub struct PianoRollView {
     visible_pitches: Vec<u8>,
     /// Per-pitch flash from selected-track telemetry (set by the app shell).
     pub pitch_flash: [f32; 128],
+    /// Drum hits on the grid's left edge, repainted over the pitch gutter so
+    /// a hit on the first beat shows whole. Rebuilt every frame.
+    edge_hits: Vec<egui::Shape>,
     /// Contextual hint for the status bar while hovering the grid.
     pub hover_hint: Option<&'static str>,
 }
@@ -349,6 +352,7 @@ impl Default for PianoRollView {
             pitch_view_mode: PitchViewMode::Piano,
             visible_pitches: (MIN_PITCH..=MAX_PITCH).rev().collect(),
             pitch_flash: [0.0; 128],
+            edge_hits: Vec::new(),
             hover_hint: None,
         }
     }

@@ -12,6 +12,15 @@ fn drum_diamond(rect: egui::Rect, row_height: f32) -> Vec<egui::Pos2> {
     ]
 }
 
+/// How far a drum hit centred on the grid's left edge reaches into the gutter.
+pub(super) const EDGE_HIT_REACH: f32 = 9.0;
+
+/// A hit starting on (or just right of) the visible left edge, which the grid
+/// would cut in half.
+fn on_left_edge(rect: egui::Rect, vis: egui::Rect) -> bool {
+    (vis.left() - 0.5..vis.left() + EDGE_HIT_REACH).contains(&rect.left())
+}
+
 impl PianoRollView {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn paint_grid(
@@ -29,6 +38,7 @@ impl PianoRollView {
         meter: &daw_core::SignatureMap,
     ) -> bool {
         let vis = ui.clip_rect().intersect(grid_rect);
+        self.edge_hits.clear();
         if !vis.is_positive() {
             return false;
         }
@@ -302,7 +312,7 @@ impl PianoRollView {
                 if self.pitch_view_mode == PitchViewMode::DrumKit {
                     // Drum hits are diamonds centered on the start tick,
                     // colored by velocity; the bar rect above still hit-tests.
-                    painter.add(egui::Shape::convex_polygon(
+                    let hit = egui::Shape::convex_polygon(
                         drum_diamond(nr, self.row_height),
                         fill,
                         egui::Stroke::new(
@@ -313,7 +323,11 @@ impl PianoRollView {
                                 theme::grid::NOTE_EDGE
                             },
                         ),
-                    ));
+                    );
+                    if on_left_edge(nr, vis) {
+                        self.edge_hits.push(hit.clone());
+                    }
+                    painter.add(hit);
                     if selected {
                         let grip_x = nr.right() - 3.0;
                         painter.line_segment(
@@ -448,11 +462,15 @@ impl PianoRollView {
                     let drum = self.pitch_view_mode == PitchViewMode::DrumKit;
                     let ghost = matches!(mark, Mark::Proposed);
                     if drum {
-                        painter.add(egui::Shape::convex_polygon(
+                        let hit = egui::Shape::convex_polygon(
                             drum_diamond(rect, self.row_height),
                             theme::alpha(color, if ghost { 130 } else { 40 }),
                             egui::Stroke::new(2., color),
-                        ));
+                        );
+                        if on_left_edge(rect, vis) {
+                            self.edge_hits.push(hit.clone());
+                        }
+                        painter.add(hit);
                     } else {
                         if ghost {
                             painter.rect_filled(rect, 2., theme::alpha(color, 75));

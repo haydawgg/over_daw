@@ -397,3 +397,92 @@ fn field_overlaps_cycle_at_true_coordinates_and_drag_the_selected_source() {
         None
     );
 }
+
+/// One frame of `draw` in a `width` x `height` panel: its texts, and how far
+/// down it drew.
+fn drawn(width: f32, height: f32, mut draw: impl FnMut(&mut egui::Ui)) -> (Vec<String>, f32) {
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    let mut bottom = 0.;
+    let mut texts = Vec::new();
+    for _ in 0..3 {
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, height),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                draw(ui);
+                bottom = ui.min_rect().bottom();
+            },
+        );
+        output.textures_delta.clear();
+        texts = output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                _ => None,
+            })
+            .collect();
+    }
+    (texts, bottom)
+}
+
+#[test]
+fn field_hint_fits_under_the_plot() {
+    for (width, height) in [(1900., 820.), (1264., 530.), (700., 420.)] {
+        let mut app = DawApp::new();
+        let (texts, bottom) = drawn(width, height, |ui| {
+            app.sound_field(ui, 0., &mut Default::default());
+        });
+        assert!(texts.iter().any(|t| t == super::field::FIELD_HINT));
+        assert!(bottom <= height + 0.5, "{width}x{height}: drew to {bottom}");
+    }
+}
+
+#[test]
+fn cue_pads_never_cut_the_section_state_and_the_hint_keeps_its_keys() {
+    let mut app = DawApp::new();
+    app.project.markers.clear();
+    for (bar, name) in [
+        (0, "A very long opening section"),
+        (15, "Chorus"),
+        (31, "Out"),
+    ] {
+        let id = app.project.add_marker(bar * 3840);
+        app.project.rename_marker(id, name);
+    }
+    let sections = app.project.sections();
+    let _engine = attach_engine(&mut app);
+    app.project.transport.loop_region.enabled = false;
+    app.live_views.pending = Some(super::Cue {
+        marker: sections[1].marker_id,
+        start: sections[1].start_tick,
+        end: sections[1].end_tick,
+        token: 1,
+    });
+    // The docked bar, then Perform's large pads.
+    for height in [114., 200.] {
+        for width in [1580., 940.] {
+            let (texts, _) = drawn(width, height, |ui| app.cue_desk(ui));
+            for state in ["NOW · ", "NEXT · "] {
+                let pad = texts
+                    .iter()
+                    .find(|t| t.contains(&format!("\n{state}")))
+                    .unwrap_or_else(|| panic!("no {state:?} pad in {texts:?}"));
+                let line = pad.lines().nth(1).unwrap();
+                assert!(!line.contains('…'), "{width}x{height}: {pad:?}");
+            }
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t.ends_with("1–9 with the pointer here")),
+                "{width}x{height}: {texts:?}"
+            );
+        }
+    }
+}
