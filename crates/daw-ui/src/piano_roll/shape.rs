@@ -255,15 +255,14 @@ impl PianoRollView {
         let ms_per_tick =
             60_000.0 / (tempo.bpm_at_tick(clip.start_tick) * f64::from(daw_core::PPQ));
         let ms = |ticks: f32| format!("{:.0} ms", f64::from(ticks.abs()) * ms_per_tick);
-        let bar_width = if ui.available_width() < 1_150.0 {
-            40.0
-        } else {
-            72.0
-        };
+        let narrow = ui.available_width() < 1_150.0;
+        let (bar_width, value_width) = if narrow { (40.0, 34.0) } else { (72.0, 44.0) };
         let mut close = false;
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.0;
-            let scope = if shape.ids.is_empty() {
+            ui.spacing_mut().item_spacing.x = if narrow { 4.0 } else { 5.0 };
+            let scope = if narrow {
+                "Shape".to_owned()
+            } else if shape.ids.is_empty() {
                 "Shape clip".to_owned()
             } else {
                 format!("Shape {}", clipboard::count_label(shape.ids.len(), "note"))
@@ -278,7 +277,7 @@ impl PianoRollView {
                               tip: &str| {
                 // Kept together, so a wrapped row never splits a control.
                 ui.horizontal(|ui| {
-                    ui.weak(name);
+                    ui.weak(if narrow { name.trim_end_matches(" step") } else { name });
                     let bar = if *range.start() < 0.0 {
                         theme::Slider::bipolar(value, range)
                     } else {
@@ -289,7 +288,7 @@ impl PianoRollView {
                         .on_hover_text(tip);
                     crate::track_slider_undo(&r, &mut out.gesture_active, &mut out.discrete_edited);
                     ui.add_sized(
-                        [42.0, 16.0],
+                        [value_width, 16.0],
                         egui::Label::new(
                             egui::RichText::new(shown(*value))
                                 .size(12.0)
