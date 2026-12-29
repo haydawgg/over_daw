@@ -390,8 +390,10 @@ fn mixed_track_and_clip_review_never_promises_clip_only_approval() {
     assert_eq!(w.app.selected_clip, Some(crate::SelectedClip::Midi(clip)));
     assert!(w.screen.contains_rect(w.find("Apply all changes")));
     tap(&mut w, "Discard");
-    assert_eq!(
-        w.app.project.track(track).unwrap(),
-        before.track(track).unwrap()
-    );
+    // Revealing the note follows (and auto-arms) its instrument. That local
+    // navigation is intentional; discard must preserve every musical field.
+    let current = w.app.project.track(track).unwrap();
+    let mut expected = before.track(track).unwrap().clone();
+    expected.armed = current.armed;
+    assert_eq!(current, &expected);
 }

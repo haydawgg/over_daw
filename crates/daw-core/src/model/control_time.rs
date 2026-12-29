@@ -292,14 +292,10 @@ fn owned_pressure<'a>(
         .collect()
 }
 
-/// Move key pressure belonging unambiguously to accepted quantized notes,
+/// Move key pressure belonging unambiguously to accepted note starts,
 /// resolving ownership against the immutable original note gates before any
 /// note moves.
-pub(super) fn move_quantized_pressure(
-    clip: &mut Clip,
-    accepted: &[(usize, u64)],
-    track_channel: u8,
-) {
+pub(super) fn move_start_pressure(clip: &mut Clip, accepted: &[(usize, u64)], track_channel: u8) {
     let moved: Vec<MovedNote> = accepted
         .iter()
         .map(|&(index, _)| MovedNote {
