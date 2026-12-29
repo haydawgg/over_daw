@@ -19,7 +19,10 @@ Save the song to keep your mix edits. Selecting a dot follows the same record-ar
 On wide screens choose **Perform** for larger section pads above the arrangement.
 **Previous section** and **Next section** step from the queued section or playhead,
 skipping starts outside an active loop. The progress bar follows the current section.
-Choose **Arrange** to close the desk and return to the split editor.
+If the pads span several pages, **Earlier pads** and **More pads** let you
+browse without moving the playhead. The page follows the next queued section.
+Choose **Arrange** or close Perform with **×** to restore the previous
+**Tracks**, **Split** or **Editor** layout.
 
 With the pointer over the Cue Desk and playback stopped, press **2** to stage Climb, then **Space** to play. The 1–9 keys pick sections only while the pointer is over the panel; elsewhere they keep their usual jobs. While playing, select Rush: it is marked **NEXT** until the audio thread launches it at the next reachable bar line. A later selection replaces it; the same selection again or **Cancel cue** clears it. The downbeat is calculated in the song’s meter and tempo map, not with a UI timer. The dial shows beat position and up to four source-track rings of MIDI onsets or audio-clip occupancy in the current bar; they describe the written score, not measured loudness.
 
