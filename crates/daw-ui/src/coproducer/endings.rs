@@ -169,6 +169,7 @@ impl DawApp {
             self.keep_original();
             return Err(reason);
         }
+        self.coproducer.review_local_preview();
         Ok(())
     }
 

@@ -420,10 +420,16 @@ impl PianoRollView {
         }
 
         if self.review.clip == Some((track_id, clip_id)) {
-            for (notes, color, ghost) in [
-                (&self.review.removed, role::DANGER, false),
-                (&self.review.changed, role::SOLO, false),
-                (&self.review.proposed, role::ONLINE, true),
+            #[derive(Clone, Copy)]
+            enum Mark {
+                Removed,
+                Changed,
+                Proposed,
+            }
+            for (notes, color, mark) in [
+                (&self.review.removed, role::DANGER, Mark::Removed),
+                (&self.review.changed, role::SOLO, Mark::Changed),
+                (&self.review.proposed, role::ONLINE, Mark::Proposed),
             ] {
                 for note in notes {
                     if self.row_of_pitch(note.pitch).is_none() {
@@ -439,18 +445,56 @@ impl PianoRollView {
                     if !vis.intersects(rect) {
                         continue;
                     }
-                    if self.pitch_view_mode == PitchViewMode::DrumKit {
+                    let drum = self.pitch_view_mode == PitchViewMode::DrumKit;
+                    let ghost = matches!(mark, Mark::Proposed);
+                    if drum {
                         painter.add(egui::Shape::convex_polygon(
                             drum_diamond(rect, self.row_height),
                             theme::alpha(color, if ghost { 130 } else { 40 }),
                             egui::Stroke::new(2., color),
                         ));
-                        continue;
+                    } else {
+                        if ghost {
+                            painter.rect_filled(rect, 2., theme::alpha(color, 75));
+                        }
+                        painter.rect_stroke(rect, 2., (2., color), egui::StrokeKind::Inside);
                     }
-                    if ghost {
-                        painter.rect_filled(rect, 2., theme::alpha(color, 75));
+                    // Shape cues survive monochrome displays and small drum diamonds.
+                    match mark {
+                        Mark::Removed => {
+                            let center = if drum {
+                                rect.left_center()
+                            } else {
+                                rect.center()
+                            };
+                            let cross = egui::Rect::from_center_size(center, egui::Vec2::splat(9.));
+                            painter
+                                .line_segment([cross.min, cross.max], (2., theme::palette::TEXT));
+                            painter.line_segment(
+                                [cross.left_bottom(), cross.right_top()],
+                                (2., theme::palette::TEXT),
+                            );
+                        }
+                        Mark::Changed if drum => {
+                            let mut outline = drum_diamond(rect, self.row_height);
+                            for p in &mut outline {
+                                *p = rect.left_center() + (*p - rect.left_center()) * 0.5;
+                            }
+                            painter.add(egui::Shape::closed_line(
+                                outline,
+                                (1., theme::palette::TEXT),
+                            ));
+                        }
+                        Mark::Changed => {
+                            painter.rect_stroke(
+                                rect.expand(1.),
+                                2.,
+                                (1., theme::palette::TEXT),
+                                egui::StrokeKind::Outside,
+                            );
+                        }
+                        Mark::Proposed => {}
                     }
-                    painter.rect_stroke(rect, 2., (2., color), egui::StrokeKind::Inside);
                 }
             }
         }

@@ -320,7 +320,6 @@ impl DawApp {
             }
         };
         self.compare_local(ctx, render, kind, label, range, batches.iter())?;
-        self.coproducer.panel_open = true;
         Ok(())
     }
 }

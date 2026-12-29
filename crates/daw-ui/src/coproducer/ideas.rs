@@ -379,7 +379,7 @@ impl DawApp {
             let _ = discard_preview(&mut DawAppMcpAdapter { app: self, ui_time }, id);
             return Err(error);
         }
-        self.coproducer.panel_open = true;
+        self.coproducer.review_local_preview();
         Ok(())
     }
 }

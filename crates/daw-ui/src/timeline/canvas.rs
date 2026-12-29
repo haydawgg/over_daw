@@ -620,8 +620,8 @@ impl TimelineView {
                 if self.review_clips.contains(&(track_id, clip.id)) {
                     lp.hline(
                         header_rect.x_range(),
-                        header_rect.bottom() - 1.,
-                        (2., theme::role::SOLO),
+                        header_rect.bottom() - 2.,
+                        (4., theme::role::SOLO),
                     );
                 }
                 if self
@@ -760,8 +760,8 @@ impl TimelineView {
                 if self.review_clips.contains(&(track_id, ac.id)) {
                     lp.hline(
                         header_rect.x_range(),
-                        header_rect.bottom() - 1.,
-                        (2., theme::role::SOLO),
+                        header_rect.bottom() - 2.,
+                        (4., theme::role::SOLO),
                     );
                 }
                 if self

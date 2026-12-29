@@ -55,7 +55,7 @@ enum ProducerTab {
 
 pub(crate) struct CoProducerState {
     tab: ProducerTab,
-    shown_preview: Option<String>,
+    had_preview: bool,
     journal: journal::View,
     endings: endings::Endings,
     trial: Option<endings::Trial>,
@@ -100,9 +100,13 @@ impl CoProducerState {
     pub(crate) fn toggle_panel(&mut self) {
         self.panel_open = !self.visible();
         self.ideas_open = false;
-        if self.panel_open && self.preview.is_some() {
-            self.tab = ProducerTab::Review;
-        }
+    }
+    // The shared audition pipeline also runs for background MCP requests.
+    // Only a successful local action should move the user's tab.
+    fn review_local_preview(&mut self) {
+        self.panel_open = true;
+        self.ideas_open = false;
+        self.tab = ProducerTab::Review;
     }
 
     pub(crate) fn capture_arrangement(&mut self, scenario: crate::capture::Scenario) {
@@ -116,7 +120,7 @@ impl CoProducerState {
     pub(crate) fn from_settings(settings: &crate::app_settings::AppSettings) -> Self {
         Self {
             tab: Default::default(),
-            shown_preview: None,
+            had_preview: false,
             journal: Default::default(),
             endings: Default::default(),
             trial: None,
@@ -527,18 +531,12 @@ impl DawApp {
         if !producer.visible() {
             return;
         }
-        let id = producer.preview.as_ref().map(|p| p.id());
         if producer.ideas_open && !producer.panel_open {
             producer.tab = Ideas;
-        } else if id.is_some() && id != producer.shown_preview.as_deref() {
-            producer.tab = Review;
-            producer.ideas_open = false;
-        } else if id.is_none() && producer.tab == Review && producer.shown_preview.is_some() {
+        } else if producer.preview.is_none() && producer.tab == Review && producer.had_preview {
             producer.tab = Ideas;
         }
-        if producer.shown_preview.as_deref() != id {
-            producer.shown_preview = id.map(str::to_owned);
-        }
+        producer.had_preview = producer.preview.is_some();
         ui.horizontal(|ui| {
             ui.label(theme::heading("Co-Producer"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1451,8 +1449,10 @@ mod tests {
     }
 
     #[test]
-    fn http_preview_opens_review_panel_and_desktop_accepts_the_shown_batch_once() {
+    fn http_preview_signals_review_without_stealing_history_and_applies_once() {
         let mut app = DawApp::new();
+        app.coproducer.panel_open = true;
+        app.coproducer.tab = ProducerTab::History;
         app.coproducer.enabled = true;
         app.coproducer.read_only = false;
         let ctx = egui::Context::default();
@@ -1473,9 +1473,20 @@ mod tests {
         let preview = app.coproducer.preview.as_ref().unwrap();
         assert_eq!(preview.skipped().len(), 1);
         let id = preview.id().to_owned();
-        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            app.draw_coproducer_window(ui.ctx())
-        });
+        ctx.enable_accesskit();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| app.draw_producer(ui));
+        assert_eq!(app.coproducer.tab, ProducerTab::History);
+        assert!(
+            output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Review •")
+                    || node.value() == Some("Review •"))
+        );
         output.textures_delta.clear();
         assert_eq!(app.project, initial);
         let mut adapter = DawAppMcpAdapter {

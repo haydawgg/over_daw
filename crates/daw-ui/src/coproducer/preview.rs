@@ -159,13 +159,53 @@ impl DawApp {
                 .map(|n| n.start_tick)
                 .min();
             let mut jump = None;
-            if let Some((track, clip, name)) = &target
-                && ui
+            if let Some((track, clip, name)) = &target {
+                let viewing = self
+                    .selected_track_id
+                    .zip(self.selected_clip)
+                    .filter(|selected| *selected != (*track, *clip))
+                    .and_then(|(t, c)| {
+                        let clip_name = match c {
+                            crate::SelectedClip::Midi(id) => &self.project.clip(t, id)?.name,
+                            crate::SelectedClip::Audio(id) => &self.project.audio_clip(t, id)?.name,
+                        };
+                        let track_name = &self.project.track(t)?.name;
+                        Some(if clip_name.is_empty() {
+                            track_name
+                        } else {
+                            clip_name
+                        })
+                    });
+                if let Some(viewing) = viewing {
+                    let banner = format!("Staged for {name} · viewing {viewing}");
+                    egui::Frame::new()
+                        .fill(theme::alpha(theme::role::SOLO, 24))
+                        .inner_margin(4.)
+                        .corner_radius(4.)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&banner)
+                                        .strong()
+                                        .color(theme::role::SOLO),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(&banner);
+                        });
+                } else if ui
                     .add(egui::Button::new(name).truncate())
                     .on_hover_text(format!("Show {name}"))
                     .clicked()
-            {
-                jump = Some((*track, *clip));
+                {
+                    jump = Some((*track, *clip));
+                }
+                if viewing.is_some()
+                    && first.is_none()
+                    && ui.small_button("Show staged clip").clicked()
+                {
+                    jump = Some((*track, *clip));
+                }
             }
             let note = marks.clip.zip(first);
             if let Some(((track, clip), _)) = note

@@ -199,6 +199,12 @@ fn review_keeps_the_target_when_another_clip_is_selected() {
     w.app.selected_clip = Some(crate::SelectedClip::Midi(rim.clips[0].id));
     w.settle();
     let apply = w.find("Apply to Kick · Wake");
+    let mismatch = w
+        .nodes
+        .iter()
+        .find(|n| n.0.starts_with("Staged for Kick · Wake · viewing Rim"))
+        .unwrap();
+    assert!(mismatch.2.bottom() <= w.find("Show first note change").top());
     assert!(w.screen.contains_rect(apply));
     let title = w.nodes.iter().find(|n| n.0 == "Lift the pickup").unwrap().2;
     assert!(title.top() < w.find("Show first note change").top());
@@ -209,5 +215,6 @@ fn review_keeps_the_target_when_another_clip_is_selected() {
     assert_eq!(w.app.selected_track_id, Some(43));
     assert_eq!(w.app.selected_clip, Some(crate::SelectedClip::Midi(44)));
     assert_eq!(w.app.edits.undo_len(), undo);
+    assert!(!w.nodes.iter().any(|n| n.0.starts_with("Staged for ")));
     assert!(w.nodes.iter().any(|n| n.0 == "Apply to Kick · Wake"));
 }
