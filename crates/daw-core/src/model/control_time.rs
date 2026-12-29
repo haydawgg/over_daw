@@ -285,6 +285,175 @@ fn sort(clip: &mut Clip) {
     clip.control_events.sort_by_key(|p| p.dispatch_key());
 }
 
+/// Known channel-wide state which must survive a destructive ripple cut.
+/// Unlike a trim of one clip, a deleted section can contain an entire setup
+/// clip, and the next ordinary clip can depend on its latched state. Return a
+/// small, explicit setup sequence for the new join, before authored events
+/// at that boundary. This is not a replay of arbitrary MIDI commands.
+pub(super) fn ripple_cut_setup(
+    track: &Track,
+    start: u64,
+    end: u64,
+    work: &mut usize,
+) -> Vec<MidiControlPoint> {
+    use super::clip::bank_prefix;
+    use std::collections::BTreeSet;
+    let channel = |p: &MidiControlPoint| p.channel.unwrap_or(track.midi_output_channel);
+    let key = |p: &MidiControlPoint| (channel(p), p.kind.order_key());
+    let safe_expression = |kind| {
+        matches!(
+            kind,
+            MidiControlKind::PitchBend
+                | MidiControlKind::ChannelPressure
+                | MidiControlKind::ControlChange(1 | 7 | 10 | 11 | 64 | 66 | 67 | 74)
+        )
+    };
+    // A freeze wholly before/after the cut remains the playback source;
+    // don't spend the active MIDI scan budget on it. A straddled freeze is
+    // later invalidated by delete_time, so its source state may need care.
+    if track
+        .frozen
+        .as_ref()
+        .is_some_and(|c| c.end_tick() <= start || c.start_tick >= end)
+    {
+        return Vec::new();
+    }
+    // No surviving MIDI performance means there is no reason to create a
+    // new timeline item. Muted clips cannot establish the sounding state.
+    if !track
+        .clips
+        .iter()
+        .filter(|c| !c.muted && c.start_tick.saturating_add(c.length_ticks) > end)
+        .any(|c| {
+            c.note_occurrences_in(end.saturating_sub(c.start_tick), c.length_ticks)
+                .next()
+                .is_some()
+        })
+    {
+        return Vec::new();
+    }
+    // Match the compiler's stable same-tick order, including bank messages
+    // from different clips and explicit/track-following channel spellings.
+    // A safe-mode over-budget project can still delete time; don't infer
+    // state from a knowingly incomplete scan. Valid playback schedules
+    // are bounded by the shared project control-event budget.
+    let mut history = Vec::new();
+    for c in track
+        .clips
+        .iter()
+        .filter(|c| !c.muted && c.start_tick <= end)
+    {
+        if !c
+            .control_events
+            .iter()
+            .any(|p| p.kind.is_bank_program() || safe_expression(p.kind))
+        {
+            continue;
+        }
+        for (p, local) in c.iter_control_occurrences() {
+            let Some(remaining) = work.checked_sub(1) else {
+                return Vec::new();
+            };
+            *work = remaining;
+            let tick = c.start_tick.saturating_add(local);
+            if tick <= end && (p.kind.is_bank_program() || safe_expression(p.kind)) {
+                history.push(MidiControlPoint { tick, ..*p });
+            }
+        }
+    }
+    if !history.iter().any(|p| (start..end).contains(&p.tick)) {
+        return Vec::new();
+    }
+    history.sort_by_key(|p| p.dispatch_key());
+    let left = history.partition_point(|p| p.tick < start);
+    let resume = history.partition_point(|p| p.tick < end);
+    let before = &history[..left];
+    let at_end = &history[..resume];
+    let authored: Vec<_> = history[resume..]
+        .iter()
+        .map(|p| MidiControlPoint { tick: 0, ..*p })
+        .collect();
+    let authored_keys: BTreeSet<_> = authored.iter().map(key).collect();
+    let mut setup = Vec::new();
+
+    // A deleted program change may have selected a bank, then a later
+    // selector may have prepared a different pending bank. Restore the
+    // selected bank/PC/pending protocol in that precise order. A pending-
+    // only change doesn't warrant replaying the sounding program.
+    let affected_banks: BTreeSet<_> = history[left..resume]
+        .iter()
+        .filter(|p| p.kind.is_bank_program())
+        .map(channel)
+        .collect();
+    if !affected_banks.is_empty() {
+        let previous = bank_prefix(before, &[], track.midi_output_channel);
+        let desired = bank_prefix(at_end, &[], track.midi_output_channel);
+        let edge = bank_prefix(at_end, &authored, track.midi_output_channel);
+        for ch in affected_banks {
+            let state = |points: &[MidiControlPoint]| {
+                points
+                    .iter()
+                    .filter(|p| channel(p) == ch)
+                    .map(|p| (p.kind, p.value))
+                    .collect::<Vec<_>>()
+            };
+            let selected = |points: &[(MidiControlKind, i16)]| {
+                points
+                    .iter()
+                    .position(|p| p.0 == MidiControlKind::ProgramChange)
+                    .map(|i| points[..=i].to_vec())
+                    .unwrap_or_default()
+            };
+            let old = state(&previous);
+            let new = state(&desired);
+            if old == new {
+                continue;
+            }
+            if selected(&old) != selected(&new) {
+                // `bank_prefix` omits the old PC if the surviving boundary
+                // has one of its own; that PC will latch the restored bank.
+                setup.extend(edge.iter().filter(|p| channel(p) == ch).copied());
+            } else {
+                for kind in [
+                    MidiControlKind::ControlChange(0),
+                    MidiControlKind::ControlChange(32),
+                ] {
+                    if let Some(p) = desired
+                        .iter()
+                        .rev()
+                        .find(|p| channel(p) == ch && p.kind == kind)
+                        && old.iter().rev().find(|x| x.0 == kind).map(|x| x.1) != Some(p.value)
+                    {
+                        setup.push(*p);
+                    }
+                }
+            }
+        }
+    }
+    let previous: BTreeMap<_, _> = before
+        .iter()
+        .filter(|p| safe_expression(p.kind))
+        .map(|p| (key(p), p.value))
+        .collect();
+    let removed: BTreeMap<_, _> = history[left..resume]
+        .iter()
+        .filter(|p| safe_expression(p.kind))
+        .map(|p| (key(p), *p))
+        .collect();
+    for (k, p) in removed {
+        // In particular, a removed explicit neutral bend/pedal release
+        // matters just as much as a non-neutral expression value.
+        if !authored_keys.contains(&k) && previous.get(&k).copied() != Some(p.value) {
+            setup.push(p);
+        }
+    }
+    for p in &mut setup {
+        p.tick = 0;
+    }
+    setup.sort_by_key(|p| p.dispatch_key());
+    setup
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

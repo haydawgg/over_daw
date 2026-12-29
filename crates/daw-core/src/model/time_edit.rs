@@ -247,6 +247,19 @@ impl Project {
         let edges: Vec<u64> = before.into_iter().chain([end_tick]).collect();
         self.anchor_automation_for_edit(start_tick, end_tick, &edges, false);
         let removed = end_tick - start_tick;
+        // Snapshot active, authored MIDI state before discarding the span.
+        // A removed section may have been the only place that selected the
+        // next instrument or released an earlier pitch bend / pedal.
+        let mut state_work = MAX_COMPILED_CONTROL_EVENTS;
+        let setup: Vec<_> = self
+            .tracks
+            .iter()
+            .filter_map(|track| {
+                let points =
+                    control_time::ripple_cut_setup(track, start_tick, end_tick, &mut state_work);
+                (!points.is_empty()).then_some((track.id, points))
+            })
+            .collect();
         let tempo = self.tempo_map();
         // The tempo map after deletion, precomputed so shifted
         // fixed-tempo clips can be retimed from their old start to their
@@ -494,6 +507,27 @@ impl Project {
             }
         }
         self.next_id = next_id;
+        for (track_id, mut points) in setup {
+            // An explicit one-tick controller clip works even if the entire
+            // old setup clip was removed or the next note starts after a gap.
+            // Keep it first among surviving clips at this join so stable
+            // bank/PC ordering precedes their authored boundary events.
+            if let Some(id) = self.add_clip(track_id, "MIDI state at section cut", start_tick, 1) {
+                for point in &mut points {
+                    point.id = self.allocate_id();
+                }
+                let track = self.track_mut(track_id).expect("Setup track exists");
+                let mut clip = track.clips.pop().expect("New setup clip");
+                debug_assert_eq!(clip.id, id);
+                clip.control_events = points;
+                let insert = track
+                    .clips
+                    .iter()
+                    .position(|c| c.start_tick >= start_tick)
+                    .unwrap_or(track.clips.len());
+                track.clips.insert(insert, clip);
+            }
+        }
         self.master_volume_automation
             .points
             .retain(|p| !(start_tick..end_tick).contains(&p.tick));

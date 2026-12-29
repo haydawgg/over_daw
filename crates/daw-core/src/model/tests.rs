@@ -7446,3 +7446,130 @@ fn ambiguous_same_file_recording_diagnostics_are_not_invented() {
     assert!(c.takes[2].recording_gaps.is_empty());
     assert_eq!(c.takes[2].recording_errors, 0);
 }
+
+#[test]
+fn ripple_delete_carries_selected_program_and_pending_bank_into_surviving_music() {
+    use MidiControlKind::{ControlChange as C, ProgramChange as P};
+    let mut p = Project::demo_4bar();
+    let track = p.tracks[0].id;
+    p.track_mut(track).unwrap().clips.clear();
+    p.track_mut(track).unwrap().midi_output_channel = 2;
+    let clip = p.add_clip(track, "Whole phrase", 0, 4 * 960).unwrap();
+    for tick in [120, 1080, 2040, 3000] {
+        p.add_note(track, clip, 60, 85, tick, 300).unwrap();
+    }
+    for (tick, kind, value, channel) in [
+        (0, C(0), 0, None),
+        (0, P, 0, Some(2)),
+        (1080, C(0), 1, Some(2)),
+        (1080, P, 0, None),
+        (1440, C(0), 0, Some(2)),
+        (2880, P, 0, None),
+    ] {
+        p.add_control_point_with_channel(track, clip, kind, tick, value, channel)
+            .unwrap();
+    }
+    assert!(p.delete_time(960, 1920));
+    let seq = p.compile_sequence();
+    let restored: Vec<_> = seq
+        .control_events
+        .iter()
+        .filter(|e| e.track_id == track && e.tick == 960)
+        .map(|e| (e.kind, e.value, e.channel.unwrap_or(2)))
+        .collect();
+    assert_eq!(restored, vec![(C(0), 1, 2), (P, 0, 2), (C(0), 0, 2)]);
+    assert!(
+        seq.control_events
+            .iter()
+            .any(|e| e.track_id == track && e.tick == 1920 && e.kind == P)
+    );
+    assert_eq!(
+        p.track(track)
+            .unwrap()
+            .clips
+            .iter()
+            .flat_map(|c| &c.notes)
+            .count(),
+        3
+    );
+    let reloaded = Project::from_json(&p.to_json_pretty().unwrap()).unwrap();
+    assert_eq!(
+        reloaded.compile_sequence().control_events,
+        seq.control_events
+    );
+}
+
+#[test]
+fn ripple_delete_restores_neutral_from_a_wholly_removed_clip_without_replaying_triggers() {
+    use MidiControlKind::{ControlChange as C, PitchBend as B};
+    let mut p = Project::demo_4bar();
+    let track = p.tracks[0].id;
+    p.track_mut(track).unwrap().clips.clear();
+    p.track_mut(track).unwrap().midi_output_channel = 3;
+    let left = p.add_clip(track, "Bent", 0, 960).unwrap();
+    let removed = p.add_clip(track, "Reset bridge", 960, 960).unwrap();
+    let right = p.add_clip(track, "Centred", 1920, 960).unwrap();
+    for clip in [left, removed, right] {
+        p.add_note(track, clip, 69, 80, 120, 300).unwrap();
+    }
+    p.add_control_point(track, left, B, 0, 4096).unwrap();
+    p.add_control_point_with_channel(track, removed, B, 480, 0, Some(3))
+        .unwrap();
+    p.add_control_point(track, removed, C(1), 480, 42).unwrap();
+    p.add_control_point(track, removed, C(96), 481, 127)
+        .unwrap();
+    // The survivor's authored boundary overrides the removed modulation.
+    p.add_control_point_with_channel(track, right, C(1), 0, 17, Some(3))
+        .unwrap();
+    assert!(p.delete_time(960, 1920));
+    let seq = p.compile_sequence();
+    let at: Vec<_> = seq
+        .control_events
+        .iter()
+        .filter(|e| e.track_id == track && e.tick == 960)
+        .map(|e| (e.kind, e.value, e.channel.unwrap_or(3)))
+        .collect();
+    assert_eq!(at, vec![(C(1), 17, 3), (B, 0, 3)]);
+    assert!(p.clip(track, removed).is_none());
+    assert!(seq.control_events.iter().all(|e| e.kind != C(96)));
+    assert_eq!(
+        p.track(track)
+            .unwrap()
+            .clips
+            .iter()
+            .flat_map(|c| &c.notes)
+            .count(),
+        2
+    );
+    let reloaded = Project::from_json(&p.to_json_pretty().unwrap()).unwrap();
+    assert_eq!(
+        reloaded.compile_sequence().control_events,
+        seq.control_events
+    );
+}
+
+#[test]
+fn ripple_delete_pending_only_bank_change_precedes_authored_boundary_program() {
+    use MidiControlKind::{ControlChange as C, ProgramChange as P};
+    let mut p = Project::demo_4bar();
+    let t = p.tracks[0].id;
+    p.track_mut(t).unwrap().clips.clear();
+    let left = p.add_clip(t, "Old patch", 0, 960).unwrap();
+    let cut = p.add_clip(t, "Prepare", 960, 960).unwrap();
+    let right = p.add_clip(t, "Next patch", 1920, 960).unwrap();
+    p.add_note(t, left, 60, 80, 120, 300).unwrap();
+    p.add_note(t, right, 64, 80, 120, 300).unwrap();
+    p.add_control_point(t, left, C(0), 0, 0).unwrap();
+    p.add_control_point(t, left, P, 0, 7).unwrap();
+    p.add_control_point(t, cut, C(0), 480, 1).unwrap();
+    p.add_control_point(t, right, P, 0, 8).unwrap();
+    assert!(p.delete_time(960, 1920));
+    let at: Vec<_> = p
+        .compile_sequence()
+        .control_events
+        .iter()
+        .filter(|e| e.track_id == t && e.tick == 960)
+        .map(|e| (e.kind, e.value))
+        .collect();
+    assert_eq!(at, vec![(C(0), 1), (P, 8)]);
+}

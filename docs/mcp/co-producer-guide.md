@@ -333,6 +333,16 @@ that the music builds, and an intentional repeated chorus is not a defect.
    Listen across the transition, verify the locked idea, and get fresh approval.
    A finished song and a simpler two-section form can both be good outcomes.
 
+If `edit_arrangement` deletes a section with MIDI setup or expression changes,
+OverDAW may place a one-tick **MIDI state at section cut** clip at the surviving
+join. It explicitly restores known changed bank/program, pending bank or
+channel-wide expression state so the retained performance does not change
+patch or stay bent just because its setup/release was removed. Inspect it with
+`list_midi_expression`; do not delete it as leftover musical material unless
+the musician wants to change that state. This is active-playback state for the
+track, not a replay of arbitrary MIDI messages or a guarantee about alternate
+takes, third-party effect tails, or shared external MIDI receivers.
+
 **Musical goals.** On desktop, translate essential requests into the optional
 `intent` array on each dry-run batch. For a sparser hook on track 1 and a new
 drum rhythm on track 86, include
