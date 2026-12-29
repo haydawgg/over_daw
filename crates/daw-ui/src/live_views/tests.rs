@@ -365,6 +365,8 @@ fn field_overlaps_cycle_at_true_coordinates_and_drag_the_selected_source() {
         peak: 0.,
         vca: false,
         under_vca: None,
+        width: 1.,
+        sounds: true,
     };
     let plot = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 400.));
     let lone = super::field::dot_positions(plot, &[source(9, -0.8)])[0];
@@ -485,4 +487,64 @@ fn cue_pads_never_cut_the_section_state_and_the_hint_keeps_its_keys() {
             );
         }
     }
+}
+
+#[test]
+fn field_width_is_one_undo_step_and_reaches_the_engine() {
+    let mut app = DawApp::new();
+    let id = app.project.tracks[0].id;
+    let before = app.project.clone();
+    app.edits.begin_frame(Some(before.clone()));
+    app.set_field_width(id, 1.4);
+    app.commit_frame_edits(true, false);
+    app.set_field_width(id, 9.);
+    app.commit_frame_edits(true, false);
+    app.commit_frame_edits(false, false);
+    assert_eq!(app.project.track(id).unwrap().stereo_width, 2.);
+    assert_eq!(app.edits.undo_len(), 1);
+    app.perform_undo(0.);
+    assert_eq!(app.project, before);
+}
+
+#[test]
+fn hovering_solos_in_the_engine_only_and_always_lets_go() {
+    let mut app = DawApp::new();
+    let first = app.project.tracks[0].id;
+    let second = app.project.add_track("Other").unwrap();
+    let project = app.project.clone();
+    let mut engine = attach_engine(&mut app);
+    let peak = |app: &mut DawApp, engine: &mut daw_engine::AudioEngine| {
+        app.send_command(Command::NoteOn {
+            track_id: first,
+            pitch: 60,
+            velocity: 120,
+        });
+        let mut out = vec![0.; 9_600];
+        for _ in 0..4 {
+            engine.render_interleaved_f32(&mut out, 2);
+        }
+        out.iter().fold(0_f32, |a, b| a.max(b.abs()))
+    };
+    assert!(peak(&mut app, &mut engine) > 0.01);
+    app.live_views.solo_on_hover = true;
+    let frame = |app: &mut DawApp, hovered, now| {
+        app.live_views.hovered = hovered;
+        app.live_views.field_drawn = hovered.is_some();
+        app.sync_sound_field(now);
+        app.live_views.hover_soloed
+    };
+    assert_eq!(
+        frame(&mut app, Some((second, 1.)), 1.05),
+        None,
+        "passing over"
+    );
+    assert_eq!(frame(&mut app, Some((second, 1.)), 1.2), Some(second));
+    assert!(
+        peak(&mut app, &mut engine) < 1e-3,
+        "the first track is silent"
+    );
+    assert_eq!(app.project, project, "no solo button changed");
+    // The Mixer tab closed under the pointer.
+    assert_eq!(frame(&mut app, None, 1.3), None);
+    assert!(peak(&mut app, &mut engine) > 0.01);
 }

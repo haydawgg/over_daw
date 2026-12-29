@@ -84,6 +84,8 @@ pub(crate) enum Scenario {
     /// the strip below, and the library's instruments (one starred, one
     /// recent) docked beside it; the inspector's Instrument tab links there.
     DevicesUnder,
+    /// Sound Field with the demo playing, its tracks spread out.
+    FieldClash,
 }
 
 pub(crate) struct Capture {
@@ -135,6 +137,7 @@ impl Capture {
             Ok("tuner") => Scenario::Tuner,
             Ok("vocal-take") => Scenario::VocalTake,
             Ok("devices-under") => Scenario::DevicesUnder,
+            Ok("field-clash") => Scenario::FieldClash,
             _ => Scenario::Demo,
         };
         Some(Self {
@@ -201,7 +204,10 @@ impl Capture {
             Scenario::Recording => 150,
             Scenario::Recorded => 190,
             Scenario::Stretch | Scenario::VocalTake => 90,
-            Scenario::Spectrum | Scenario::ExpandedEq | Scenario::Tuner => 120,
+            Scenario::Spectrum | Scenario::ExpandedEq | Scenario::Tuner | Scenario::SoundField => {
+                120
+            }
+            Scenario::FieldClash => 200,
             _ => 30,
         };
         if !self.requested && self.frames >= settle {
@@ -285,7 +291,11 @@ impl DawApp {
                     self.coproducer.arrangement_open = true;
                 }
                 Scenario::ClipIdeas => self.coproducer.ideas_open = true,
-                Scenario::SoundField => self.open_live_view(crate::live_views::View::Field),
+                Scenario::SoundField => {
+                    self.open_live_view(crate::live_views::View::Field);
+                    // Clashes only show in what is playing.
+                    self.toggle_play_or_finish_recording(0.0);
+                }
                 Scenario::CueDesk | Scenario::Perform => {
                     self.open_live_view(crate::live_views::View::Desk);
                     if scenario == Scenario::Perform {
@@ -650,6 +660,16 @@ impl DawApp {
                 self.samples.tab = crate::sample_browser::BrowserTab::Instruments;
                 self.samples.favorite_plugins = vec![daw_plugins::DRUMS_ID.to_owned()];
                 self.samples.recent_plugins = vec!["org.overdaw.fm-keys".to_owned()];
+            }
+            Scenario::FieldClash => {
+                let places = [(-0.5, 0.6), (0.0, 0.9), (0.25, 1.1)];
+                for (track, (pan, volume)) in self.project.tracks.iter_mut().zip(places) {
+                    track.pan = pan;
+                    track.volume = volume;
+                }
+                self.sync_project_to_engine(false, None);
+                self.open_live_view(crate::live_views::View::Field);
+                self.toggle_play_or_finish_recording(0.0);
             }
             Scenario::Empty | Scenario::Start | Scenario::Demo => {}
         }
