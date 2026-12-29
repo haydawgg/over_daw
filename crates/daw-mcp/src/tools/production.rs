@@ -215,7 +215,11 @@ pub(super) fn clips(
         "trim_start" => {
             let at = position(p, a, "position")?;
             if audio {
-                out = p.trim_audio_clip_start(t, id, at).ok_or("Invalid trim")?;
+                out = p.trim_audio_clip_start(t, id, at).ok_or(if at < start {
+                    "Cannot extend this clip: check the loop limit and that every take has enough earlier source audio"
+                } else {
+                    "Invalid trim"
+                })?;
             } else if !p.trim_clip_left(t, id, at) {
                 return Err("Invalid trim".into());
             }

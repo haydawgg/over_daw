@@ -846,3 +846,80 @@ fn repitched_audio_edit_keeps_the_original_audio_at_the_cut() {
         }
     }
 }
+
+#[test]
+fn splitting_warped_print_at_pin_keeps_its_audible_timing_through_a_tempo_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wav = tmp.path().join("Printed phrase.wav");
+    let sr = 8000;
+    let phrase: Vec<_> = (0..4 * sr)
+        .map(|i| {
+            let t = f64::from(i) / f64::from(sr);
+            (0.3 * (std::f64::consts::TAU * (155. * t + 33. * t * t)).sin()) as f32
+        })
+        .collect();
+    write_test_stereo_wav(&wav, sr, &phrase, &phrase);
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    h.project.transport.bpm = 120.;
+    h.project.tempo_points = vec![daw_core::TempoPoint {
+        tick: 1920,
+        bpm: 60.,
+    }];
+    let t = h.project.add_track("Phrase print").unwrap();
+    let id = h
+        .project
+        .add_audio_clip(t, "Pinned performance", wav.to_string_lossy(), 0, 5760)
+        .unwrap();
+    let clip = h.project.audio_clip_mut(t, id).unwrap();
+    clip.stretch_mode = daw_core::StretchMode::Repitch;
+    clip.source_window_secs = Some(4.);
+    clip.warp_markers = vec![daw_core::WarpMarker {
+        offset_ticks: 3840,
+        source_secs: 3.,
+    }];
+    let original = h.project.clone();
+    let render = |h: &mut TestHost, name: &str| {
+        let out = tmp.path().join(name);
+        call(
+            h,
+            "bounce_and_analyze",
+            json!({"output_path":out,"format":"float32","sample_rate":48000,
+            "range":"song","tail_secs":0,"analyze_tracks":false}),
+        )
+        .unwrap();
+        daw_engine::decode_audio_file(&out)
+            .unwrap()
+            .left_slice()
+            .to_vec()
+    };
+    let before = render(&mut h, "before.wav");
+    let preview = call(
+        &mut h,
+        "batch",
+        json!({"dry_run":true,"actions":[{"tool":"edit_audio_clips",
+        "args":{"operation":"split","track":t,"clip_id":id,"position":"3840t"}}]}),
+    )
+    .unwrap();
+    assert_eq!(h.project, original);
+    call(
+        &mut h,
+        "apply_preview",
+        json!({"preview_id":preview["preview_id"]}),
+    )
+    .unwrap();
+    let after = render(&mut h, "after.wav");
+    // Compare both sides of the tempo boundary, without testing the intentional
+    // edge taper at the split (frame 144,000).
+    assert!(before[1000..142000].iter().any(|s| s.abs() > 0.05));
+    assert_eq!(before.len(), after.len());
+    assert!(
+        before[1000..142000]
+            .iter()
+            .zip(&after[1000..142000])
+            .all(|(a, b)| (a - b).abs() < 2e-5),
+        "split changed audio inside the retained phrase"
+    );
+    call(&mut h, "undo", json!({})).unwrap();
+    assert_eq!(h.project, original);
+}

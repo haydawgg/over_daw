@@ -57,6 +57,8 @@ SERVE OPTIONS
   --samples DIR           Sample folder for search_samples (repeatable)
   --log FILE              One JSON line per tool call
   --session FILE          Session summary, rewritten after every call
+                          Keep both output files separate from each other,
+                          the project and the source song.
 ";
 
 /// Parsed `--name value` options, switches and positional arguments.
@@ -345,6 +347,10 @@ fn cmd_serve(argv: &[String]) -> Result<(), String> {
     let path = PathBuf::from(a.get("project").ok_or("serve needs --project FILE")?);
     let log_path = a.get("log").map(PathBuf::from);
     let session_path = a.get("session").map(PathBuf::from);
+    let start = a.get("start");
+    let source = start
+        .filter(|s| !matches!(*s, "empty" | "demo"))
+        .map(Path::new);
     for (flag, out) in [("--log", &log_path), ("--session", &session_path)] {
         if let Some(out) = out
             && paths_overlap(&path, out)
@@ -353,6 +359,17 @@ fn cmd_serve(argv: &[String]) -> Result<(), String> {
                 "{flag} ({}) must not point to the same file as --project ({})",
                 out.display(),
                 path.display()
+            ));
+        }
+        // A new destination leaves the input song separate from the host's
+        // writable project. Protect it before creating even the working copy.
+        if let (Some(out), Some(source)) = (out, source)
+            && paths_overlap(source, out)
+        {
+            return Err(format!(
+                "{flag} ({}) must not point to the same file as --start ({})",
+                out.display(),
+                source.display()
             ));
         }
     }
@@ -391,7 +408,7 @@ fn cmd_serve(argv: &[String]) -> Result<(), String> {
     // mistaken for the starting edit's baseline.
     let initial_write_guard = daw_save::save::lock_project_write(&canonical)
         .map_err(|e| format!("Cannot lock project for opening: {e}"))?;
-    let project = open_session(&canonical, a.get("start"))?;
+    let project = open_session(&canonical, start)?;
     // Bounces stay in the run folder beside the project, whatever path the
     // model asks for.
     let bounce_dir = match canonical.parent() {

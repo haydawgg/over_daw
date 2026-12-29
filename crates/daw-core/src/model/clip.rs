@@ -1246,7 +1246,15 @@ impl AudioClip {
                 let natural =
                     tempo.tick_to_seconds(self.end_tick()) - tempo.tick_to_seconds(self.start_tick);
                 let retained = self.source_window_secs.unwrap_or(natural);
-                if (retained - natural).abs() <= 1e-6 * natural.max(1.0) {
+                // Warp spans interpolate in ticks; matching the endpoints also
+                // matches the interior only at a constant tempo. At a tempo
+                // step natural playback would move the accents within the slice.
+                if (retained - natural).abs() <= 1e-6 * natural.max(1.0)
+                    && tempo
+                        .change_ticks_between(self.start_tick, self.end_tick())
+                        .next()
+                        .is_none()
+                {
                     self.source_window_secs = None;
                     return;
                 }
