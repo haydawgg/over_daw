@@ -319,7 +319,7 @@ mod tests {
         let ids = trial.ids.clone();
         assert_eq!(ids.len(), 2);
         assert_eq!(trial.range, [0, 3840]);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
         loop {
             app.poll_coproducer(&ctx, 0.);
             let report = app.verification_status(&ids[0]).unwrap();

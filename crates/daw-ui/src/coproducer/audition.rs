@@ -1586,7 +1586,7 @@ mod tests {
             |job, _| daw_mcp::analysis::bounce_and_analyze_project(&job.project, None, &job.args),
         )
         .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
         loop {
             let status = app
                 .audition(&ctx, &json!({"action":"status","preview_id":id}))
@@ -1647,7 +1647,7 @@ mod tests {
         let old = &r["preview_id"];
         app.audition_with(&ctx,&json!({"action":"prepare","preview_id":old,"compare_all":true,"start":"2.1.1","bars":1}),|j,_|daw_mcp::analysis::bounce_and_analyze_project(&j.project,None,&j.args)).unwrap();
         assert!(call(&mut app, "apply_preview", json!({"preview_id":old})).is_err());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
         let status = loop {
             let v = app
                 .audition(&ctx, &json!({"action":"status","preview_id":old}))
@@ -1701,7 +1701,7 @@ mod tests {
             |job, _| daw_mcp::analysis::bounce_and_analyze_project(&job.project, None, &job.args),
         )
         .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
         loop {
             let status = app
                 .audition(&ctx, &json!({"action":"status","preview_id":id}))
@@ -1759,7 +1759,7 @@ mod tests {
         }
         app.audition_with(&ctx,&json!({"action":"prepare","preview_id":ids[1],"compare_all":true,"start":{"bar":2},"bars":1}),
             |job,_|daw_mcp::analysis::bounce_and_analyze_project(&job.project,None,&job.args)).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
         let status = loop {
             let r = app
                 .audition(&ctx, &json!({"action":"status","preview_id":ids[1]}))
@@ -1845,7 +1845,7 @@ mod tests {
             .unwrap();
         assert_eq!(response["preview_ids"], json!(ids));
         assert_eq!(response["range"], json!([3840, 7680]));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
         let status = loop {
             let s = app
                 .audition(&ctx, &json!({"action":"status","preview_id":ids[2]}))

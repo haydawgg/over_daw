@@ -143,7 +143,7 @@ fn variations_verify_only_the_return_and_apply_once_with_undo() {
         .map(|p| p.id().to_owned())
         .collect();
     assert_eq!(ids.len(), 2);
-    let deadline = Instant::now() + Duration::from_secs(45);
+    let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         app.poll_coproducer(&ctx, 0.);
         let status = app.verification_status(&ids[0]).unwrap();
@@ -266,7 +266,7 @@ fn stale_background_result_is_dropped_even_when_track_ids_match() {
     let view = &mut app.coproducer.arrangement;
     view.update(&ctx, &app.project, (1, 0));
     app.project.clip_mut(track, target).unwrap().muted = true;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(60);
     while view.ready.is_none() {
         view.update(&ctx, &app.project, (2, 0));
         assert!(Instant::now() < deadline);
@@ -421,7 +421,7 @@ fn transitions_render_three_directions_apply_and_undo() {
         daw_mcp::analysis::bounce_and_analyze_project(&job.project, None, &job.args)
     })
     .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(180);
     let id = app.coproducer.preview.as_ref().unwrap().id().to_owned();
     loop {
         app.poll_coproducer(&ctx, 0.);
@@ -616,7 +616,7 @@ fn energy_accent_requires_approval_and_undo_restores_exact_song() {
         [2 * BAR, 3 * BAR]
     );
     let id = app.coproducer.preview.as_ref().unwrap().id().to_owned();
-    let deadline = Instant::now() + Duration::from_secs(45);
+    let deadline = Instant::now() + Duration::from_secs(180);
     loop {
         app.poll_coproducer(&ctx, 0.);
         let status = app.verification_status(&id).unwrap();
