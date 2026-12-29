@@ -3,6 +3,7 @@
 //! beside the arrangement's Sections lane. Both use the one transport and the
 //! one Undo history. Only presentation, a selected source and transient cue
 //! IDs live here; the project owns the actual mix and song form.
+mod clash;
 mod desk;
 mod field;
 #[cfg(test)]
@@ -26,6 +27,15 @@ pub(super) struct LiveViews {
     browsing_pads: bool,
     field_selection: Option<u64>,
     serial: u64,
+    clash: clash::ClashMeter,
+    /// Pointing at a source solos it, in the engine only.
+    solo_on_hover: bool,
+    /// The source under the pointer this frame, and since when.
+    hovered: Option<(u64, f64)>,
+    /// Sound Field was drawn this frame.
+    field_drawn: bool,
+    /// What the engine is soloing for the pointer.
+    hover_soloed: Option<u64>,
     pending: Option<Cue>,
     holding: bool,
     notice: String,
@@ -83,6 +93,41 @@ impl DawApp {
             self.send_command(Command::HoldSection(None));
         }
         self.live_views.notice.clear();
+    }
+
+    /// After the frame is drawn: runs the band meters only while Sound Field
+    /// shows, and hands solo back the moment the pointer leaves a source.
+    /// The project's own solo buttons are never touched.
+    pub(super) fn sync_sound_field(&mut self, now: f64) {
+        let shown = std::mem::take(&mut self.live_views.field_drawn);
+        if let Some(channels) = &self.audio.engine {
+            channels.telemetry.set_field_bands_wanted(shown);
+        }
+        let hovered = self.live_views.hovered.filter(|_| shown);
+        self.live_views.hovered = hovered;
+        let wanted = hovered
+            .filter(|(id, since)| {
+                self.live_views.solo_on_hover
+                    // Not for a pointer that only passes over.
+                    && now - since >= 0.12
+                    && self.recording.session.is_none()
+                    && self.project.track(*id).is_some()
+            })
+            .map(|(id, _)| id);
+        if wanted == self.live_views.hover_soloed {
+            return;
+        }
+        self.live_views.hover_soloed = wanted;
+        let commands: Vec<_> = (self.project.tracks.iter())
+            .filter(|t| !t.is_return() && !t.is_vca())
+            .map(|t| Command::SetTrackSolo {
+                track_id: t.id,
+                solo: wanted.map_or(t.solo, |id| id == t.id),
+            })
+            .collect();
+        for command in commands {
+            self.send_command(command);
+        }
     }
 
     /// A new or reopened project: no cue, hold or source carries over.

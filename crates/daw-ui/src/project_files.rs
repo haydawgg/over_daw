@@ -1006,7 +1006,8 @@ impl DawApp {
         self.files.media_scan = None;
         self.clear_recovery();
         self.release_all_live_inputs();
-        self.retro.clear(); // Track IDs and played positions belong to the old song.
+        self.stop_idea();
+        self.retro.reset(); // Track IDs and played positions belong to the old song.
         self.doc.title_draft = None;
         self.project = project;
         crate::recording::normalize_armed_tracks(&mut self.project);

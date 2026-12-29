@@ -48,6 +48,8 @@ pub(crate) enum Scenario {
     Shortcuts,
     /// Help ▸ Quick Guide over the demo.
     Guide,
+    /// Idea History with two played phrases over the demo.
+    Ideas,
     /// The demo with the Range tool selecting bars 2–3 on two tracks, and
     /// the bass row made taller.
     Range,
@@ -86,6 +88,10 @@ pub(crate) enum Scenario {
     DevicesUnder,
     /// The browser listing loops with their tempo and key.
     Loops,
+    /// Sound Field with the demo playing, its tracks spread out.
+    FieldClash,
+    /// The piano roll with its Shape row open.
+    Shape,
 }
 
 pub(crate) struct Capture {
@@ -126,6 +132,7 @@ impl Capture {
             Ok("bindings") => Scenario::Bindings,
             Ok("shortcuts") => Scenario::Shortcuts,
             Ok("guide") => Scenario::Guide,
+            Ok("ideas") => Scenario::Ideas,
             Ok("range") => Scenario::Range,
             Ok("panels") => Scenario::Panels,
             Ok("recording") => Scenario::Recording,
@@ -138,6 +145,8 @@ impl Capture {
             Ok("vocal-take") => Scenario::VocalTake,
             Ok("devices-under") => Scenario::DevicesUnder,
             Ok("loops") => Scenario::Loops,
+            Ok("field-clash") => Scenario::FieldClash,
+            Ok("shape") => Scenario::Shape,
             _ => Scenario::Demo,
         };
         Some(Self {
@@ -206,6 +215,10 @@ impl Capture {
             Scenario::Stretch | Scenario::VocalTake => 90,
             Scenario::Spectrum | Scenario::ExpandedEq | Scenario::Tuner => 120,
             Scenario::Loops => 200,
+            Scenario::Spectrum | Scenario::ExpandedEq | Scenario::Tuner | Scenario::SoundField => {
+                120
+            }
+            Scenario::FieldClash => 200,
             _ => 30,
         };
         if !self.requested && self.frames >= settle {
@@ -289,7 +302,11 @@ impl DawApp {
                     self.coproducer.arrangement_open = true;
                 }
                 Scenario::ClipIdeas => self.coproducer.ideas_open = true,
-                Scenario::SoundField => self.open_live_view(crate::live_views::View::Field),
+                Scenario::SoundField => {
+                    self.open_live_view(crate::live_views::View::Field);
+                    // Clashes only show in what is playing.
+                    self.toggle_play_or_finish_recording(0.0);
+                }
                 Scenario::CueDesk | Scenario::Perform => {
                     self.open_live_view(crate::live_views::View::Desk);
                     if scenario == Scenario::Perform {
@@ -396,6 +413,8 @@ impl DawApp {
                         );
                     }
                 }
+                // A six-step lane against the bar.
+                pattern.set_lane_loop(5, 6);
                 self.project.update_pattern(t, c, pattern);
                 self.step_editor.select((t, c), 2, 6);
                 self.layout.show_synth_panel = false;
@@ -412,6 +431,10 @@ impl DawApp {
             }
             Scenario::Shortcuts => self.layout.show_shortcuts = true,
             Scenario::Guide => self.layout.show_guide = true,
+            Scenario::Ideas => {
+                self.layout.show_keyboard_panel = true;
+                self.play_example_ideas();
+            }
             Scenario::Range => {
                 let bar = self.project.transport.time_signature.ticks_per_bar();
                 let ids: Vec<u64> = self.project.tracks.iter().map(|t| t.id).collect();
@@ -681,6 +704,21 @@ impl DawApp {
                 self.samples.folders = vec![folder.clone()];
                 self.samples.selected = Some(folder.join("Dusty Break 87bpm.wav"));
                 self.set_sample_browser_open(true);
+            }
+            Scenario::FieldClash => {
+                let places = [(-0.5, 0.6), (0.0, 0.9), (0.25, 1.1)];
+                for (track, (pan, volume)) in self.project.tracks.iter_mut().zip(places) {
+                    track.pan = pan;
+                    track.volume = volume;
+                }
+                self.sync_project_to_engine(false, None);
+                self.open_live_view(crate::live_views::View::Field);
+                self.toggle_play_or_finish_recording(0.0);
+            }
+            Scenario::Shape => {
+                self.bottom_tab = BottomTab::PianoRoll;
+                self.piano_roll.show_shape = true;
+                self.piano_roll.scale = Some((0, crate::piano_roll::ScaleKind::Major));
             }
             Scenario::Empty | Scenario::Start | Scenario::Demo => {}
         }

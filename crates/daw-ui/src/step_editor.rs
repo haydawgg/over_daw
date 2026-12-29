@@ -90,6 +90,10 @@ pub(super) struct StepEditor {
     pops: Vec<PadPop>,
     /// The step the playhead entered last, and when, for the trigger flash.
     beat: Option<(u8, f64)>,
+    /// Another variation shown faintly behind this one.
+    ghost: Option<u8>,
+    /// The selected drum should take the previous or next sample in its folder.
+    swap: Option<bool>,
     /// A pad to start on when this clip opens.
     cursor_request: Option<((u64, u64), u8, u8)>,
     /// Where the velocity lane's plot was drawn last frame (test pointers).
@@ -141,8 +145,38 @@ pub(super) fn lane_names(pads: Option<&[String; 16]>) -> [String; 16] {
 
 fn regrid_step(p: &Pattern, from: u8, to: u8, step: u8) -> u8 {
     let tick = u64::from(step) * p.grid(from).ticks();
-    let moved = (tick / p.grid(to).ticks()).min(u64::from(p.lane_steps(to).saturating_sub(1)));
+    let moved = (tick / p.grid(to).ticks()).min(u64::from(p.lane_loop(to).saturating_sub(1)));
     moved as u8
+}
+
+/// The audio file before or after `path` in its folder by name, wrapping round.
+fn neighbour_sample(path: &std::path::Path, next: bool) -> Option<std::path::PathBuf> {
+    let name = |p: &std::path::Path| p.file_name().map(|n| n.to_string_lossy().to_lowercase());
+    let mut files: Vec<_> = std::fs::read_dir(path.parent()?)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|p| {
+            p.extension().is_some_and(|e| {
+                ["wav", "flac", "mp3", "ogg"]
+                    .iter()
+                    .any(|a| e.eq_ignore_ascii_case(a))
+            })
+        })
+        .collect();
+    files.sort_by_cached_key(|p| name(p));
+    let here = name(path);
+    // The sample itself may have been moved: carry on from where it was.
+    let at = files.partition_point(|p| name(p) < here);
+    let found = files.get(at).is_some_and(|p| name(p) == here);
+    let len = files.len();
+    let pick = match (next, found) {
+        _ if len == 0 || (len == 1 && found) => return None,
+        (true, true) => at + 1,
+        (true, false) => at,
+        (false, _) => at + len - 1,
+    };
+    Some(files.swap_remove(pick % len))
 }
 
 impl DawApp {
@@ -220,6 +254,28 @@ impl DawApp {
         });
     }
 
+    /// Puts the previous or next audio file beside drum rack `pad`'s sample on
+    /// it. The new sound is decoded off the UI thread, so playback carries on.
+    pub(crate) fn swap_pad_sample(&mut self, track: u64, pad: usize, next: bool, ui_time: f64) {
+        let sample = self
+            .project
+            .track(track)
+            .and_then(|t| t.clap_instrument.as_ref())
+            .and_then(|c| daw_engine::sample_refs::pad_sample_ref(&c.state_blob, pad));
+        let Some(sample) = sample else {
+            self.set_status(
+                "This pad has no sample file. Load one in the Drum Rack first",
+                true,
+                ui_time,
+            );
+            return;
+        };
+        match neighbour_sample(std::path::Path::new(&sample.path), next) {
+            Some(path) => self.load_drum_pad_sample(track, pad, path, ui_time),
+            None => self.set_status("No other samples in this pad's folder", true, ui_time),
+        }
+    }
+
     pub(super) fn pattern_target(&self) -> Option<(u64, u64)> {
         let tid = self.selected_track_id?;
         let SelectedClip::Midi(cid) = self.selected_clip? else {
@@ -251,7 +307,7 @@ impl DawApp {
                 .cursor_request
                 .filter(|(clip, ..)| *clip == (tid, cid))
                 .map_or((0, 0), |(_, lane, step)| {
-                    (lane, step.min(source.lane_steps(lane) - 1))
+                    (lane, step.min(source.lane_loop(lane) - 1))
                 });
             *view = StepEditor {
                 clip: Some((tid, cid)),
@@ -366,7 +422,7 @@ impl DawApp {
         let (convert, loop_clicked, toggle_layout) =
             view.toolbar(ui, p, play, loop_active, expanded);
         view.keyboard(ui, p);
-        view.inspector(ui, p, &labels, ms_per_tick, edits);
+        view.inspector(ui, p, &labels, names.is_some(), ms_per_tick, edits);
         // The velocity lane stays in view under the grid; the grid scrolls.
         let lane = lane_height(ui.available_height());
         let room = ui.available_height() - lane - ui.spacing().item_spacing.y;
@@ -403,6 +459,10 @@ impl DawApp {
             } else {
                 Panes::Editor
             });
+        }
+        if let Some(next) = self.step_editor.swap.take() {
+            let pad = usize::from(PITCHES[usize::from(self.step_editor.lane)] - 36);
+            self.swap_pad_sample(tid, pad, next, ui.input(|i| i.time));
         }
         if loop_clicked || follow_length {
             let end_tick =
@@ -487,7 +547,7 @@ impl StepEditor {
             theme::Size::Small,
         );
         self.page = self.page.min(p.length / 16 - 1);
-        self.step = self.step.min(p.lane_steps(self.lane) - 1);
+        self.step = self.step.min(p.lane_loop(self.lane) - 1);
         let per = per_page(p, self.lane);
         if p.length > 16 {
             for page in 0..p.length / 16 {
@@ -518,6 +578,25 @@ impl StepEditor {
                     .clicked()
                 {
                     p.copy_variation(self.bank, v);
+                    ui.close();
+                }
+            }
+        });
+        let ghost = self.ghost.filter(|&g| g != self.bank);
+        let title = ghost.map_or("Ghost".to_owned(), |g| {
+            format!("Ghost {}", BANKS[g as usize].1)
+        });
+        ui.menu_button(title, |ui| {
+            ui.weak("Outline another variation's hits behind this one");
+            for (v, name) in BANKS {
+                if ui
+                    .add_enabled(
+                        v != self.bank,
+                        egui::Button::selectable(ghost == Some(v), name),
+                    )
+                    .clicked()
+                {
+                    self.ghost = (ghost != Some(v)).then_some(v);
                     ui.close();
                 }
             }
@@ -605,10 +684,13 @@ impl StepEditor {
 
     // Stay on this page, one hit per beat. On 1/16 starting on step 3 gives
     // 3, 7, 11, 15; triplet and 32nd lanes keep the same place in each beat.
-    fn fill_steps(&self, p: &Pattern) -> [u8; 4] {
+    fn fill_steps(&self, p: &Pattern) -> Vec<u8> {
         let per = per_page(p, self.lane);
         let beat = per / 4;
-        [0, 1, 2, 3].map(|n| self.page * per + self.step % beat + n * beat)
+        (0..4)
+            .map(|n| self.page * per + self.step % beat + n * beat)
+            .filter(|&step| step < p.lane_loop(self.lane))
+            .collect()
     }
 
     fn fill(&mut self, p: &mut Pattern, now: f64) {
@@ -683,7 +765,7 @@ impl StepEditor {
                         self.step = if *key == Key::ArrowLeft {
                             self.step.saturating_sub(n)
                         } else {
-                            (self.step + n).min(p.lane_steps(self.lane) - 1)
+                            (self.step + n).min(p.lane_loop(self.lane) - 1)
                         };
                         self.page = self.step / per;
                     }
@@ -742,6 +824,7 @@ impl StepEditor {
         ui: &mut egui::Ui,
         p: &mut Pattern,
         labels: &[String; 16],
+        samples: bool,
         ms_per_tick: f64,
         edits: &mut FrameEdits,
     ) {
@@ -809,9 +892,50 @@ impl StepEditor {
                 let tick = u64::from(step) * p.grid(lane).ticks();
                 p.set_grid(lane, grid);
                 // The cursor keeps its place in time on the new grid.
-                self.step = (tick / grid.ticks()).min(u64::from(p.lane_steps(lane) - 1)) as u8;
+                self.step = (tick / grid.ticks()).min(u64::from(p.lane_loop(lane) - 1)) as u8;
                 self.page = self.step / grid.per_page();
                 regridded = true;
+            }
+            let all = p.lane_steps(self.lane);
+            let mut steps = p.lane_loop(self.lane);
+            ui.weak("Lane length");
+            let r = ui
+                .add(
+                    egui::DragValue::new(&mut steps)
+                        .range(1..=all)
+                        .custom_formatter(move |n, _| {
+                            if n as u8 >= all { "Full".into() } else { format!("{n:.0}") }
+                        })
+                        .custom_parser(move |s| {
+                            if s.trim().eq_ignore_ascii_case("full") {
+                                Some(f64::from(all))
+                            } else {
+                                s.trim().parse().ok()
+                            }
+                        }),
+                )
+                .on_hover_text(
+                    "Steps before this lane starts over. Set 3, 5 or 7 against a full kick lane for a polyrhythm.",
+                );
+            let lane_length = r;
+            if steps != p.lane_loop(self.lane) {
+                p.set_lane_loop(self.lane, steps);
+                self.step = self.step.min(p.lane_loop(self.lane) - 1);
+                self.page = self.step / per_page(p, self.lane);
+            }
+            if samples {
+                ui.weak("Sample");
+                for (label, next, verb) in [("Prev", false, "previous"), ("Next", true, "next")] {
+                    if ui
+                        .add(theme::Button::new(label).small().tooltip(format!(
+                            "Swap {} for the {verb} sample in its folder. Works while playing.",
+                            labels[self.lane as usize]
+                        )))
+                        .clicked()
+                    {
+                        self.swap = Some(next);
+                    }
+                }
             }
             ui.add_enabled_ui(grid.swings(), |ui| {
                 control(
@@ -822,14 +946,17 @@ impl StepEditor {
                     "%",
                 );
             });
-            if let Some(r) = ruler {
+            for r in ruler.into_iter().chain([lane_length]) {
                 track_slider_undo(&r, &mut edits.gesture, &mut edits.discrete);
             }
             // One undo step per grid change.
             edits.discrete |= regridded;
             let slots = self.fill_steps(p);
             let vacant = slots.iter().any(|&step| p.hit(self.bank, self.lane, step).is_none());
-            let [a, b, c, d] = slots.map(|s| s + 1);
+            let numbers = |gap: &str| {
+                let steps = slots.iter().map(|s| (s + 1).to_string());
+                steps.collect::<Vec<_>>().join(gap)
+            };
             let room = ui.available_size_before_wrap().x;
             let mut button = egui::Button::new(if room < 95. { "Fill" } else { "Fill every 4" });
             if room >= 190. {
@@ -837,16 +964,17 @@ impl StepEditor {
             }
             if ui.add_enabled(vacant, button)
                 .on_hover_text(format!(
-                    "Fill {} steps {a}, {b}, {c}, {d} on this page, one per beat. Keeps existing hits.\nShift+Enter in the grid",
-                    labels[self.lane as usize]
+                    "Fill {} steps {} on this page, one per beat. Keeps existing hits.\nShift+Enter in the grid",
+                    labels[self.lane as usize],
+                    numbers(", ")
                 ))
-                .on_disabled_hover_text("Those four steps already have hits")
+                .on_disabled_hover_text("Those steps already have hits")
                 .clicked()
             {
                 self.fill(p, ui.input(|i| i.time));
             }
             if ui.available_size_before_wrap().x >= 150. {
-                theme::caption(ui, &format!("Steps {a} · {b} · {c} · {d}"));
+                theme::caption(ui, &format!("Steps {}", numbers(" · ")));
             }
         });
     }
@@ -874,15 +1002,15 @@ impl StepEditor {
         let page = self.page;
         let lane_dx = move |lane: u8| dx * 16. / f32::from(grids[usize::from(lane)].per_page());
         let lane_first = move |lane: u8| page * grids[usize::from(lane)].per_page();
-        let current = play
-            .filter(|&n| {
-                p.chain
-                    .get(n / p.length as usize)
-                    .copied()
-                    .unwrap_or(p.solo)
-                    == self.bank
-            })
-            .map(|n| (n % p.length as usize) as u8);
+        // Sixteenths into the chain, while it plays the bank on screen.
+        let playing = play.filter(|&n| {
+            p.chain
+                .get(n / p.length as usize)
+                .copied()
+                .unwrap_or(p.solo)
+                == self.bank
+        });
+        let current = playing.map(|n| (n % p.length as usize) as u8);
         if let Some(pointer) = r.interact_pointer_pos().filter(|pos| rect.contains(*pos)) {
             let local = pointer - origin;
             if local.y >= 0. && local.y < dy * 16. {
@@ -892,7 +1020,10 @@ impl StepEditor {
                 }
                 if local.x >= 0. && local.x < dx * 16. {
                     let col = ((local.x / lane_dx(lane)) as u8).min(per_page(p, lane) - 1);
-                    let step = lane_first(lane) + col;
+                    // A repeat of a short lane edits the pad it repeats.
+                    let column = lane_first(lane) + col;
+                    let cycle = p.lane_loop(lane);
+                    let step = column % cycle;
                     if r.secondary_clicked() {
                         self.step = step;
                     }
@@ -902,13 +1033,13 @@ impl StepEditor {
                         self.step = step;
                         let hit = p.hit(self.bank, lane, step);
                         let (on, prev_lane, prev_step) =
-                            self.paint.unwrap_or((hit.is_none(), lane, step));
-                        let from = if prev_lane == lane { prev_step } else { step };
+                            self.paint.unwrap_or((hit.is_none(), lane, column));
+                        let from = if prev_lane == lane { prev_step } else { column };
                         let now = ui.input(|i| i.time);
-                        for col in from.min(step)..=from.max(step) {
-                            self.paint_pad(p, lane, col, on, now);
+                        for col in from.min(column)..=from.max(column) {
+                            self.paint_pad(p, lane, col % cycle, on, now);
                         }
-                        self.paint = Some((on, lane, step));
+                        self.paint = Some((on, lane, column));
                     }
                 }
             }
@@ -969,7 +1100,7 @@ impl StepEditor {
                     "{}, step {} of {}{}, {state}, bank {}",
                     labels[self.lane as usize],
                     self.step + 1,
-                    p.lane_steps(self.lane),
+                    p.lane_loop(self.lane),
                     match p.grid(self.lane) {
                         StepGrid::Sixteenth => String::new(),
                         g => format!(" ({})", g.label()),
@@ -1003,6 +1134,7 @@ impl StepEditor {
                 BEAT_FLASH_SECONDS,
             ))
         });
+        let ghost = self.ghost.filter(|&g| g != self.bank);
         let mut ripples = Vec::new();
         let painter = ui.painter();
         let heading = Rect::from_min_size(rect.min, vec2(gutter - 5., 20.));
@@ -1101,8 +1233,21 @@ impl StepEditor {
             let per = per_page(p, lane);
             let ldx = lane_dx(lane);
             let beat = per / 4;
-            // The playhead's 1/16 step, as a step on this lane's grid.
-            let current = current.map(|c| (u64::from(c) * TICKS / p.grid(lane).ticks()) as u8);
+            let cycle = p.lane_loop(lane);
+            let short = cycle < p.lane_steps(lane);
+            if short {
+                painter.text(
+                    label.right_center() - vec2(4., 0.),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("↻{cycle}"),
+                    egui::FontId::monospace(10.5),
+                    palette::TEXT_MUTED,
+                );
+            }
+            // The playhead's 1/16 step, as a step on this lane's grid. A
+            // short lane counts on through the chain.
+            let current =
+                playing.map(|n| (n as u64 * TICKS / p.grid(lane).ticks() % u64::from(cycle)) as u8);
             let max_nudge = p.grid(lane).max_nudge();
             for col in 0..per {
                 let step = lane_first(lane) + col;
@@ -1114,12 +1259,31 @@ impl StepEditor {
                 } else {
                     palette::BG2
                 };
+                if step >= cycle {
+                    // What the lane plays again here, first time round.
+                    painter.rect_filled(pad, 4., base.gamma_multiply(0.45));
+                    if p.hit(self.bank, lane, step % cycle).is_some() {
+                        painter.rect_filled(pad, 4., tint.gamma_multiply(0.22));
+                    }
+                    if step == cycle {
+                        painter.vline(x, pad.y_range(), (2., tint));
+                    }
+                    continue;
+                }
                 let base = if focused && self.step == step {
                     theme::mix(base, role::FOCUS, 0.16)
                 } else {
                     base
                 };
                 painter.rect_filled(pad, 4., base);
+                if ghost.is_some_and(|g| p.hit(g, lane, step).is_some()) {
+                    painter.rect_stroke(
+                        pad.shrink(1.),
+                        4.,
+                        (1.5, palette::TEXT_MUTED.gamma_multiply(0.7)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
                 let pop = self
                     .pops
                     .iter()
@@ -1280,15 +1444,17 @@ impl StepEditor {
         // The selected lane's own steps across the page.
         let per = per_page(p, self.lane);
         let first = self.page * per;
+        let cycle = p.lane_loop(self.lane);
         let dx = dx * 16. / f32::from(per);
-        if let Some(pos) = r.interact_pointer_pos()
+        if first < cycle
+            && let Some(pos) = r.interact_pointer_pos()
             && ((r.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down()))
                 || (r.clicked() && self.press.is_none()))
         {
             let col = ((pos.x - plot.left()) / dx)
                 .floor()
                 .clamp(0., f32::from(per - 1));
-            let step = first + col as u8;
+            let step = (first + col as u8).min(cycle - 1);
             let to = (step, velocity_at(plot, pos.y));
             let from = self.press.unwrap_or(to);
             let now = ui.input(|i| i.time);
@@ -1354,6 +1520,14 @@ impl StepEditor {
             );
             if col / (per / 4) % 2 == 1 {
                 painter.rect_filled(column, 2., palette::BG2.gamma_multiply(0.6));
+            }
+            if step >= cycle {
+                if let Some(h) = p.hit(self.bank, self.lane, step % cycle) {
+                    let top = level(f32::from(h.velocity)).min(column.bottom() - 2.);
+                    let bar = column.with_min_y(top).shrink2(vec2(1., 0.));
+                    painter.rect_filled(bar, 2., tint.gamma_multiply(0.18));
+                }
+                continue;
             }
             if let Some(h) = p.hit(self.bank, self.lane, step) {
                 let top = level(f32::from(h.velocity)).min(column.bottom() - 2.);
@@ -1537,6 +1711,43 @@ mod tests {
         let (tid, _) = app.pattern_target().expect("the new pattern is selected");
         assert_eq!(Some(tid), drums.last().map(|t| t.id));
         assert!(app.edits.can_undo());
+    }
+
+    #[test]
+    fn a_short_lane_keeps_the_cursor_and_fill_inside_it() {
+        let mut p = Pattern::default();
+        p.set_lane_loop(2, 7);
+        let mut view = StepEditor {
+            lane: 2,
+            step: 1,
+            ..Default::default()
+        };
+        assert_eq!(view.fill_steps(&p), [1, 5]);
+        view.fill(&mut p, 0.);
+        assert!(p.hit(0, 2, 5).is_some() && p.hit(0, 2, 9).is_none());
+        assert_eq!(
+            regrid_step(&p, 0, 2, 12),
+            6,
+            "moving down stays in the lane"
+        );
+        assert_eq!(p.press_velocity(0, 2, (4, 90), (12, 90)), [4, 6]);
+    }
+
+    #[test]
+    fn swapping_a_sample_walks_its_folder_and_wraps() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        for name in ["Kick b.wav", "kick A.WAV", "kick c.flac", "notes.txt"] {
+            std::fs::write(at(name), b"").unwrap();
+        }
+        let step = |name: &str, next| neighbour_sample(&at(name), next);
+        assert_eq!(step("kick A.WAV", true), Some(at("Kick b.wav")));
+        assert_eq!(step("kick c.flac", true), Some(at("kick A.WAV")));
+        assert_eq!(step("kick A.WAV", false), Some(at("kick c.flac")));
+        // The current file is gone: neighbours of where it was.
+        assert_eq!(step("kick bb.wav", true), Some(at("kick c.flac")));
+        assert_eq!(step("kick bb.wav", false), Some(at("Kick b.wav")));
+        assert_eq!(neighbour_sample(&at("missing/kick.wav"), true), None);
     }
 
     #[test]

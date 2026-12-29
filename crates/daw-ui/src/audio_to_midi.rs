@@ -231,13 +231,13 @@ impl AudioToMidiPanel {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.label("Quality");
-            if cfg!(feature = "onnx") {
+            if cfg!(feature = "neural") {
                 ui.selectable_value(&mut self.quality, Quality::Fast, "Fast DSP");
             }
             ui.selectable_value(
                 &mut self.quality,
                 Quality::Standard,
-                if cfg!(feature = "onnx") {
+                if cfg!(feature = "neural") {
                     "Neural"
                 } else {
                     "Standard"
@@ -245,7 +245,9 @@ impl AudioToMidiPanel {
             );
             ui.selectable_value(&mut self.quality, Quality::CrossCheck, "Cross-check")
                 .on_hover_text(
-                    if cfg!(feature = "onnx") {
+                    if cfg!(feature = "bundled-neural") {
+                        "Check attacks, expression and piano sustain. Tracks pitch in voice, guitar and bass."
+                    } else if cfg!(feature = "neural") {
                         "Check attacks, expression and piano sustain. Downloads CREPE Tiny for voice, guitar and bass on first use."
                     } else {
                         "Check attacks, expression and piano sustain."
@@ -1412,14 +1414,7 @@ impl DawApp {
             );
             ui.add_space(8.0);
 
-            if !cfg!(any(
-                feature = "onnx",
-                feature = "cuda",
-                feature = "directml",
-                feature = "coreml",
-                feature = "rocm",
-                feature = "migraphx"
-            )) {
+            if !cfg!(feature = "neural") {
                 egui::Frame::new()
                     .fill(crate::theme::palette::CARD)
                     .corner_radius(6.0)
@@ -1600,7 +1595,7 @@ fn quantize_label(strength: f32, per_instrument: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(not(feature = "onnx"))]
+    #[cfg(not(feature = "neural"))]
     use std::f32::consts::TAU;
 
     #[test]
@@ -1615,7 +1610,7 @@ mod tests {
         assert!(!is_unmodified_starter_project(&app));
     }
 
-    #[cfg(not(feature = "onnx"))]
+    #[cfg(not(feature = "neural"))]
     fn write_tone_wav(path: &std::path::Path) {
         let mut interleaved = Vec::with_capacity(44_100 * 2);
         for i in 0..44_100 {
@@ -1635,6 +1630,7 @@ mod tests {
         daw_engine::write_recording_wav(path, 44_100, &interleaved).unwrap();
     }
 
+    #[cfg(not(feature = "neural"))]
     fn wait_for_pipeline(app: &mut DawApp, seconds: u64) {
         use std::time::{Duration, Instant};
         let deadline = Instant::now() + Duration::from_secs(seconds);
@@ -1664,7 +1660,7 @@ mod tests {
         assert_eq!(panel.enabled_stems(), MidiStemKind::ALL);
     }
 
-    #[cfg(not(feature = "onnx"))]
+    #[cfg(not(feature = "neural"))]
     fn start_panel_import(app: &mut DawApp, path: PathBuf) {
         app.audio_to_midi.set_file_path(path);
         app.audio_to_midi.mode = TranscriptionMode::SixStemHybrid;
@@ -1677,7 +1673,7 @@ mod tests {
         assert!(app.audio_to_midi.is_running(), "worker started");
     }
 
-    #[cfg(not(feature = "onnx"))]
+    #[cfg(not(feature = "neural"))]
     fn wait_for_review(app: &mut DawApp) {
         wait_for_pipeline(app, 15);
         assert!(
@@ -1688,10 +1684,10 @@ mod tests {
         assert!(app.audio_to_midi.review.is_some(), "review pending");
     }
 
-    // The panel's local backend is the real pipeline; under `--features onnx`
+    // The panel's local backend is the real pipeline; with a neural engine
     // that would download ~258 MB of models during `cargo test`. The engine
     // layer covers the ONNX path with its own ignored smoke tests.
-    #[cfg(not(feature = "onnx"))]
+    #[cfg(not(feature = "neural"))]
     #[test]
     fn panel_import_lands_tracks_and_one_undo_step() {
         let dir = tempfile::tempdir().unwrap();
@@ -1776,7 +1772,7 @@ mod tests {
     // Section B: undoing a conversion import must remove the generated
     // tracks/clips exactly (pre-import project restored, no orphan ids in
     // selection, timeline selection, or the engine track registry).
-    #[cfg(not(feature = "onnx"))]
+    #[cfg(not(feature = "neural"))]
     #[test]
     fn panel_import_undo_leaves_no_orphans() {
         let dir = tempfile::tempdir().unwrap();

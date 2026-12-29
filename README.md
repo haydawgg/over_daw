@@ -80,6 +80,8 @@ Optional features, passed to `daw-ui`:
 
 - `jack`, `pipewire`, `asio`: extra audio backends.
 - `onnx`: neural stem separation and transcription through ONNX Runtime.
+  Installers use `bundled-neural`: transcription only, with ONNX Runtime and
+  small models as files that `scripts/package.py` adds beside the app.
   `cuda`, `directml`, `coreml`, `rocm` and `migraphx` add GPU providers.
 - `youtube`: import audio from a YouTube or other video URL through `yt-dlp`
   and `ffmpeg`. Off by default; check the site's terms before downloading.

@@ -86,6 +86,7 @@ impl TrackMixer {
             midi_out_tx,
             control_frames_left: 0,
             telemetry,
+            field_bands: super::bands::BandMeters::new(sample_rate),
             scope_scratch: [0.0; SCOPE_SAMPLES],
             scope_offset: 0,
         }

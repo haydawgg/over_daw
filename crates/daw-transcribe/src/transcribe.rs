@@ -6,7 +6,7 @@ use daw_engine::fft::fft_magnitudes;
 
 use super::{AudioBuffer, Result, StemKind, check_cancelled, msg};
 
-#[cfg(feature = "onnx")]
+#[cfg(feature = "neural")]
 use crate::stems::ensure_model;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -57,7 +57,7 @@ impl TranscriptionConfig {
     /// The spectral detector and OaF have different activation scales from Basic Pitch.
     #[must_use]
     pub fn import_defaults(kind: StemKind) -> Self {
-        if !cfg!(feature = "onnx") || kind == StemKind::Drums {
+        if !cfg!(feature = "neural") || kind == StemKind::Drums {
             return Self::default();
         }
         let (onset_threshold, frame_threshold) = match kind {
@@ -2168,7 +2168,7 @@ impl OnePoleState {
 
 /// Extracts smoothed MIDI PitchBend (±2 semitones) events from Basic Pitch's 264-bin contour
 /// activation map (`3` bins/semitone, centered at `pitch_index * 3 + 1`).
-#[cfg_attr(not(feature = "onnx"), allow(dead_code))]
+#[cfg_attr(not(feature = "neural"), allow(dead_code))]
 fn extract_contour_pitch_bends(
     notes: &[TranscribedNote],
     contour: &[f32],
@@ -2267,7 +2267,7 @@ pub const BASIC_PITCH_MODEL_FILE: &str = "nmp.onnx";
 pub const BASIC_PITCH_MODEL_SHA256: &str =
     "2c3c1d144bfa61ad236e92e169c13535c880469a12a047d4e73451f2c059a0ec";
 
-#[cfg(feature = "onnx")]
+#[cfg(feature = "neural")]
 mod basic_pitch_impl {
     use super::*;
     use std::path::PathBuf;
@@ -2612,16 +2612,16 @@ mod basic_pitch_impl {
     }
 }
 
-#[cfg(feature = "onnx")]
+#[cfg(feature = "neural")]
 pub use basic_pitch_impl::local_melodic_transcriber;
 
 #[must_use]
 pub fn local_melodic_transcriber_box() -> Box<dyn MelodicTranscriber> {
-    #[cfg(feature = "onnx")]
+    #[cfg(feature = "neural")]
     {
         local_melodic_transcriber()
     }
-    #[cfg(not(feature = "onnx"))]
+    #[cfg(not(feature = "neural"))]
     {
         Box::new(SpectralMelodicTranscriber)
     }
@@ -2636,11 +2636,11 @@ pub const OAF_DRUMS_MODEL_SHA256: &str =
 // MDB Drums annotations: output 5 fires on hi-hats (262 of 274 peaks), output 2
 // on toms and kicks, output 6 on crashes. Outputs 3 and 7 stay at zero in this
 // export, so their pitches are nominal.
-#[cfg(feature = "onnx")]
+#[cfg(feature = "neural")]
 const OAF_DRUM_PITCHES: [u8; 8] = [36, 38, 48, 53, 51, 42, 49, 75];
 /// Hi-hat output index. Its activations are weaker than the other classes,
 /// usually 0.05 to 0.3 on a clear hat, so it gets a lower threshold.
-#[cfg(feature = "onnx")]
+#[cfg(feature = "neural")]
 const OAF_HAT_INDEX: usize = 5;
 
 /// Uses Magenta Onsets & Frames Drums ONNX when compiled with `--features onnx`,
@@ -2653,7 +2653,7 @@ pub fn transcribe_drums_auto(
     cancel: &AtomicBool,
     progress: &dyn Fn(f32),
 ) -> Result<(Vec<TranscribedNote>, Option<String>)> {
-    #[cfg(feature = "onnx")]
+    #[cfg(feature = "neural")]
     {
         match transcribe_drums_onnx(audio, config, cancel, progress) {
             Ok(mut notes) => {
@@ -2673,7 +2673,7 @@ pub fn transcribe_drums_auto(
             }
         }
     }
-    #[cfg(not(feature = "onnx"))]
+    #[cfg(not(feature = "neural"))]
     {
         let notes = transcribe_drums(audio, config, cancel, progress)?;
         Ok((
@@ -2689,7 +2689,7 @@ pub fn transcribe_drums_auto(
 /// First and end frame kept from one drum chunk: 1 s (100 frames) is
 /// stripped from each interior seam, 1.9 s is kept per 2 s chunk, and the
 /// final chunk keeps everything after its left strip.
-#[cfg(any(feature = "onnx", test))]
+#[cfg(any(feature = "neural", test))]
 fn drum_chunk_keep_range(start: usize, n_frames: usize, is_last: bool) -> (usize, usize) {
     let keep_start = if start == 0 { 0 } else { 100 };
     let keep_end = if is_last {
@@ -2700,7 +2700,7 @@ fn drum_chunk_keep_range(start: usize, n_frames: usize, is_last: bool) -> (usize
     (keep_start.min(n_frames), keep_end)
 }
 
-#[cfg(feature = "onnx")]
+#[cfg(feature = "neural")]
 fn transcribe_drums_onnx(
     audio: &AudioBuffer,
     config: &TranscriptionConfig,
@@ -2898,7 +2898,7 @@ fn transcribe_drums_onnx(
     Ok(notes)
 }
 
-#[cfg(any(feature = "onnx", test))]
+#[cfg(any(feature = "neural", test))]
 fn sort_drum_hits(notes: &mut [TranscribedNote]) {
     notes.sort_by(|a, b| {
         a.start_secs
@@ -2911,7 +2911,7 @@ fn sort_drum_hits(notes: &mut [TranscribedNote]) {
 /// Adds the band-split detector's hi-hats where the model found none within
 /// 50 ms. The model misses most quiet or dense hats; on MDB Drums this
 /// raised hi-hat F1 from 0.39 to 0.63 without changing kick or snare.
-#[cfg(any(feature = "onnx", test))]
+#[cfg(any(feature = "neural", test))]
 fn merge_dsp_hats(model: &mut Vec<TranscribedNote>, dsp: &[TranscribedNote]) {
     let is_hat = |p: u8| matches!(p, 42 | 44 | 46);
     let model_hats: Vec<f64> = model

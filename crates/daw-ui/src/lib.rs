@@ -330,6 +330,7 @@ struct DawApp {
     /// Rolling buffer of recently played (but not recorded) MIDI for
     /// retrospective capture.
     retro: recording::RetrospectiveMidiBuffer,
+    ideas: recording::IdeaPanel,
     device_chain: device_chain::DeviceChainState,
     /// `ui_time` of the latest frame, for status messages raised outside `ui`.
     last_ui_time: f64,
@@ -504,6 +505,7 @@ impl DawApp {
             clap: clap_ui::ClapHosting::default(),
             recording: recording::RecordingState::new(&settings),
             retro: recording::RetrospectiveMidiBuffer::default(),
+            ideas: Default::default(),
             device_chain: device_chain::DeviceChainState::default(),
             last_ui_time: 0.0,
             capture: None,
@@ -874,6 +876,7 @@ impl eframe::App for DawApp {
         edits.discrete |= self.accept_browser_drops(&ctx, ui_time);
 
         self.sync_cue_panel();
+        self.sync_sound_field(ui_time);
         let frame_before = self.commit_frame_edits(edits.gesture, edits.discrete);
         self.flush_queued_sync();
         self.apply_mixer_requests(&ctx, ui_time);
@@ -901,6 +904,7 @@ impl eframe::App for DawApp {
         self.drain_auto_write_requests(ui_time, frame_before.as_ref());
         self.draw_shortcuts_window(&ctx);
         self.draw_guide_window(&ctx, ui_time);
+        self.draw_ideas_window(&ctx, ui_time);
         if self
             .capture
             .as_ref()

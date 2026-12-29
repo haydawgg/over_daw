@@ -1075,7 +1075,7 @@ mod tests {
             TranscriptionMode::SingleInstrument(StemKind::Other),
             TranscriptionMode::Melody,
         ];
-        if !cfg!(feature = "onnx") {
+        if !cfg!(feature = "neural") {
             modes.push(TranscriptionMode::Drums);
         }
         for mode in modes {
@@ -1311,7 +1311,7 @@ mod tests {
     // Without ONNX the local backend is the deterministic DSP fallback; with
     // ONNX this would download the 258 MB HTDemucs model in `cargo test`, so
     // the channel path is covered by `run_pipeline` here instead.
-    #[cfg(not(feature = "onnx"))]
+    #[cfg(not(feature = "neural"))]
     #[test]
     fn spawned_worker_reports_ready_over_channel() {
         let dir = tempfile::tempdir().unwrap();
@@ -1343,7 +1343,7 @@ mod tests {
             .expect("at least one transcribed note");
     }
 
-    #[cfg(not(feature = "onnx"))]
+    #[cfg(not(feature = "neural"))]
     #[test]
     fn spawned_worker_honors_cancellation() {
         let dir = tempfile::tempdir().unwrap();
