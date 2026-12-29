@@ -24,9 +24,9 @@ In **Mixer → Faders**, use the width menu to switch between Compact, Standard 
 
 ## Position the mix
 
-Choose **Field** in the Mixer. Drag a source sideways for pan and vertically for gain. Selecting a source brings its roster entry and level strip into view. Use the controls on the right for fine adjustments or switch to **Faders** to see the selected channel.
+Choose **Field** in the Mixer. Drag a source sideways for pan and vertically for gain. Click overlapping dots to cycle through the sources at that position. The roster follows your selection. Use the controls on the right for fine adjustments or switch to **Faders** to see the selected channel.
 
-![Named sources in the stereo field with the Kick selected and four level strips below](field.webp)
+![Named sources in the stereo field with Kick selected and precision controls on the right](field.webp)
 
 ## Rehearse a section change
 

@@ -8,7 +8,7 @@ Two signature tools placed where you already work, not separate windows. **Sound
 
 ### 02 / Sound Field
 
-Play the project and drag the Glass dot left, then down. Side-to-side sets stereo pan; height uses the mixer's fader scale. Press Undo to hear both axes return together. Names appear wherever they fit, and the numbered roster keeps crowded tracks accessible. The level strips below the field select sources and adjust gain. The signal path lists the selected channel’s inserts and send count. Selecting a dot selects that track in the Mixer, and the reverse. Click a dot and use arrows to nudge it (Shift = finer); the selected track also has precise pan/level sliders, mute and Undo/Redo. The halo follows the engine's stereo peaks.
+Play the project and drag the Glass dot left, then down. Side-to-side sets stereo pan; height uses the mixer's fader scale. Press Undo to hear both axes return together. Names appear wherever they fit, and the numbered roster keeps crowded tracks accessible. Dots stay at their exact pan and gain coordinates. Click overlapping dots to cycle between them, then drag the selected source or use its controls on the right. The signal path lists the selected channel’s inserts and send count. Selecting a dot selects that track in the Mixer, and the reverse. Click a dot and use arrows to nudge it (Shift = finer); the selected track also has precise pan/level sliders, mute and Undo/Redo. The halo follows the engine's stereo peaks.
 
 A dot moves exactly like its fader: Read automation holds the automated axis during playback, and Touch, Latch, Write and Trim write the same lanes a fader would. A **VCA** appears as a wide level-only handle at the centre: moving it scales its tracks, whose own dots keep their pre-VCA positions.
 

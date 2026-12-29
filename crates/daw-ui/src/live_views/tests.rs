@@ -344,7 +344,7 @@ fn field_two_axis_latch_stays_held_after_release_until_transport_stops() {
 }
 
 #[test]
-fn coincident_field_dots_fan_out_and_lone_dots_stay_put() {
+fn field_overlaps_cycle_at_true_coordinates_and_drag_the_selected_source() {
     let source = |id, pan| super::field::Source {
         id,
         name: String::new(),
@@ -369,11 +369,24 @@ fn coincident_field_dots_fan_out_and_lone_dots_stay_put() {
     assert_eq!(dots[6], lone);
     let edge: Vec<_> = (0..6).map(|id| source(id, 1.)).collect();
     let at_edge = super::field::dot_positions(plot, &edge);
-    assert!(at_edge.iter().all(|p| plot.contains(*p)));
-    for a in 0..6 {
-        for b in 0..a {
-            assert!(at_edge[a].distance(at_edge[b]) > 24.);
-            assert!(dots[a].distance(dots[b]) > 16., "{a} and {b} overlap");
-        }
+    assert!(
+        at_edge
+            .iter()
+            .all(|p| p.x == plot.right() && *p == at_edge[0])
+    );
+    assert!(
+        dots[..6]
+            .iter()
+            .all(|p| p.x == plot.center().x && *p == dots[0])
+    );
+    let hit = |id, click| super::field::hit_source(&sources, &dots, dots[0], id, click);
+    assert_eq!(hit(None, true), Some(0));
+    for i in 0..6 {
+        assert_eq!(hit(Some(i as u64), true), Some((i + 1) % 6));
+        assert_eq!(hit(Some(i as u64), false), Some(i));
     }
+    assert_eq!(
+        super::field::hit_source(&sources, &dots, plot.min, None, true),
+        None
+    );
 }

@@ -100,12 +100,28 @@ fn field_selection_reveals_the_level_and_fader() {
     let last = w.app.project.tracks[23].id;
     w.app.selected_track_id = Some(last);
     w.settle();
-    let shown = |name: &str| {
+    let plot = w
+        .nodes
+        .iter()
+        .find(|n| n.0.starts_with("Stereo field"))
+        .unwrap()
+        .2;
+    assert!(plot.height() > 830., "{plot:?}");
+    assert!(
+        !w.nodes
+            .iter()
+            .any(|n| n.0 == "Channel 24" && n.2.top() > 900.)
+    );
+    assert!(
         w.nodes
             .iter()
-            .any(|n| n.0 == name && w.screen.contains_rect(n.2) && n.2.top() > 900.)
-    };
-    assert!(shown("Channel 24"));
+            .any(|n| n.0 == "Channel 24" && n.2.left() > plot.right())
+    );
+    assert!(
+        w.nodes
+            .iter()
+            .any(|n| n.0 == "Level" && n.2.left() > plot.right())
+    );
     assert!(
         w.nodes
             .iter()

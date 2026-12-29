@@ -148,8 +148,7 @@ impl DawApp {
         let reveal = self.live_views.field_selection != selected;
         self.live_views.field_selection = selected;
         let available = ui.available_height().min(ui.clip_rect().height());
-        let bank = available >= 430. && ui.available_width() >= 620.;
-        let height = (available - if bank { 126. } else { 0. }).clamp(170., 920.);
+        let height = available.max(170.);
         if ui.available_width() >= 620. {
             let controls_w = 270.;
             let column = egui::Layout::top_down(egui::Align::Min);
@@ -170,111 +169,6 @@ impl DawApp {
             ui.add_space(6.);
             self.field_controls(ui, &sources, time, edits, reveal);
         }
-        if bank {
-            ui.add_space(8.);
-            self.field_bank(ui, &sources, time, edits, reveal);
-        }
-    }
-
-    fn field_bank(
-        &mut self,
-        ui: &mut egui::Ui,
-        sources: &[Source],
-        time: f64,
-        edits: &mut FrameEdits,
-        reveal: bool,
-    ) {
-        let selected = self.field_source(sources);
-        egui::ScrollArea::horizontal()
-            .id_salt("field_levels")
-            .show(ui, |ui| {
-                ui.horizontal_top(|ui| {
-                    for s in sources {
-                        ui.push_id(s.id, |ui| {
-                            let card = egui::Frame::new()
-                                .fill(theme::palette::CARD)
-                                .corner_radius(5.)
-                                .inner_margin(7.)
-                                .show(ui, |ui| {
-                                    ui.vertical(|ui| {
-                                        ui.set_width(141.);
-                                        if ui
-                                            .add(
-                                                egui::Button::selectable(
-                                                    selected == Some(s.id),
-                                                    &s.name,
-                                                )
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(&s.name)
-                                            .clicked()
-                                        {
-                                            self.selected_track_id = Some(s.id);
-                                        }
-                                        let db = mixer::gain_to_db(s.gain);
-                                        let (meter, _) = ui.allocate_exact_size(
-                                            vec2(ui.available_width(), 4.),
-                                            egui::Sense::hover(),
-                                        );
-                                        ui.painter().rect_filled(meter, 2., theme::palette::BG0);
-                                        let mut peak = meter;
-                                        peak.set_width(
-                                            meter.width() * mixer::gain_to_fader(s.peak),
-                                        );
-                                        ui.painter().rect_filled(
-                                            peak,
-                                            2.,
-                                            if s.muted { MUTED } else { s.color },
-                                        );
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{}   {db:+.1} dB",
-                                                if s.vca {
-                                                    "VCA".into()
-                                                } else {
-                                                    mixer::format_pan(s.pan)
-                                                }
-                                            ))
-                                            .size(13.0)
-                                            .color(
-                                                if selected == Some(s.id) {
-                                                    FIELD
-                                                } else {
-                                                    theme::palette::TEXT
-                                                },
-                                            ),
-                                        );
-                                        let mut level = mixer::gain_to_fader(s.gain);
-                                        ui.spacing_mut().slider_width = ui.available_width();
-                                        let r = ui
-                                            .add_enabled(
-                                                !s.fixed && !s.level_read,
-                                                egui::Slider::new(&mut level, 0.0..=1.0)
-                                                    .show_value(false),
-                                            )
-                                            .on_hover_text(format!("{} level", s.name));
-                                        if r.changed() {
-                                            self.set_field_mix(
-                                                s.id,
-                                                None,
-                                                Some(mixer::fader_to_gain(level)),
-                                                time,
-                                            );
-                                        }
-                                        track_slider_undo(
-                                            &r,
-                                            &mut edits.gesture,
-                                            &mut edits.discrete,
-                                        );
-                                    });
-                                });
-                            if reveal && selected == Some(s.id) {
-                                card.response.scroll_to_me(None);
-                            }
-                        });
-                    }
-                });
-            });
     }
 
     fn field_plot(
@@ -336,12 +230,6 @@ impl DawApp {
             );
         }
         let dots = dot_positions(plot, sources);
-        for (s, p) in sources.iter().zip(&dots) {
-            let actual = point(plot, s.pan, s.gain);
-            if actual.distance(*p) > 3. {
-                painter.line_segment([actual, *p], (1., theme::alpha(s.color, 115)));
-            }
-        }
         field_labels(&painter, plot, sources, &dots, source);
         for selected in [false, true] {
             for (n, s) in sources
@@ -398,23 +286,8 @@ impl DawApp {
                 .input(|i| i.pointer.press_origin())
                 .or(response.interact_pointer_pos());
             if let Some(p) = hit {
-                // A roster-selected dot wins ties when sources have identical positions.
-                if let Some((s, _)) = sources
-                    .iter()
-                    .zip(&dots)
-                    .filter(|(s, at)| {
-                        if s.vca {
-                            (at.x - p.x).abs() <= 27. && (at.y - p.y).abs() <= 12.
-                        } else {
-                            at.distance(p) <= 18.
-                        }
-                    })
-                    .min_by(|(a, at_a), (b, at_b)| {
-                        at_a.distance_sq(p)
-                            .total_cmp(&at_b.distance_sq(p))
-                            .then_with(|| (Some(b.id) == source).cmp(&(Some(a.id) == source)))
-                    })
-                {
+                if let Some(index) = hit_source(sources, &dots, p, source, response.clicked()) {
+                    let s = &sources[index];
                     self.selected_track_id = Some(s.id);
                     ui.ctx().data_mut(|d| {
                         d.insert_temp(
@@ -481,7 +354,7 @@ impl DawApp {
         });
         ui.label(
             RichText::new(
-                "Left–right: pan · height: level · drag a dot, arrows nudge, Shift for fine steps",
+                "Left–right: pan · height: level · click overlaps to cycle · drag or use arrows · Shift for fine steps",
             )
             .size(12.0)
             .color(MUTED),
@@ -707,60 +580,49 @@ fn field_labels(
     }
 }
 
-/// Where each dot is drawn: its pan and level, except that dots sharing a spot
-/// fan out around it so every one can be seen and grabbed.
 pub(super) fn dot_positions(plot: Rect, sources: &[Source]) -> Vec<Pos2> {
-    const TOUCHING: f32 = 12.;
-    let true_at: Vec<Pos2> = sources.iter().map(|s| point(plot, s.pan, s.gain)).collect();
-    let mut shown = true_at.clone();
-    let mut placed = vec![false; sources.len()];
-    for first in 0..sources.len() {
-        if placed[first] || sources[first].vca {
-            continue;
+    sources.iter().map(|s| point(plot, s.pan, s.gain)).collect()
+}
+
+/// A click cycles the handles under the pointer. Dragging the visible selection
+/// instead keeps that exact source, including a VCA selected via the roster.
+pub(super) fn hit_source(
+    sources: &[Source],
+    dots: &[Pos2],
+    p: Pos2,
+    selected: Option<u64>,
+    click: bool,
+) -> Option<usize> {
+    let mut hits = sources
+        .iter()
+        .zip(dots)
+        .enumerate()
+        .filter_map(|(i, (s, at))| {
+            let hit = if s.vca {
+                (at.x - p.x).abs() <= 27. && (at.y - p.y).abs() <= 12.
+            } else {
+                at.distance(p) <= 18.
+            };
+            hit.then_some(i)
+        });
+    let first = hits.next()?;
+    let mut nearest = first;
+    let mut current = first;
+    loop {
+        if selected == Some(sources[current].id) {
+            return Some(if click {
+                hits.next().unwrap_or(first)
+            } else {
+                current
+            });
         }
-        let group: Vec<usize> = (first..sources.len())
-            .filter(|&i| {
-                !placed[i] && !sources[i].vca && true_at[i].distance(true_at[first]) < TOUCHING
-            })
-            .collect();
-        for &i in &group {
-            placed[i] = true;
+        if dots[current].distance_sq(p) < dots[nearest].distance_sq(p) {
+            nearest = current;
         }
-        if group.len() < 2 {
-            continue;
-        }
-        // Neighbours on the ring clear the selected dot's outline.
-        let step = std::f32::consts::TAU / group.len() as f32;
-        let radius = (18. / (step * 0.5).sin()).min(plot.width().min(plot.height()) * 0.49);
-        let center = plot.shrink(radius).clamp(true_at[first]);
-        for (slot, &i) in group.iter().enumerate() {
-            let angle = std::f32::consts::PI + step * slot as f32;
-            shown[i] = center + radius * egui::Vec2::angled(angle);
-        }
+        let Some(next) = hits.next() else { break };
+        current = next;
     }
-    // Dots close by, but not on the same spot, can still touch that ring:
-    // ease overlapping pairs apart. Dots nobody touches do not move.
-    const APART: f32 = 31.;
-    for _ in 0..12 {
-        for a in 0..sources.len() {
-            for b in 0..a {
-                if sources[a].vca || sources[b].vca {
-                    continue;
-                }
-                let gap = shown[a] - shown[b];
-                let distance = gap.length();
-                if distance > 0.01 && distance < APART {
-                    let push = gap / distance * (APART - distance) * 0.5;
-                    shown[a] += push;
-                    shown[b] -= push;
-                }
-            }
-        }
-    }
-    for dot in &mut shown {
-        *dot = plot.clamp(*dot);
-    }
-    shown
+    Some(nearest)
 }
 
 fn point(r: Rect, pan: f32, gain: f32) -> Pos2 {
