@@ -296,6 +296,14 @@ impl AudioEngine {
         ids
     }
 
+    pub(crate) fn processed_local_tail(
+        &mut self,
+        track_id: u64,
+        role: ClapPluginRole,
+    ) -> Option<u32> {
+        self.mixer.clap_rack.processed_local_tail(track_id, role)
+    }
+
     pub fn output_latency_frames(&self) -> usize {
         self.mixer.total_latency() + self.mixer.master_latency()
     }

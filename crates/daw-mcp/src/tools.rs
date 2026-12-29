@@ -412,6 +412,16 @@ pub fn call_tool_with_discovery(
     }
 }
 
+/// Decode a single URI-template component, after splitting its path so an
+/// encoded slash in a name cannot turn into a different resource route.
+fn resource_name(segment: &str) -> Result<std::borrow::Cow<'_, str>, String> {
+    percent_encoding::percent_decode_str(segment)
+        .decode_utf8()
+        .map_err(|_| {
+            "invalid UTF-8 in the resource name; use a UTF-8 percent-encoded name or ID".into()
+        })
+}
+
 /// Reads an MCP resource URI (`overdaw://...`).
 pub fn read_resource(host: &mut impl LiveHostBackend, uri: &str) -> Result<Value, String> {
     if uri == "overdaw://project/overview" {
@@ -423,11 +433,17 @@ pub fn read_resource(host: &mut impl LiveHostBackend, uri: &str) -> Result<Value
     if let Some(rest) = uri.strip_prefix("overdaw://tracks/") {
         if let Some((track_str, clip_str)) = rest.split_once("/clip/") {
             let mut map = Map::new();
-            map.insert("track".to_owned(), Value::String(track_str.to_owned()));
-            map.insert("clip".to_owned(), Value::String(clip_str.to_owned()));
+            map.insert(
+                "track".to_owned(),
+                Value::String(resource_name(track_str)?.into_owned()),
+            );
+            map.insert(
+                "clip".to_owned(),
+                Value::String(resource_name(clip_str)?.into_owned()),
+            );
             return get_clip_detail(host.project(), &map);
         }
-        let track_id = resolve_track_id_str(host.project(), rest)?;
+        let track_id = resolve_track_id_str(host.project(), &resource_name(rest)?)?;
         let project = host.project();
         let meter = project.signature_map();
         let track = project
@@ -1616,6 +1632,10 @@ fn action_create_track(
     discovered: &[DiscoveredClapPlugin],
     focus: &mut Option<(u64, Option<u64>)>,
 ) -> Result<Value, String> {
+    if !args.contains_key("plugin") && (args.contains_key("preset") || args.contains_key("params"))
+    {
+        return Err("create_track requires `plugin` when `preset` or `params` is supplied; use `synth_patch` for the built-in fallback synth".into());
+    }
     let name = args
         .get("name")
         .and_then(Value::as_str)
@@ -2256,10 +2276,10 @@ fn action_set_tempo_meter_loop(
         trial.retime_audio_for_tempo(&before);
         for t in project.tracks.iter().filter(|t| t.edit_group != 0) {
             for c in &t.audio_clips {
-                if project.linked_audio_members(t.id, c.id).is_some()
-                    && trial.linked_audio_members(t.id, c.id).is_none()
+                if let Some(original) = project.linked_audio_members(t.id, c.id)
+                    && trial.linked_audio_members(t.id, c.id).as_ref() != Some(&original)
                 {
-                    return Err("Tempo change would misalign linked microphones. Match Follow Tempo settings first.".into());
+                    return Err("Tempo change would misalign linked microphones or switch one to a different take. Match Follow Tempo settings first.".into());
                 }
             }
         }
@@ -3722,11 +3742,40 @@ fn resolve_track_id_value(project: &Project, value: &Value) -> Result<u64, Strin
     Err("track identifier must be a numeric track ID or track name".to_owned())
 }
 
+// Keep accepting legacy quoted IDs, but never let that convenience override a
+// real label. Musicians frequently name clips "808", "909", or a take number.
+fn numeric_text_selector<'a>(
+    text: &str,
+    candidates: impl Iterator<Item = (u64, &'a str)>,
+    kind: &str,
+) -> Result<Option<u64>, String> {
+    let Ok(id) = text.parse::<u64>() else {
+        return Ok(None);
+    };
+    let mut exists = false;
+    let mut different_named = None;
+    for (key, name) in candidates {
+        if key == id {
+            exists = true;
+        } else if name == text {
+            different_named = Some(key);
+        }
+    }
+    if exists && let Some(named) = different_named {
+        return Err(format!(
+            "Ambiguous {kind} selector {text:?}: it is ID {id} but also the name of {kind} {named}. Pass the intended ID as a JSON number."
+        ));
+    }
+    Ok(exists.then_some(id))
+}
+
 fn resolve_track_id_str(project: &Project, raw: &str) -> Result<u64, String> {
     let trimmed = raw.trim();
-    if let Ok(id) = trimmed.parse::<u64>()
-        && project.track(id).is_some()
-    {
+    if let Some(id) = numeric_text_selector(
+        trimmed,
+        project.tracks.iter().map(|t| (t.id, t.name.as_str())),
+        "track",
+    )? {
         return Ok(id);
     }
     let exact: Vec<u64> = project
@@ -3754,7 +3803,14 @@ fn resolve_clip_id(track: &Track, args: &Map<String, Value>) -> Result<u64, Stri
         return Err("clip_id must be a non-negative integer. Use clip for a name.".into());
     }
     let selector = args.get("clip_id").or_else(|| args.get("clip"));
-    let id = selector.and_then(|v| v.as_u64().or_else(|| v.as_str()?.trim().parse().ok()));
+    let id = match selector.and_then(Value::as_str) {
+        Some(text) => numeric_text_selector(
+            text.trim(),
+            track.clips.iter().map(|c| (c.id, c.name.as_str())),
+            "MIDI clip",
+        )?,
+        None => selector.and_then(Value::as_u64),
+    };
     if let Some(id) = id {
         return track
             .clips

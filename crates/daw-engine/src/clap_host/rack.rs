@@ -69,6 +69,17 @@ impl ClapPluginRack {
             })
     }
 
+    pub(crate) fn processed_local_tail(
+        &mut self,
+        track_id: u64,
+        role: ClapPluginRole,
+    ) -> Option<u32> {
+        self.find_slot_mut(track_id)?
+            .node_mut(role)?
+            .as_mut()?
+            .processed_local_tail()
+    }
+
     /// Whether the node currently mounted at `(track_id, role)` runs out-of-process.
     pub(crate) fn is_node_isolated(&self, track_id: u64, role: ClapPluginRole) -> bool {
         self.find_slot(track_id)

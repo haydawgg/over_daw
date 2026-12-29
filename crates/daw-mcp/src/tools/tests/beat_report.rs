@@ -152,6 +152,41 @@ fn sampled_one_shot_drums_use_loaded_root_key_and_percussion_identity() {
     assert_eq!(crate::plugins::sampled_drum_class(tr), Some("hats"));
 }
 
+#[test]
+fn one_continuous_chord_is_not_a_loop_but_retriggered_two_bar_chords_are() {
+    let mut h = empty();
+    let t = h.project.add_track("Rafter sky").unwrap();
+    let bar = 3840;
+    let c = h.project.add_clip(t, "Coda", 0, bar * 10).unwrap();
+    let q = json!({"start":"2.1.1","bars":8});
+    for pitch in [58, 65, 69] {
+        h.project.add_note(t, c, pitch, 74, 0, bar * 10).unwrap();
+    }
+    let sustained = run(&mut h, "beat_report", q.clone());
+    assert_eq!(sustained["parts"][0]["held_at_start"], 3);
+    assert_eq!(sustained["parts"][0]["bars_active"], 8);
+    assert!(!codes(&sustained, "warn").contains("unchanging_loop"));
+    assert!(!codes(&sustained, "info").contains("static_part"));
+    h.project.clip_mut(t, c).unwrap().notes.clear();
+    for i in (0..10).step_by(2) {
+        for pitch in [58, 65, 69] {
+            h.project
+                .add_note(t, c, pitch, 74, i * bar, 2 * bar)
+                .unwrap();
+        }
+    }
+    let repeated = run(&mut h, "beat_report", q);
+    assert!(
+        repeated["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "unchanging_loop"
+                && f["loop_bars"] == 2
+                && f["range"] == json!([2, 9]))
+    );
+}
+
 /// A 16-bar C major loop with every beginner mistake beat_report knows.
 pub(super) fn robotic_loop() -> TestHost {
     let mut h = empty();
@@ -874,6 +909,39 @@ fn beat_report_distinguishes_audio_gain_fade_and_occupied_span() {
 }
 
 #[test]
+fn repeated_sample_placements_respect_in_bar_trims_gain_pitch_and_fades() {
+    let mut h = empty();
+    let t = h.project.add_track("Chopped audio").unwrap();
+    for i in 0..8 {
+        h.project
+            .add_audio_clip(t, format!("Copy {i}"), "Original.wav", i * 3840, 3840)
+            .unwrap();
+    }
+    let repeats = |h: &mut TestHost| {
+        codes(&run(h, "beat_report", json!({"bars":8})), "warn").contains("unchanging_loop")
+    };
+    assert!(
+        repeats(&mut h),
+        "true copies have the same content despite different IDs and names"
+    );
+    let reference = h.project.clone();
+    for shape in ["length", "gain", "pitch", "fade in", "fade out"] {
+        h.project = reference.clone();
+        for (i, c) in h.project.tracks[0].audio_clips.iter_mut().enumerate() {
+            match shape {
+                "length" => c.length_ticks = (i as u64 + 1) * 360,
+                "gain" => c.gain = 0.12 * (i as f32 + 1.0),
+                "pitch" => c.pitch_semitones = i as i8,
+                "fade in" => c.fade_in_ticks = i as u64 * 300,
+                "fade out" => c.fade_out_ticks = i as u64 * 300,
+                _ => unreachable!(),
+            }
+        }
+        assert!(!repeats(&mut h), "ignored changing {shape}");
+    }
+}
+
+#[test]
 fn beat_report_zero_gain_audio_matches_the_equivalent_muted_arrangement() {
     let mut h = empty();
     let layer = h.project.add_track("Audio wash").unwrap();
@@ -1129,4 +1197,76 @@ fn disjoint_gain_routes_are_inaudible_in_beat_report() {
     h.project.track_mut(bus).unwrap().volume_automation = auto(&[(0, 0.0), (959, 0.0), (960, 1.0)]);
     let rep = run(&mut h, "beat_report", json!({}));
     assert_eq!(rep["parts"].as_array().unwrap().len(), 0, "{rep:#}");
+}
+
+#[test]
+fn audio_loop_fingerprint_ignores_fades_and_trims_outside_the_window() {
+    let mut h = empty();
+    let t = h.project.add_track("Loop").unwrap();
+    let c = h
+        .project
+        .add_audio_clip(t, "Repeated cycle", "Original.wav", 0, 11 * 3840)
+        .unwrap();
+    let c = h.project.audio_clip_mut(t, c).unwrap();
+    c.looped = true;
+    c.loop_length_ticks = Some(3840);
+    c.fade_in_ticks = 1800; // only bar 1
+    c.fade_out_ticks = 2200; // only bar 11
+    let r = run(&mut h, "beat_report", json!({"start":"2.1.1","bars":8}));
+    assert!(codes(&r, "warn").contains("unchanging_loop"), "{r:#}");
+    let c = &mut h.project.tracks[0].audio_clips[0];
+    c.fade_in_ticks = 3600;
+    c.fade_out_ticks = 900;
+    c.length_ticks -= 600;
+    assert_eq!(
+        r,
+        run(&mut h, "beat_report", json!({"start":"2.1.1","bars":8}))
+    );
+}
+
+#[test]
+fn bounced_lints_respect_solo_groups_and_wet_only_routes() {
+    let mut h = robotic_loop();
+    let id = |name: &str| h.project.tracks.iter().find(|t| t.name == name).unwrap().id;
+    let (drums, bass) = (id("Drums"), id("Bass"));
+    let has_bass_warning = |r: &Value| {
+        r["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "inaudible_low_notes" && f["track_id"] == bass)
+    };
+    let skipped = |r: &Value| {
+        r["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["track_id"] == bass)
+    };
+    let bounce = crate::tools::beat_report_for_bounce;
+    assert!(has_bass_warning(&bounce(&h.project)));
+    h.project.track_mut(drums).unwrap().solo = true;
+    let solo = bounce(&h.project);
+    assert!(!has_bass_warning(&solo) && skipped(&solo));
+
+    h.project.track_mut(drums).unwrap().solo = false;
+    let group = h.project.add_group_track("Low group").unwrap();
+    assert!(h.project.set_output_bus(bass, Some(group)));
+    h.project.track_mut(group).unwrap().solo = true;
+    assert!(
+        has_bass_warning(&bounce(&h.project)),
+        "soloed bus preserves children"
+    );
+    h.project.track_mut(group).unwrap().solo = false;
+    h.project.track_mut(group).unwrap().muted = true;
+    let silent_bus = bounce(&h.project);
+    assert!(!has_bass_warning(&silent_bus) && skipped(&silent_bus));
+    // A muted dry path does not imply silence if a pre-fader return is live.
+    let ret = h.project.add_return_track("Wet").unwrap();
+    h.project.track_mut(bass).unwrap().volume = 0.0;
+    assert!(
+        h.project
+            .set_send_level_and_tap(bass, ret, 0.75, Some(true))
+    );
+    assert!(has_bass_warning(&bounce(&h.project)));
 }

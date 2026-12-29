@@ -195,6 +195,24 @@ impl ClapAudioNode {
         }
     }
 
+    /// Tail of the actual local processor after automation has run. An isolated
+    /// shadow has not rendered this audio, so let its controller report instead.
+    pub(super) fn processed_local_tail(&mut self) -> Option<u32> {
+        if self.is_isolated() {
+            return None;
+        }
+        let AudioInstance::Local(processor) = &mut self.processor else {
+            return None;
+        };
+        let extension = processor.access_shared_handler(|h| h.tail.get().copied().flatten())?;
+        Some(
+            extension
+                .get(&processor.plugin_handle())
+                .to_raw()
+                .min(CLAP_INFINITE_TAIL),
+        )
+    }
+
     /// Whether this node delegates audio to an out-of-process host.
     #[must_use]
     pub fn is_isolated(&self) -> bool {

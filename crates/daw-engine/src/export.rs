@@ -312,6 +312,30 @@ fn serial_tail_frames(
         .min(max_frames)
 }
 
+/// Sum serial inserts and take the longest parallel route before adding
+/// the master chain. Identical aggregation for activation and the range end.
+fn mounted_tail_frames(
+    tracks: &[daw_core::Shared<daw_core::Track>],
+    plugins: &mut [(u64, Option<u64>, LoadedClapPlugin)],
+    cap: u64,
+    mut reported: impl FnMut(u64, &mut LoadedClapPlugin) -> u32,
+) -> u64 {
+    let mut chains = std::collections::HashMap::new();
+    let mut master = 0;
+    for (id, _, plugin) in plugins {
+        let amount = reported(*id, plugin);
+        let chain = if *id == daw_core::MASTER_BUS_ID {
+            &mut master
+        } else {
+            chains.entry(*id).or_insert(0)
+        };
+        *chain = add_plugin_tail(*chain, amount, cap);
+    }
+    serial_tail_frames(tracks, &chains, cap)
+        .saturating_add(master)
+        .min(cap)
+}
+
 impl Default for ExportConfig {
     fn default() -> Self {
         Self {
@@ -1453,11 +1477,6 @@ fn render_to_wav_inner(
         plugins: &mut mounted_claps,
     };
 
-    // Each rendered track's, bus's and return's own plug-in tail; the
-    // longest serial path through them, then the master chain on top (all
-    // capped at `max_auto_tail_frames`).
-    let mut chain_tails = std::collections::HashMap::new();
-    let mut master_tail_frames = 0_u64;
     let rendering_stems = !track_flags.stem_taps.is_empty();
     let master_ids = master_render_dependency_ids(render_project);
     for track in render_project
@@ -1473,7 +1492,6 @@ fn render_to_wav_inner(
                 })
         })
     {
-        let mut track_chain_tail = 0_u64;
         let effects = track
             .clap_effects
             .iter()
@@ -1540,16 +1558,9 @@ fn render_to_wav_inner(
             // Offline renders address the instrument on the track's MIDI
             // channel, exactly like live playback.
             node.set_midi_channel(track.midi_output_channel);
-            let mut loaded = loaded;
-            // The tail is queried on this export thread right after activation.
-            track_chain_tail =
-                add_plugin_tail(track_chain_tail, loaded.tail_frames(), max_auto_tail_frames);
             offline.mount(track.id, cfg.sidechain_track_id, loaded, node)?;
         }
-        chain_tails.insert(track.id, track_chain_tail);
     }
-    let tracks_tail_frames =
-        serial_tail_frames(&render_project.tracks, &chain_tails, max_auto_tail_frames);
 
     // Master-bus inserts ride the dedicated master slot (never a track slot).
     // Stems tap the pre-master nodes, so they do not mount master inserts.
@@ -1605,12 +1616,6 @@ fn render_to_wav_inner(
                 None,
             )
             .map_err(plugin_error)?;
-            let mut loaded = loaded;
-            master_tail_frames = add_plugin_tail(
-                master_tail_frames,
-                loaded.tail_frames(),
-                max_auto_tail_frames,
-            );
             offline.mount(
                 daw_core::MASTER_BUS_ID,
                 cfg.sidechain_track_id,
@@ -1620,14 +1625,17 @@ fn render_to_wav_inner(
         }
     }
 
-    let plugin_tail_frames = tracks_tail_frames
-        .saturating_add(master_tail_frames)
-        .min(max_auto_tail_frames);
-    let tail_frames = if config.auto_plugin_tail {
-        configured_tail_frames.max(plugin_tail_frames)
-    } else {
-        configured_tail_frames
-    };
+    // Estimate on activation for initial progress and validate the final range
+    // again when the processor has seen the song's actual parameter values.
+    let mut tail_frames = configured_tail_frames;
+    if config.auto_plugin_tail {
+        tail_frames = tail_frames.max(mounted_tail_frames(
+            &render_project.tracks,
+            offline.plugins,
+            max_auto_tail_frames,
+            |_, plugin| plugin.tail_frames(),
+        ));
+    }
     if song_frames.saturating_add(tail_frames) > max_wav_frames {
         return Err(ExportError::RangeTooLarge);
     }
@@ -1685,7 +1693,32 @@ fn render_to_wav_inner(
 
             // Render from the song start to preserve DSP history, and discard the early output.
             let mut skip_frames = start_sample.saturating_add(output_latency);
-            for (playing, frames) in [(true, end_sample), (false, tail_frames + output_latency)] {
+            for playing in [true, false] {
+                let frames = if playing {
+                    end_sample
+                } else {
+                    if config.auto_plugin_tail {
+                        let actual = mounted_tail_frames(
+                            &render_project.tracks,
+                            mounted_claps,
+                            max_auto_tail_frames,
+                            |id, plugin| {
+                                engine
+                                    .processed_local_tail(id, plugin.role)
+                                    .unwrap_or_else(|| plugin.tail_frames())
+                            },
+                        );
+                        tail_frames = tail_frames.max(actual);
+                        let total_frames = song_frames.saturating_add(tail_frames);
+                        if total_frames > max_wav_frames {
+                            return Err(ExportError::RangeTooLarge);
+                        }
+                        if let Some(total) = options.progress_total {
+                            total.store(total_frames, Ordering::Relaxed);
+                        }
+                    }
+                    tail_frames + output_latency
+                };
                 if frames == 0 {
                     continue;
                 }

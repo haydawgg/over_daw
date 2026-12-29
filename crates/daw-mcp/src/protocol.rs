@@ -315,13 +315,13 @@ pub fn resource_templates() -> Vec<Value> {
         json!({
             "uriTemplate": "overdaw://tracks/{track}",
             "name": "Track Detail",
-            "description": "Routing, mix, plug-ins, and clip summaries for one track (ID or name).",
+            "description": "Routing, mix, plug-ins, and clip summaries for one track. Use an ID or a UTF-8 percent-encoded name.",
             "mimeType": "application/json",
         }),
         json!({
             "uriTemplate": "overdaw://tracks/{track}/clip/{clip}",
             "name": "Clip Detail",
-            "description": "Full MIDI notes and step-sequencer pattern grids for one clip.",
+            "description": "Full MIDI notes and step-sequencer pattern grids for one clip. Use IDs or UTF-8 percent-encoded names as separate path segments.",
             "mimeType": "application/json",
         }),
     ]
@@ -330,6 +330,21 @@ pub fn resource_templates() -> Vec<Value> {
 /// JSON schemas for all OverDAW Live Co-Producer MCP tools.
 #[must_use]
 pub fn tool_definitions() -> Vec<Value> {
+    // Inline setup and later edits program the same voice. Share its contract so
+    // a typo cannot quietly turn an intended patch into the default tone.
+    let synth_patch = json!({
+        "waveform": {"type":"string","enum":["sine","saw","square","sawtooth"]},
+        "gain": {"type":"number","minimum":0.0,"maximum":1.0},
+        "attack_secs": {"type":"number","description":"Normalized by the synth to 0.002..5.0."},
+        "decay_secs": {"type":"number","description":"Normalized by the synth to 0.002..5.0."},
+        "sustain_level": {"type":"number","description":"Normalized by the synth to 0.0..1.0."},
+        "release_secs": {"type":"number","description":"Normalized by the synth to 0.005..5.0."},
+        "filter_enabled": {"type":"boolean"},
+        "filter_cutoff_hz": {"type":"number","minimum":20.0,"maximum":20000.0},
+        "filter_resonance": {"type":"number","minimum":0.0,"maximum":0.95}
+    });
+    let mut targeted_synth_patch = synth_patch.clone();
+    targeted_synth_patch["track"] = json!({"description":"Track ID or name."});
     let mut tools = vec![
         json!({
             "name": "get_overdaw_context",
@@ -382,13 +397,13 @@ pub fn tool_definitions() -> Vec<Value> {
                     "name": { "type": "string" },
                     "kind": { "type": "string", "enum": ["instrument", "group", "return", "bus", "send"], "default": "instrument" },
                     "plugin": { "type": "string", "description": "Plug-in ID, alias (drums, drum-rack, fm-keys, sampler, gm-player, eq, compressor, reverb, delay, chorus, limiter, saturator), or scanned name." },
-                    "preset": { "type": "string", "description": "Optional built-in factory preset name (e.g. \"Punchy 808\", \"Warm Tine\")." },
-                    "params": { "type": "object", "description": "Optional parameter overrides for built-in plug-ins." },
+                    "preset": { "type": "string", "description": "Factory preset of the specified plugin (e.g. \"Punchy 808\", \"Warm Tine\"); requires plugin." },
+                    "params": { "type": "object", "description": "Parameter overrides for the specified built-in plugin; requires plugin." },
                     "volume": { "type": "number", "minimum": 0.0, "maximum": 1.5 },
                     "pan": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
                     "folder": { "type": "string" },
                     "output_bus": { "description": "Optional Group track ID or name." },
-                    "synth_patch": { "type": "object", "description": "Optional built-in fallback synth settings (waveform, adsr, filter_cutoff_hz, etc.)." }
+                    "synth_patch": { "type": "object", "additionalProperties":false, "properties":synth_patch, "description": "Built-in fallback synth settings; accepts the same patch fields as set_synth_patch." }
                 }
             }
         }),
@@ -511,7 +526,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "track": { "description": "Track ID, track name, or \"master\"." },
                     "slot": { "type": "string", "default": "instrument", "description": "\"instrument\" or \"effect\" (or \"effect:N\")." },
                     "effect_index": { "type": "integer", "minimum": 0 },
-                    "params": { "type": "object", "description": "Map of parameter name (or numeric ID string) -> target number." },
+                    "params": { "type": "object", "description": "Map of parameter name (or numeric ID string) -> target number. Use one selector per control." },
                     "disable_automation": { "type": "boolean", "default": false, "description": "Disable active automation only for the targeted parameters, retaining all lane points." }
                 }
             }
@@ -536,18 +551,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "required": ["track"],
-                "properties": {
-                    "track": { "description": "Track ID or name." },
-                    "waveform": { "type": "string", "enum": ["sine", "saw", "square", "sawtooth"] },
-                    "gain": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
-                    "attack_secs": { "type": "number" },
-                    "decay_secs": { "type": "number" },
-                    "sustain_level": { "type": "number" },
-                    "release_secs": { "type": "number" },
-                    "filter_enabled": { "type": "boolean" },
-                    "filter_cutoff_hz": { "type": "number", "minimum": 20.0, "maximum": 20000.0 },
-                    "filter_resonance": { "type": "number", "minimum": 0.0, "maximum": 0.95 }
-                }
+                "properties": targeted_synth_patch
             }
         }),
         json!({

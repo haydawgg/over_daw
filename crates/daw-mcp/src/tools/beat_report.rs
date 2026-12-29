@@ -328,9 +328,12 @@ fn make_part<'a>(t: &'a Track, grid: &Grid, mut events: Vec<Ev>, pitched_rack: b
                 break;
             }
             let be = grid.starts[bar + 1];
+            // Preserve how far before this bar a held note began, not merely
+            // that it is held. An uninterrupted pad is not a retriggered loop.
+            // The final boolean distinguishes pre-bar distance from a new attack.
             midi[bar].push((
                 e.pitch,
-                e.start.saturating_sub(bs),
+                e.start.abs_diff(bs),
                 e.velocity,
                 e.end.min(be) - bs,
                 e.start < bs,
@@ -393,6 +396,8 @@ fn make_part<'a>(t: &'a Track, grid: &Grid, mut events: Vec<Ev>, pitched_rack: b
                 last - bs,
                 norm(c.offset_secs).to_bits(),
                 norm_f32(c.gain).to_bits(),
+                c.pitch_semitones,
+                norm_f32(c.detune_cents).to_bits(),
                 fade_in,
                 fade_out,
             ));

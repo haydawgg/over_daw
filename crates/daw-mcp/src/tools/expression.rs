@@ -511,16 +511,32 @@ pub(super) fn glide(
                 })
         })
         .max_by_key(|(tick, _)| *tick);
+    let prefix_bend = c
+        .control_events
+        .iter()
+        .filter(|e| e.kind == K::PitchBend && e.tick < start)
+        .max_by_key(|e| e.tick)
+        .map(|e| e.value);
+    // In the first pass the clip inherits the preceding clip's bend. In a
+    // later pass it may instead inherit its own unreleased end-of-cycle bend.
+    let cycle = c.loop_cycle_ticks();
+    let repeat_reaches_glide = c.looped && c.length_ticks.saturating_sub(cycle) > start;
+    let later_bend = repeat_reaches_glide
+        .then(|| {
+            c.control_events
+                .iter()
+                .filter(|e| e.kind == K::PitchBend && e.tick < cycle)
+                .max_by_key(|e| e.tick)
+                .map(|e| e.value)
+        })
+        .flatten();
     if c.control_events
         .iter()
         .any(|e| e.kind == K::PitchBend && (start..=off).contains(&e.tick))
-        || c.control_events
-            .iter()
-            .filter(|e| e.kind == K::PitchBend && e.tick < start)
-            .max_by_key(|e| e.tick)
-            .map(|e| e.value)
+        || prefix_bend
             .or(previous.map(|(_, v)| v))
             .is_some_and(|v| v != 0)
+        || prefix_bend.or(later_bend).is_some_and(|v| v != 0)
     {
         return Err("This channel already has an active or overlapping bend. Existing expression was left alone.".into());
     }
@@ -556,16 +572,22 @@ pub(super) fn glide(
     let channel = ch.map_or_else(|| json!("track"), |v| json!(v + 1));
     let point = |tick, v: i16| json!({"op":"add","lane":"pitch_bend","channel":channel,"tick":tick,"value":v});
     let mut edits = Vec::new();
+    // A partial final iteration can cut a pitch gesture between its last
+    // audible non-neutral point and the note-off reset. The receiver keeps
+    // that bend even after this clip ends; never detune the next phrase.
+    let tail = if c.looped { c.length_ticks % cycle } else { 0 };
     for i in 0..count {
         let t = f64::from(i) / f64::from(count - 1);
         let f = if smooth { t * t * (3. - 2. * t) } else { t };
         let bend = if q.semitones >= 0. { 8191. } else { 8192. };
         let offset =
             (u128::from(i) * u128::from(q.duration_ticks - 1) / u128::from(count - 1)) as u64;
-        edits.push(point(
-            start + offset,
-            (bend * q.semitones * f / range).round() as i16,
-        ));
+        let tick = start + offset;
+        let value = (bend * q.semitones * f / range).round() as i16;
+        if tail <= off && tick < tail && value != 0 {
+            return Err("The final partial repeat would cut off the pitch-bend reset and detune the following phrase. Extend that repeat past the reset, or split the final repetition before adding this glide.".into());
+        }
+        edits.push(point(tick, value));
     }
     edits.push(point(off, 0));
     let mut r=edit(p,json!({"track_id":q.track_id,"clip_id":q.clip_id,"edits":edits,"edit_all_repeats":q.edit_all_repeats}).as_object().unwrap(),focus)?;

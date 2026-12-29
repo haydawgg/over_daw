@@ -273,3 +273,95 @@ fn groove_holds_a_cropped_repeat_pickup_and_does_not_expose_hidden_attack() {
     call(&mut h, "undo", json!({}));
     assert_eq!(h.project, before);
 }
+
+#[test]
+fn groove_preserves_partial_loop_occurrences_and_audible_gates() {
+    for (start, gate, anchor, held) in [
+        (400, 70, 515, true),  // Would lose the final attack.
+        (515, 70, 400, true),  // Would gain a final attack.
+        (420, 70, 440, true),  // Both attack; final 50-tick gate shrinks to 30.
+        (300, 70, 350, false), // Fits in every repeat.
+        (610, 70, 660, false), // Only the full repeat plays either way.
+    ] {
+        let mut h = TestHost::default();
+        let t = h.project.add_track("Answer").unwrap();
+        let id = h.project.add_clip(t, "Short last pass", 0, 960).unwrap();
+        h.project.add_note(t, id, 78, 100, start, gate).unwrap();
+        assert!(h.project.set_clip_looped(t, id, true));
+        assert!(h.project.resize_clip(t, id, 1430));
+        let source = h.project.add_track("Pocket").unwrap();
+        let feel = h.project.add_clip(source, "Anchor", 0, 960).unwrap();
+        h.project
+            .add_note(source, feel, 36, 100, anchor, 40)
+            .unwrap();
+        let gates = |p: &Project| {
+            p.clip(t, id)
+                .unwrap()
+                .effective_note_occurrences()
+                .into_iter()
+                .map(|(_, a, b)| b - a)
+                .collect::<Vec<_>>()
+        };
+        let before = gates(&h.project);
+        let r = call(
+            &mut h,
+            "apply_groove",
+            json!({"track":t,"clip_id":id,"source_track":source,"source_clip":feel}),
+        );
+        assert_eq!(r["moved"], u64::from(!held));
+        assert_eq!(r["held_at_clip_end"], u64::from(held));
+        assert_eq!(
+            h.project.clip(t, id).unwrap().notes[0].start_tick,
+            if held { start } else { anchor }
+        );
+        assert_eq!(gates(&h.project), before);
+    }
+}
+
+#[test]
+fn groove_retimes_unique_key_pressure_from_original_note_positions() {
+    use daw_core::model::MidiControlKind::{ControlChange, PolyPressure};
+    let mut h = TestHost::default();
+    let t = h.project.add_track("Reed").unwrap();
+    let id = h.project.add_clip(t, "Emphasis", 0, 3360).unwrap();
+    let lead = h.project.add_note(t, id, 73, 96, 1560, 235).unwrap();
+    h.project.add_note(t, id, 73, 54, 1660, 40).unwrap();
+    let src = h.project.add_track("Pocket").unwrap();
+    let feel = h.project.add_clip(src, "Lilt", 0, 3360).unwrap();
+    h.project.add_note(src, feel, 70, 70, 1620, 90).unwrap();
+    for (kind, at, channel) in [
+        (PolyPressure(73), 1584, None),
+        (PolyPressure(73), 1670, None),
+        (PolyPressure(73), 1584, Some(2)),
+        (ControlChange(11), 1584, None),
+        (PolyPressure(72), 1584, None),
+        (PolyPressure(73), 1795, None),
+    ] {
+        h.project
+            .add_control_point_with_channel(t, id, kind, at, 90, channel)
+            .unwrap();
+    }
+    let before = h.project.clone();
+    let r = call(
+        &mut h,
+        "apply_groove",
+        json!({"track":t,"clip_id":id,"source_track":src,"source_clip":feel,"note_ids":[lead]}),
+    );
+    assert_eq!(r["moved"], 1);
+    assert_eq!(r["held_at_clip_end"], 0);
+    let points = &h.project.clip(t, id).unwrap().control_events;
+    let lookup = |kind, at, ch| {
+        points
+            .iter()
+            .any(|p| p.kind == kind && p.tick == at && p.channel == ch)
+    };
+    assert!(lookup(PolyPressure(73), 1644, None)); // Owns this note; stays 24 ticks after attack.
+    assert!(!lookup(PolyPressure(73), 1584, None));
+    assert!(lookup(PolyPressure(73), 1670, None)); // Ambiguous same-key overlap.
+    assert!(lookup(PolyPressure(73), 1584, Some(2)));
+    assert!(lookup(ControlChange(11), 1584, None));
+    assert!(lookup(PolyPressure(72), 1584, None));
+    assert!(lookup(PolyPressure(73), 1795, None)); // The original note-off is exclusive.
+    call(&mut h, "undo", json!({}));
+    assert_eq!(h.project, before);
+}
