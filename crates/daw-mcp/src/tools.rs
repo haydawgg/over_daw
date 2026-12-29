@@ -3569,8 +3569,9 @@ fn action_load_drum_rack_pad(
         meta.frame_count = frames as u32;
         apply_pad_meta_overrides(&mut meta, args);
         if let Some(target) = tune_to {
-            let detected = sample_describe::detect_audio_pitch(decoded).ok_or_else(|| {
-                format!("No clear pitch found in {path_str:?}; set pitch_semitones by ear instead")
+            let (start, end) = meta.playback_frame_range(frames);
+            let detected = sample_describe::detect_audio_pitch(decoded, start, end).ok_or_else(|| {
+                format!("No clear pitch found in the selected pad range of {path_str:?}; set pitch_semitones by ear instead")
             })?;
             let shift = sample_describe::tuning_shift(detected, target)?;
             if !(-24.0..=24.0).contains(&shift) {
@@ -3580,7 +3581,7 @@ fn action_load_drum_rack_pad(
             }
             meta.pitch_semitones = ((shift * 100.0).round() / 100.0) as f32;
             tuning = json!({"detected":format_pitch(detected.round().clamp(0.0, 127.0) as u8),
-                "detected_cents":((detected - detected.round()) * 100.0).round(),"target":target,"semitones":meta.pitch_semitones});
+                "detected_cents":((detected - detected.round()) * 100.0).round(),"target":target,"semitones":meta.pitch_semitones,"source_frame_range":[start,end]});
         }
         cfg.state_blob = set_pad_sample_ref(
             &cfg.state_blob,

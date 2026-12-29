@@ -464,6 +464,13 @@ When `partial` is true, follow the verdict to check the next range or shorten
 the window. A bounce checks the live song after approval. `search_samples` describes the first
 results' sound (length, attack, tone, detected pitch, filename BPM/key), and
 `load_drum_rack_pad` accepts `tune_to` to put a pitched sample in key.
+It measures the pad's selected source-frame interval (including previously
+set trim bounds), not an excluded hit elsewhere in the source. The returned
+tuning includes the measured frame range. Sample search measures full-source
+stereo energy and reports mono fold-down cancellation separately; a side-only
+sound is not silent stereo audio. Pitch detection remains tonal evidence,
+not transcription of glides or chords. In a severely cancelling signal,
+both channels must agree on a pitch; otherwise set the tuning by ear.
 
 For drum patterns, `upsert_drum_pattern` takes ASCII grids (e.g. `x...x...`).
 Set `grid` per lane (`"1/16t"`, `"1/32"`, `"1/8t"`) for triplet hats and

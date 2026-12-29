@@ -472,7 +472,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "gain_db": { "type": "number", "minimum": -60.0, "maximum": 24.0 },
                     "pan": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
                     "pitch_semitones": { "type": "number", "minimum": -24.0, "maximum": 24.0 },
-                    "tune_to": { "type": "string", "description": "Tune a pitched sample (808, tuned kick, bass hit) to the song: measure its pitch and set pitch_semitones. A pitch class like \"F\" takes the nearest shift; \"F1\" is exact. Requires sample_path; not with pitch_semitones." },
+                    "tune_to": { "type": "string", "description": "Tune a pitched sample (808, tuned kick, bass hit) to the song: measure the selected pad source range (including inherited trim bounds) and set pitch_semitones. A pitch class like \"F\" takes the nearest shift; \"F1\" is exact. Requires sample_path; not with pitch_semitones." },
                     "start_frac": { "type": "number", "minimum": 0.0, "maximum": 0.99 },
                     "end_frac": { "type": "number", "minimum": 0.01, "maximum": 1.0 },
                     "decay_secs": { "type": "number", "minimum": 0.01, "maximum": 30.0 },
@@ -704,7 +704,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "search_samples",
-            "description": "Search the cached index, favorites, or sample folders. Inspect source, complete and truncated: a bounded folder scan may report partial results. The first results include `audio`: kind (one_shot/loop/long), duration, attack and body length in ms, tone (sub-heavy/dark/balanced/bright) with band percentages, detected pitch (note and cents) for tonal sounds such as 808s, kicks and bass, and BPM/key read from the filename. Choose sounds by these, not by name alone.",
+            "description": "Search the cached index, favorites, or sample folders. Inspect source, complete and truncated: a bounded folder scan may report partial results. The first results include `audio`: kind (one_shot/loop/long), duration, attack and body length in ms, tone (sub-heavy/dark/balanced/bright) with band percentages, stereo/mono fold-down level and cancellation evidence, detected pitch (note and cents) for tonal sounds such as 808s, kicks and bass, and BPM/key read from the filename. Choose sounds by these, not by name alone.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
