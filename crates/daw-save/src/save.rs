@@ -55,17 +55,34 @@ impl FileStamp {
     /// not count as a change, and neither does a file that is gone.
     #[must_use]
     pub fn still_matches(&self, path: &Path) -> bool {
-        let Ok(metadata) = std::fs::metadata(path) else {
+        // Equal size and timestamp are not proof of equal contents: a
+        // sync client can preserve both and coarse filesystems can give
+        // two successive saves the same timestamp. Compare the bytes'
+        // stamp while the cooperating writer lock is held.
+        if std::fs::metadata(path).is_err() {
             return !path.exists();
-        };
-        if metadata.len() == self.len
-            && self.modified.is_some()
-            && self.modified == file_modified_nanos(path)
-        {
-            return true;
         }
         Self::read(path).is_some_and(|now| (now.len, now.contents) == (self.len, self.contents))
     }
+}
+
+/// Lock all cooperating OverDAW writers for this destination through the
+/// conflict check, companion preparation, atomic publication and new stamp.
+/// Lock a stable sidecar, not the song inode that atomic replacement changes.
+/// Its empty file is intentionally retained; unlinking it could let two
+/// processes lock different inodes. The OS releases the lock on close/crash.
+/// External applications that do not take this lock are not serialized.
+pub fn lock_project_write(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut lock_name = path.as_os_str().to_owned();
+    lock_name.push(".write.lock");
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_name)?;
+    file.lock()?;
+    Ok(file)
 }
 
 /// What a save does with a file that is already at the destination.
@@ -245,6 +262,10 @@ impl SaveJob {
         let checked = project.clone();
         let destination = path.clone();
         let write = move || {
+            check_destination(&checked, &destination, None)?;
+            let _write_guard = lock_project_write(&destination)?;
+            // A cooperating writer may have changed the destination while
+            // we waited. Validate again before any companion or song write.
             check_destination(&checked, &destination, None)?;
             let commit_companions = prepare()?;
             let written = write_project(&saved, &destination, existing)?;

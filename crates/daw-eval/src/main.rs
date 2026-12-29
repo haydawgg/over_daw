@@ -345,6 +345,12 @@ fn cmd_serve(argv: &[String]) -> Result<(), String> {
     writer
         .try_lock()
         .map_err(|e| format!("Another session may be editing this project: {e}"))?;
+    // Take the same lock as native desktop saves before opening the song
+    // and keep it until HeadlessHost records the file it actually loaded.
+    // Otherwise a desktop publication between load and fingerprint can be
+    // mistaken for the starting edit's baseline.
+    let initial_write_guard = daw_save::save::lock_project_write(&path)
+        .map_err(|e| format!("Cannot lock project for opening: {e}"))?;
     let project = open_session(&path, a.get("start"))?;
     // Bounces stay in the run folder beside the project, whatever path the
     // model asks for.
@@ -354,6 +360,7 @@ fn cmd_serve(argv: &[String]) -> Result<(), String> {
     };
     let mut host =
         HeadlessHost::new(project, Some(path), sample_dirs(&a)?).with_bounce_dir(bounce_dir);
+    drop(initial_write_guard);
     let outputs = serve::Outputs {
         log: a.get("log").map(PathBuf::from),
         session: a.get("session").map(PathBuf::from),

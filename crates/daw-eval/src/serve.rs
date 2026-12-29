@@ -327,7 +327,10 @@ mod tests {
         let recovery = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|f| f.unwrap().path())
-            .find(|p| p != &path)
+            .find(|p| {
+                p.file_name()
+                    .is_some_and(|name| name.to_string_lossy().contains(".recovery-"))
+            })
             .unwrap();
         let project = daw_core::Project::load_from_file(&recovery).unwrap();
         assert!(project.tracks.iter().any(|t| t.name == "Recovery"));
@@ -433,7 +436,10 @@ mod tests {
         let recovery = std::fs::read_dir(dir.path())
             .unwrap()
             .map(|f| f.unwrap().path())
-            .find(|p| p != &path)
+            .find(|p| {
+                p.file_name()
+                    .is_some_and(|name| name.to_string_lossy().contains(".recovery-"))
+            })
             .unwrap();
         let project = daw_core::Project::load_from_file(&recovery).unwrap();
         assert!(project.tracks.iter().any(|t| t.name == "Unsaved lead"));

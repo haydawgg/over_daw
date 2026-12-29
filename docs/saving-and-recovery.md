@@ -31,7 +31,21 @@ sync client or anything else changed the contents since they were opened or
 last saved, nothing is written and the app asks: save under another name,
 replace the file and keep the other version beside it as
 `Song (other version).overdaw.json`, or cancel. A new modification time over
-the same contents is not a change.
+the same contents is not a change. Equal size and modification time alone
+are not proof of unchanged contents.
+
+Desktop saves and native headless Co-Producer sessions take a shared OS lock
+on a stable, empty `Song.overdaw.json.write.lock` sidecar while checking the
+known version, preparing companions, publishing the song and obtaining the
+new version stamp. This prevents two cooperating saves from both reporting
+success on the same old version. Headless startup takes the same lock while
+opening the project and recording its initial stamp. When the agent loses a
+conflict, its edits remain in memory and its existing recovery path can save
+a separate `*.recovery-*.json` copy at session close. Keep the small lock
+sidecar: unlinking it while another process holds it can break coordination;
+the OS releases the lock automatically when the writer closes or crashes.
+Other applications or sync clients that do not take this lock are not
+serialized with OverDAW, so this is not a filesystem-wide compare-and-swap.
 
 ## Recovery
 
