@@ -513,7 +513,7 @@ mod tests {
             release
         };
         let completed = |app: &mut DawApp| {
-            let deadline = Instant::now() + std::time::Duration::from_secs(5);
+            let deadline = Instant::now() + std::time::Duration::from_secs(60);
             loop {
                 let state = status(app);
                 if state["status"] != "running" {

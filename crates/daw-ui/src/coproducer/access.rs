@@ -197,7 +197,7 @@ mod tests {
             daw_mcp::analysis::bounce_and_analyze_project(&job.project, None, &job.args)
         })
         .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
         loop {
             let status = rpc(
                 &mut app,

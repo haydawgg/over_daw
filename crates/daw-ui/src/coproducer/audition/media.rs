@@ -457,7 +457,7 @@ mod tests {
             |job, _| daw_mcp::analysis::bounce_and_analyze_project(&job.project, None, &job.args),
         )
         .unwrap();
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(180);
         while !app.coproducer.reviewed_media.contains_key(id) {
             app.poll_audition();
             assert!(

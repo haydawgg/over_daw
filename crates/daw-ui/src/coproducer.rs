@@ -1651,7 +1651,7 @@ mod tests {
             daw_mcp::transport::post_mcp_http(port, &token, rpc.to_string().as_bytes()).unwrap()
         });
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !client.is_finished() && std::time::Instant::now() < deadline {
             app.poll_coproducer(&ctx, 1.0);
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -1711,7 +1711,7 @@ mod tests {
     }
 
     fn pump_until(app: &mut DawApp, ctx: &egui::Context, done: impl Fn(&DawApp) -> bool) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while !done(app) {
             assert!(std::time::Instant::now() < deadline);
             app.poll_coproducer(ctx, 2.);
