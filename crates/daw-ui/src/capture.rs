@@ -405,6 +405,8 @@ impl DawApp {
                         );
                     }
                 }
+                // A six-step lane against the bar.
+                pattern.set_lane_loop(5, 6);
                 self.project.update_pattern(t, c, pattern);
                 self.step_editor.select((t, c), 2, 6);
                 self.layout.show_synth_panel = false;

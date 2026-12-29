@@ -104,6 +104,10 @@ impl StepGrid {
     }
 }
 
+fn no_loops(loops: &[u8; 16]) -> bool {
+    loops.iter().all(|&steps| steps == 0)
+}
+
 fn all_sixteenth(grids: &[StepGrid; 16]) -> bool {
     grids.iter().all(|g| *g == StepGrid::Sixteenth)
 }
@@ -125,6 +129,10 @@ pub struct Pattern {
     /// Step size per lane; see [`Pattern::set_grid`].
     #[serde(default, skip_serializing_if = "all_sixteenth")]
     grids: [StepGrid; 16],
+    /// Steps before each lane starts over, 0 for the whole pattern; see
+    /// [`Pattern::set_lane_loop`].
+    #[serde(default, skip_serializing_if = "no_loops")]
+    loops: [u8; 16],
     // See `DIVIDED_BASE`. Shortening a pattern preserves the hidden steps.
     variations: [BTreeMap<u16, Hit>; 4],
 }
@@ -138,6 +146,7 @@ impl Default for Pattern {
             chain: Vec::new(),
             seed: 0,
             grids: [StepGrid::Sixteenth; 16],
+            loops: [0; 16],
             variations: Default::default(),
         }
     }
@@ -179,6 +188,7 @@ impl Pattern {
             && self.chain.len() <= MAX_CHAIN
             && self.chain.iter().all(|&v| v < 4)
             && self.swing.iter().all(|&s| s <= 75)
+            && (self.loops.iter().zip(&self.grids)).all(|(&l, g)| l <= 4 * g.per_page())
             && self.variations.iter().all(|v| {
                 v.iter().all(|(&k, h)| {
                     let (lane, _, divided) = split_key(k);
@@ -203,6 +213,24 @@ impl Pattern {
     pub fn lane_steps(&self, lane: u8) -> u8 {
         self.length / 16 * self.grid(lane).per_page()
     }
+    /// Steps `lane` plays before starting over. Fewer than
+    /// [`Self::lane_steps`] makes a polyrhythm against the other lanes; it
+    /// runs on through the chain and starts again with the pattern.
+    pub fn lane_loop(&self, lane: u8) -> u8 {
+        let all = self.lane_steps(lane);
+        match self.loops.get(usize::from(lane)) {
+            Some(&steps) if steps > 0 => steps.min(all),
+            _ => all,
+        }
+    }
+    /// Sets [`Self::lane_loop`]. The full length or more follows the pattern.
+    /// Hits past the end are kept, silent, for when the lane grows again.
+    pub fn set_lane_loop(&mut self, lane: u8, steps: u8) {
+        let all = self.lane_steps(lane);
+        if let Some(slot) = self.loops.get_mut(usize::from(lane)) {
+            *slot = if steps >= all { 0 } else { steps.max(1) };
+        }
+    }
     /// Change `lane`'s step size in every variation, moving each hit to the
     /// nearest new step in time. A hit whose new step is already taken is
     /// dropped; returns how many were.
@@ -212,6 +240,13 @@ impl Pattern {
             return 0;
         }
         self.grids[usize::from(lane)] = grid;
+        // Keep the loop's length in time, to the nearest step.
+        let steps = &mut self.loops[usize::from(lane)];
+        if *steps > 0 {
+            let ticks = u64::from(*steps) * old.ticks();
+            let steps_now = (ticks + grid.ticks() / 2) / grid.ticks();
+            *steps = steps_now.clamp(1, 4 * u64::from(grid.per_page())) as u8;
+        }
         let mut dropped = 0;
         for bank in &mut self.variations {
             let moved = bank
@@ -263,7 +298,7 @@ impl Pattern {
     /// gains one; an existing hit keeps everything but its velocity. Returns
     /// the steps that gained a hit.
     pub fn press_velocity(&mut self, v: u8, lane: u8, from: (u8, u8), to: (u8, u8)) -> Vec<u8> {
-        let last = self.lane_steps(lane).saturating_sub(1);
+        let last = self.lane_loop(lane).saturating_sub(1);
         let (a, b) = (from.0.min(last), to.0.min(last));
         let span = i32::from(a.abs_diff(b));
         let mut added = Vec::new();
@@ -316,61 +351,88 @@ impl Pattern {
 
     fn render_with_end_clamp(&self, end_clamp: EndClamp) -> Vec<MidiNote> {
         let mut notes = Vec::new();
-        let total = self.duration();
         for slot in 0..self.chain.len().max(1) {
             let bank = self.chain.get(slot).copied().unwrap_or(self.solo);
             for (&key, hit) in &self.variations[bank as usize] {
                 let (lane, step, _) = split_key(key);
-                if step >= self.lane_steps(lane) {
+                let cycle = u64::from(self.lane_loop(lane));
+                if u64::from(step) >= cycle {
                     continue;
                 }
-                let grid = self.grid(lane);
-                let (lane, step, st) = (usize::from(lane), u64::from(step), grid.ticks());
-                // Independent rolls keep unrelated hits stable during edits.
-                let mut roll =
-                    self.seed ^ ((slot as u32) << 16) ^ ((bank as u32) << 12) ^ key as u32;
-                roll = roll.wrapping_add(0x9e3779b9);
-                roll = (roll ^ (roll >> 16)).wrapping_mul(0x7feb352d);
-                roll = (roll ^ (roll >> 15)).wrapping_mul(0x846ca68b);
-                if (roll ^ (roll >> 16)) % 100 >= hit.chance as u32 {
-                    continue;
-                }
-                let delay = if grid.swings() {
-                    (step % 2) * st * self.swing[lane] as u64 / 100
-                } else {
-                    0
-                };
-                let start = slot as u64 * self.length as u64 * TICKS + step * st + delay;
-                let interval = (st - delay) / hit.repeats as u64;
-                let duration = interval * 3 / 4;
-                let repeats = u64::from(hit.repeats);
-                let start = start.saturating_add_signed(i64::from(hit.nudge));
-                // Nudge the whole roll together. When a late roll cannot fit,
-                // back it up just enough to leave its spacing and gates intact.
-                let span = match end_clamp {
-                    EndClamp::WholeRoll => (repeats - 1) * interval + duration,
-                    EndClamp::LegacyNotes => duration,
-                };
-                let start = start.min(total - span);
-                for repeat in 0..repeats {
-                    notes.push(MidiNote {
-                        channel: None,
-                        id: 0,
-                        pitch: PITCHES[lane],
-                        velocity: if hit.accent {
-                            hit.velocity.saturating_add(24).min(127)
-                        } else {
-                            hit.velocity
-                        },
-                        // The per-note cap matters only for the legacy rendering.
-                        start_tick: (start + repeat * interval).min(total - duration),
-                        duration_ticks: duration,
-                    });
+                // A short lane carries on from where the last slot left it.
+                let steps = u64::from(self.lane_steps(lane));
+                let before = slot as u64 * steps;
+                let first = (u64::from(step) + cycle - before % cycle) % cycle;
+                for (pass, at) in (first..steps).step_by(cycle as usize).enumerate() {
+                    self.render_hit(
+                        &mut notes,
+                        (lane, before + at, hit),
+                        // Independent rolls keep unrelated hits stable during edits.
+                        self.seed
+                            ^ ((pass as u32) << 20)
+                            ^ ((slot as u32) << 16)
+                            ^ ((bank as u32) << 12)
+                            ^ key as u32,
+                        end_clamp,
+                    );
                 }
             }
         }
         notes.sort_unstable_by_key(|n| (n.start_tick, n.pitch));
         notes
+    }
+
+    /// One hit at `step`, counted from the start of the chain.
+    fn render_hit(
+        &self,
+        notes: &mut Vec<MidiNote>,
+        (lane, step, hit): (u8, u64, &Hit),
+        roll: u32,
+        end_clamp: EndClamp,
+    ) {
+        let total = self.duration();
+        let grid = self.grid(lane);
+        let (lane, st) = (usize::from(lane), grid.ticks());
+        let mut roll = roll.wrapping_add(0x9e3779b9);
+        roll = (roll ^ (roll >> 16)).wrapping_mul(0x7feb352d);
+        roll = (roll ^ (roll >> 15)).wrapping_mul(0x846ca68b);
+        if (roll ^ (roll >> 16)) % 100 >= hit.chance as u32 {
+            return;
+        }
+        // Swing belongs to the beat, so an odd-length lane swings the steps
+        // that land off it and not always the same pads.
+        let delay = if grid.swings() {
+            (step % 2) * st * self.swing[lane] as u64 / 100
+        } else {
+            0
+        };
+        let start = step * st + delay;
+        let interval = (st - delay) / hit.repeats as u64;
+        let duration = interval * 3 / 4;
+        let repeats = u64::from(hit.repeats);
+        let start = start.saturating_add_signed(i64::from(hit.nudge));
+        // Nudge the whole roll together. When a late roll cannot fit,
+        // back it up just enough to leave its spacing and gates intact.
+        let span = match end_clamp {
+            EndClamp::WholeRoll => (repeats - 1) * interval + duration,
+            EndClamp::LegacyNotes => duration,
+        };
+        let start = start.min(total - span);
+        for repeat in 0..repeats {
+            notes.push(MidiNote {
+                channel: None,
+                id: 0,
+                pitch: PITCHES[lane],
+                velocity: if hit.accent {
+                    hit.velocity.saturating_add(24).min(127)
+                } else {
+                    hit.velocity
+                },
+                // The per-note cap matters only for the legacy rendering.
+                start_tick: (start + repeat * interval).min(total - duration),
+                duration_ticks: duration,
+            });
+        }
     }
 }
 
@@ -519,6 +581,71 @@ mod tests {
             (p.lane_steps(hat), p.lane_steps(snare), p.lane_steps(kick)),
             (48, 64, 24)
         );
+    }
+
+    #[test]
+    fn a_short_lane_repeats_through_the_chain_and_restarts_with_the_pattern() {
+        let mut p = Pattern::default();
+        let plain = serde_json::to_string(&p).unwrap();
+        assert!(!plain.contains("loops"), "plain patterns save as before");
+        p.set(0, 0, 0, Some(Hit::default()));
+        p.set(0, 1, 1, Some(Hit::default()));
+        p.set(0, 1, 9, Some(Hit::default()));
+        p.set_lane_loop(1, 3);
+        let steps = |p: &Pattern, lane: usize| {
+            let at = starts(p, PITCHES[lane]);
+            at.iter().map(|t| t / TICKS).collect::<Vec<_>>()
+        };
+        assert_eq!(steps(&p, 0), [0]);
+        assert_eq!(steps(&p, 1), [1, 4, 7, 10, 13], "step 10 is out of reach");
+        // Sixteen is not a multiple of three, so the second slot starts late
+        // and plays its own bank's steps.
+        p.copy_variation(0, 1);
+        p.set(1, 1, 1, None);
+        p.set(1, 1, 0, Some(Hit::default()));
+        p.chain = vec![0, 1];
+        assert_eq!(steps(&p, 1), [1, 4, 7, 10, 13, 18, 21, 24, 27, 30]);
+        let back: Pattern = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
+        assert!(back == p && back.valid());
+        // Growing the lane brings the silent hit back.
+        p.chain.clear();
+        p.set_lane_loop(1, 16);
+        assert_eq!(steps(&p, 1), [1, 9]);
+        assert_eq!(p.lane_loop(1), 16);
+        p.length = 32;
+        assert_eq!(p.lane_loop(1), 32, "a full lane follows the pattern");
+    }
+
+    #[test]
+    fn a_short_lane_keeps_its_time_on_a_new_grid_and_swings_with_the_beat() {
+        let mut p = Pattern::default();
+        p.set_lane_loop(2, 3);
+        p.set(0, 2, 0, Some(Hit::default()));
+        p.swing[2] = 50;
+        let odd = TICKS / 2;
+        assert_eq!(
+            starts(&p, PITCHES[2])[..3],
+            [0, 3 * TICKS + odd, 6 * TICKS],
+            "only the passes that land off the beat are late"
+        );
+        p.set_grid(2, StepGrid::ThirtySecond);
+        assert_eq!(p.lane_loop(2), 6);
+        assert!(p.valid());
+        p.loops[2] = 200;
+        assert!(!p.valid());
+        // Each pass rolls its own chance.
+        let mut p = Pattern::default();
+        p.set_lane_loop(0, 1);
+        p.set(
+            0,
+            0,
+            0,
+            Some(Hit {
+                chance: 50,
+                ..Hit::default()
+            }),
+        );
+        assert!((1..16).contains(&starts(&p, PITCHES[0]).len()));
     }
 
     #[test]
