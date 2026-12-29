@@ -923,3 +923,80 @@ fn splitting_warped_print_at_pin_keeps_its_audible_timing_through_a_tempo_change
     call(&mut h, "undo", json!({})).unwrap();
     assert_eq!(h.project, original);
 }
+
+#[test]
+fn linked_audio_edges_are_atomic_and_return_each_microphones_pieces() {
+    let mut h = TestHost {
+        project: Project::default(),
+        ..TestHost::default()
+    };
+    let pair = ["Close", "Room"].map(|name| {
+        let t = h.project.add_track(name).unwrap();
+        h.project.track_mut(t).unwrap().edit_group = 1;
+        let c = h
+            .project
+            .add_audio_clip(t, name, "print.wav", 1920, 3840)
+            .unwrap();
+        h.project.audio_clip_mut(t, c).unwrap().offset_secs = 1.0;
+        (t, c)
+    });
+    let (t, c) = pair[0];
+    let before = h.project.clone();
+    let split = json!({"track":t,"clip_id":c,"operation":"split","position":{"ticks":2880}});
+    let preview = call(
+        &mut h,
+        "batch",
+        json!({"actions":[{"tool":"edit_audio_clips","args":split}],"dry_run":true}),
+    )
+    .unwrap();
+    assert_eq!(h.project, before);
+    call(
+        &mut h,
+        "apply_preview",
+        json!({"preview_id":preview["preview_id"]}),
+    )
+    .unwrap();
+    for (track, _) in pair {
+        let row = h.project.track(track).unwrap();
+        assert_eq!(row.audio_clips.len(), 2);
+        for clip in &row.audio_clips {
+            assert_eq!(
+                h.project
+                    .linked_audio_members(track, clip.id)
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+    }
+    assert_eq!(h.edits.history().undo_len(), 1);
+    call(&mut h, "undo", json!({})).unwrap();
+    assert_eq!(h.project, before);
+    let result = call(
+        &mut h,
+        "edit_audio_clips",
+        json!({"track":t,"clip_id":c,"operation":"trim_start","position":{"ticks":2880}}),
+    )
+    .unwrap();
+    assert_eq!(result["affected"].as_array().unwrap().len(), 2);
+    for (track, id) in pair {
+        let clip = h.project.audio_clip(track, id).unwrap();
+        assert_eq!((clip.start_tick, clip.length_ticks), (2880, 2880));
+    }
+    call(&mut h, "undo", json!({})).unwrap();
+    assert_eq!(h.project, before);
+    let x = h.project.audio_clip_mut(t, c).unwrap();
+    x.looped = true;
+    x.loop_length_ticks = Some(1920);
+    let mismatched = h.project.clone();
+    assert!(
+        call(
+            &mut h,
+            "batch",
+            json!({"actions":[{"tool":"edit_audio_clips","args":split}],"dry_run":true})
+        )
+        .is_err()
+    );
+    assert!(call(&mut h, "edit_audio_clips", split).is_err());
+    assert_eq!(h.project, mismatched);
+}

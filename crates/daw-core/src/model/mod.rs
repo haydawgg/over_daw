@@ -16,6 +16,7 @@ mod automation_edit;
 mod budget;
 mod clip;
 mod clip_edit;
+pub use clip_edit::LinkedAudioEdit;
 mod comp_expression;
 mod compile;
 mod control_time;

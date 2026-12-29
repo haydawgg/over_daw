@@ -515,6 +515,12 @@ source-to-tick mapping rather than re-stretching its retained performance.
 Pins outside the new window are removed (Undo restores them); when no interior
 pins remain, the resulting linear stretch is represented by Follow Tempo.
 Use the explicit `stretch` operation for intentional new stretch on unwarped clips.
+For linked microphone recordings, inspect `get_clip_edit_scope` first.
+`edit_audio_clips` can split, trim the start, resize, move or mute the entire
+aligned group. Edge edits return every affected track and its resulting clip
+IDs; they reject insufficient alternate-take source, incompatible loop
+pieces, incomplete groups and ambiguous replacements instead of changing
+only one microphone. Other linked clip edits still require the timeline.
 `bounce_and_analyze` writes a new audio file and measures it. It isn't needed
 to inspect the song or list its devices, but run it on every finished beat:
 it carries the `beat_report` of the version it rendered, and its `loudness`

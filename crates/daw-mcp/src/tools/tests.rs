@@ -2171,7 +2171,12 @@ fn linked_audio_move_previews_and_moves_both_mics_or_changes_neither() {
     // Unsupported operations on a linked pair must not edit just one side.
     let before = h.project.clone();
     let resize = json!({"track":a,"clip_id":x,"operation":"resize","length":{"ticks":480}});
-    assert!(call_tool(&mut h, "edit_audio_clips", &resize).is_err());
+    call_tool(&mut h, "edit_audio_clips", &resize).unwrap();
+    assert_eq!(h.project.audio_clip(a, x).unwrap().length_ticks, 480);
+    assert_eq!(h.project.audio_clip(b, y).unwrap().length_ticks, 480);
+    h.undo().unwrap();
+    let stretch = json!({"track":a,"clip_id":x,"operation":"stretch","length":{"ticks":480}});
+    assert!(call_tool(&mut h, "edit_audio_clips", &stretch).is_err());
     assert_eq!(h.project, before);
     h.project.audio_clip_mut(b, y).unwrap().start_tick = 10;
     let before = h.project.clone();

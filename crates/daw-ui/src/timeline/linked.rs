@@ -99,30 +99,28 @@ pub(super) fn linked_trim(
     length: u64,
     out: &mut TimelineOutput,
 ) -> bool {
-    let Some(ids) = members(p, t, id) else {
-        out.status = Some(LINK_WARNING.into());
-        return false;
-    };
-    let mut trial = p.clone();
-    for (track, clip) in ids {
-        let c = SelectedClip::Audio(clip);
-        if left && c.trim_start_tick(p, track, start) != Some(start) {
-            out.status = Some("One linked recording has too little audio before this edge".into());
-            return false;
-        }
-        if !(if left {
-            c.trim_start(&mut trial, track, start)
+    use daw_core::model::LinkedAudioEdit;
+    if p.audio_clip(t, id).is_some_and(|c| {
+        if left {
+            c.start_tick == start
         } else {
-            trial.resize_audio_clip(track, clip, length)
-                && trial
-                    .audio_clip(track, clip)
-                    .is_some_and(|c| c.length_ticks == length)
-        }) {
-            return false;
+            c.length_ticks == length
+        }
+    }) {
+        return false;
+    }
+    let edit = if left {
+        LinkedAudioEdit::TrimStart { at: start }
+    } else {
+        LinkedAudioEdit::Resize { length }
+    };
+    match p.edit_linked_audio(t, id, edit) {
+        Ok(_) => true,
+        Err(error) => {
+            out.status = Some(error.into());
+            false
         }
     }
-    *p = trial;
-    true
 }
 
 /// Splits `c` at `tick`, with its linked takes. Returns the grabbed clip's
@@ -138,28 +136,24 @@ pub(super) fn linked_split(
         let right = c.split(p, t, tick)?;
         return Some((right, vec![(t, right)]));
     };
-    let Some(ids) = members(p, t, id) else {
-        out.status = Some(LINK_WARNING.into());
-        return None;
-    };
-    let mut trial = p.clone();
-    let mut pieces = Vec::with_capacity(ids.len());
-    for (track, clip) in ids {
-        // A split inside a repeat can return a partial cycle and a
-        // looped remainder. Both are to the right of the cut.
-        let right = trial.split_audio_clip(track, clip, tick)?;
-        if right.len() < 2 {
-            return None;
+    let rows =
+        match p.edit_linked_audio(t, id, daw_core::model::LinkedAudioEdit::Split { at: tick }) {
+            Ok(rows) => rows,
+            Err(error) => {
+                out.status = Some(error.into());
+                return None;
+            }
+        };
+    let mut pieces = Vec::new();
+    for (track, ids) in rows {
+        for id in ids {
+            if p.audio_clip(track, id)
+                .is_some_and(|c| c.start_tick >= tick)
+            {
+                pieces.push((track, SelectedClip::Audio(id)));
+            }
         }
-        pieces.extend(
-            right
-                .into_iter()
-                .skip(1)
-                .map(|id| (track, SelectedClip::Audio(id))),
-        );
     }
-    *p = trial;
-    // `members` lists the grabbed clip first.
     Some((pieces.first()?.1, pieces))
 }
 
