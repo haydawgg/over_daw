@@ -71,12 +71,12 @@ impl Project {
         piece.loop_length_ticks = None;
         piece.project_fades_to(orig_start, orig_end, from, to);
         piece.set_length_ticks(to.saturating_sub(from).max(1));
-        piece.offset_secs = clip.source_secs_at_tick(from, tempo);
+        let nominal_start = clip.source_secs_at_tick(from, tempo);
+        piece.offset_secs = clip.edit_source_origin(from, tempo, nominal_start);
         let delta = piece.offset_secs - clip.offset_secs;
         if clip.follow_tempo || !clip.warp_markers.is_empty() || clip.source_window_secs.is_some() {
             piece.source_window_secs = Some(
-                (Self::source_secs_at_interval_end(clip, tempo, from, to) - piece.offset_secs)
-                    .max(0.0),
+                (Self::source_secs_at_interval_end(clip, tempo, from, to) - nominal_start).max(0.0),
             );
         }
         piece.takes = clip
@@ -512,12 +512,13 @@ impl Project {
             probe.looped = false;
             probe.loop_length_ticks = None;
             probe.length_ticks = cycle;
-            let candidate = probe.source_secs_at_tick(next_start, &tempo);
+            let nominal = probe.source_secs_at_tick(next_start, &tempo);
+            let candidate = probe.edit_source_origin(next_start, &tempo, nominal);
             if candidate < -1e-9 {
                 return None;
             }
             let candidate = candidate.max(0.0);
-            let back_secs = (clip.offset_secs - candidate).max(0.0);
+            let back_secs = (clip.offset_secs - nominal).max(0.0);
             let prepend_id = allocate();
             let mut prepend = clip.clone();
             prepend.id = prepend_id;
@@ -551,13 +552,14 @@ impl Project {
         // Non-looped: slip along the warp curve, prune stale markers, and
         // preserve the remaining warped duration (set_length_ticks would
         // otherwise clear it for non-follow-tempo clips).
-        let new_offset = clip.source_secs_at_tick(next_start, &tempo);
+        let nominal_start = clip.source_secs_at_tick(next_start, &tempo);
+        let new_offset = clip.edit_source_origin(next_start, &tempo, nominal_start);
         if new_offset < -1e-9 {
             return None;
         }
         let new_offset = new_offset.max(0.0);
         let end_secs = clip.offset_secs + clip.source_duration_secs(&tempo);
-        let remaining_secs = (end_secs - new_offset).max(0.0);
+        let remaining_secs = (end_secs - nominal_start).max(0.0);
         let retained: Vec<WarpMarker> = rebase_warp_markers(&clip, next_start, end);
         let warp_duration = (!clip.warp_markers.is_empty()
             || clip.follow_tempo
@@ -597,6 +599,39 @@ mod keep_ranges_tests {
         audio.fade_out_ticks = 240;
         audio.offset_secs = 0.25;
         (project, track, clip)
+    }
+
+    #[test]
+    fn repitch_extends_only_with_real_source_and_keeps_the_nominal_duration() {
+        let (mut project, track, clip) = take();
+        project.transport.bpm = 120.0;
+        let audio = project.audio_clip_mut(track, clip).unwrap();
+        audio.stretch_mode = StretchMode::Repitch;
+        audio.pitch_semitones = 12;
+        audio.offset_secs = 0.25;
+        audio.source_window_secs = Some(8.0);
+        audio.takes.push(AudioTake {
+            recording_gaps: vec![],
+            recording_errors: 0,
+            name: "alternate".to_owned(),
+            file_path: "take.wav".into(),
+            offset_secs: 1.0,
+        });
+        // Backing up 1/4 second needs 1/2 second of source at twice speed.
+        let before = project.clone();
+        assert!(project.trim_audio_clip_start(track, clip, 480).is_none());
+        assert_eq!(project, before);
+        // Move in one second and then extend back: both take offsets make the round trip.
+        assert!(project.trim_audio_clip_start(track, clip, 2880).is_some());
+        let inward = project.audio_clip(track, clip).unwrap();
+        assert_eq!(inward.offset_secs, 2.25);
+        assert_eq!(inward.takes[0].offset_secs, 3.0);
+        assert_eq!(inward.source_window_secs, Some(7.0));
+        assert!(project.trim_audio_clip_start(track, clip, 960).is_some());
+        let restored = project.audio_clip(track, clip).unwrap();
+        assert_eq!(restored.offset_secs, 0.25);
+        assert_eq!(restored.takes[0].offset_secs, 1.0);
+        assert_eq!(restored.source_window_secs, Some(8.0));
     }
 
     #[test]

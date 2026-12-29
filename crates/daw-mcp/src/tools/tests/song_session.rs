@@ -409,3 +409,73 @@ fn sampled_midi_revision_rejects_changed_source_without_plugin_state_edit() {
     call(&mut h, "undo", json!({})).unwrap();
     assert_eq!(h.project, original);
 }
+
+#[test]
+fn partial_repeat_cannot_leave_the_following_phrase_detuned() {
+    let mut h = empty();
+    let t = h.project.add_track("Current").unwrap();
+    let c = h.project.add_clip(t, "Looped answer", 0, 3840).unwrap();
+    let n = h.project.add_note(t, c, 65, 86, 480, 1920).unwrap();
+    assert!(h.project.set_clip_looped(t, c, true));
+    let a = json!({"track_id":t,"clip_id":c,"note_id":n,"semitones":2.0,
+        "duration_ticks":1920,"steps":5,"curve":"linear","edit_all_repeats":true});
+    // Last onset 480, bend points 480/959/1439/1919/2399, reset 2400.
+    for (tail, safe) in [
+        (2100, false),
+        (2400, false), // end is exclusive: even the last-tick full bend remains
+        (960, false),  // only the first nonzero step is heard
+        (959, true),   // only a neutral step passes the cut
+        (2401, true),  // reset plays
+        (0, true),     // exact whole cycles
+    ] {
+        h.project.resize_clip(t, c, 7680 + tail);
+        let before = h.project.clone();
+        let plan = call(&mut h, "write_pitch_glide", a.clone());
+        if safe {
+            let plan = plan.unwrap();
+            apply(&mut h, &plan);
+            let seq = h.project.compile_sequence();
+            let last = seq
+                .control_events
+                .iter()
+                .rfind(|e| e.kind == daw_core::MidiControlKind::PitchBend)
+                .unwrap();
+            assert_eq!(last.value, 0, "tail {tail}");
+            call(&mut h, "undo", json!({})).unwrap();
+        } else {
+            assert!(
+                plan.unwrap_err().contains("partial repeat"),
+                "a truncated gesture needs a specific correction: tail {tail}"
+            );
+        }
+        assert_eq!(h.project, before, "tail {tail} must be reversible");
+    }
+}
+
+#[test]
+fn repeated_glide_respects_a_bend_inherited_from_the_previous_cycle() {
+    use daw_core::MidiControlKind::PitchBend;
+    let mut h = empty();
+    let t = h.project.add_track("Bell").unwrap();
+    let c = h.project.add_clip(t, "Return", 0, 1920).unwrap();
+    let n = h.project.add_note(t, c, 66, 80, 90, 480).unwrap();
+    h.project
+        .add_control_point(t, c, PitchBend, 1440, -3072)
+        .unwrap();
+    h.project.set_clip_looped(t, c, true);
+    h.project.resize_clip(t, c, 3840);
+    let a = json!({"track_id":t,"clip_id":c,"note_id":n,"semitones":1.0,
+        "duration_ticks":300,"steps":5,"edit_all_repeats":true});
+    let before = h.project.clone();
+    assert!(
+        call(&mut h, "write_pitch_glide", a.clone())
+            .unwrap_err()
+            .contains("bend")
+    );
+    assert_eq!(h.project, before);
+    h.project.add_control_point(t, c, PitchBend, 60, 0).unwrap();
+    assert!(
+        call(&mut h, "write_pitch_glide", a).is_ok(),
+        "authored reset at each cycle start"
+    );
+}

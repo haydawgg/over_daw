@@ -5,8 +5,10 @@ use std::path::PathBuf;
 
 mod expression_placement;
 mod interchange_review;
+mod numeric_selectors;
 mod recorded_takes;
 mod song_session;
+mod voice_setup;
 
 pub(crate) struct TestHost {
     memory: SessionMemory,

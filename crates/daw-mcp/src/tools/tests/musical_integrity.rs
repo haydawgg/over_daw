@@ -721,3 +721,87 @@ fn quantize_swing_preserves_fixed_and_triplet_controls_after_a_partial_bar() {
         assert_eq!(n.duration_ticks, 60);
     }
 }
+
+#[test]
+fn auto_tail_follows_the_audible_delay_automation_at_the_end_of_a_bounce() {
+    let mut h = empty();
+    let dir = tempfile::tempdir().unwrap();
+    rpc(
+        &mut h,
+        "set_tempo_meter_loop",
+        json!({
+            "bpm":120,"loop_start":"1.1.1","loop_end":"2.1.1","loop_enabled":true
+        }),
+    );
+    rpc(
+        &mut h,
+        "create_track",
+        json!({
+            "name":"Drops","synth_patch":{"waveform":"sine","attack_secs":0.001,"release_secs":0.01}
+        }),
+    );
+    rpc(
+        &mut h,
+        "write_midi_notes",
+        json!({
+            "track":"Drops","clip_name":"Echo at the seam","clip_length":"1 bar",
+            "notes":[{"start":"3749t","duration":"57t","pitch":76,"velocity":97}]
+        }),
+    );
+    rpc(
+        &mut h,
+        "mount_plugin",
+        json!({
+            "track":"Drops","slot":"effect","plugin":"org.overdaw.delay",
+            "params":{"Time":400,"Feedback":0,"Mix":0,"Sync":0}
+        }),
+    );
+
+    let render = |h: &mut TestHost, name: &str, auto: bool, tail: f32| {
+        let path = dir.path().join(name);
+        rpc(
+            h,
+            "bounce_and_analyze",
+            json!({
+                "output_path":path,"range":"loop","format":"float32","sample_rate":48000,
+                "tail_secs":tail,"auto_plugin_tail":auto,"analyze_tracks":false,"musical_review":false
+            }),
+        );
+        daw_engine::decode_audio_file(&path)
+            .unwrap()
+            .left_slice()
+            .to_vec()
+    };
+    let frames = 96_000;
+    // The unautomated dry delay is truly tail-free, not a reason to add arbitrary silence.
+    assert_eq!(render(&mut h, "dry.wav", true, 0.).len(), frames);
+    rpc(
+        &mut h,
+        "edit_automation",
+        json!({
+            "track":"Drops","slot":"effect","effect_index":0,"lane":"parameter","param_id":4,
+            "enabled":true,"replace":true,"value_unit":"normalized",
+            "points":[{"position":"0t","value":0},{"position":"3500t","value":0},{"position":"3600t","value":1}]
+        }),
+    );
+    let manual = render(&mut h, "manual.wav", false, 0.7);
+    let automatic = render(&mut h, "automatic.wav", true, 0.);
+    let last = manual.iter().rposition(|s| s.abs() > 0.001).unwrap();
+    assert!(
+        last > frames + 16_000,
+        "manual tail never reached the delayed drop"
+    );
+    assert!(
+        automatic.len() > last,
+        "auto-tail truncated the audible drop at {last}"
+    );
+    let max_error = automatic[..=last]
+        .iter()
+        .zip(&manual[..=last])
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0_f32, f32::max);
+    assert_eq!(
+        max_error, 0.0,
+        "auto and manual exports must null through the audible echo"
+    );
+}

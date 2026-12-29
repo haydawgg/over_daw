@@ -15,6 +15,58 @@ fn call(h: &mut TestHost, name: &str, args: Value) -> Result<Value, String> {
 }
 
 #[test]
+fn global_tempo_cannot_silently_relink_different_microphone_takes() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    h.project.transport.bpm = 120.0;
+    let close = h.project.add_track("Close").unwrap();
+    let room = h.project.add_track("Room").unwrap();
+    for id in [close, room] {
+        h.project.track_mut(id).unwrap().edit_group = 1;
+    }
+    let mut mic = |track, name, ticks, follow| {
+        let id = h
+            .project
+            .add_audio_clip(track, name, "original.wav", 0, ticks)
+            .unwrap();
+        let c = h.project.audio_clip_mut(track, id).unwrap();
+        c.follow_tempo = follow;
+        c.source_window_secs = Some(ticks as f64 / 1920.0);
+        id
+    };
+    let a = mic(close, "Close take", 5760, false);
+    mic(close, "Different close take", 7680, false);
+    let b = mic(room, "Room take", 5760, true);
+    let spare = mic(room, "Different room take", 4320, true);
+    let original = h.project.clone();
+    // At 90 BPM the close take would be 4320 ticks, aligning with the
+    // wrong room take; *both* original microphones would still have a match.
+    for dry in [true, false] {
+        let err = call(
+            &mut h,
+            "batch",
+            json!({"dry_run":dry,"actions":[
+                {"tool":"set_tempo_meter_loop","args":{"bpm":90}}
+            ]}),
+        )
+        .unwrap_err();
+        assert!(err.contains("linked microphones"), "{err}");
+        assert_eq!(h.project, original);
+        assert_eq!(h.edits.history().undo_len(), 0);
+    }
+    call(
+        &mut h,
+        "edit_audio_clips",
+        json!({"operation":"mute","track":close,"clip_id":a}),
+    )
+    .unwrap();
+    assert!(h.project.audio_clip(room, b).unwrap().muted);
+    assert!(!h.project.audio_clip(room, spare).unwrap().muted);
+    call(&mut h, "undo", json!({})).unwrap();
+    assert_eq!(h.project, original);
+}
+
+#[test]
 fn timeline_sample_search_preview_apply_undo_reopen_and_render_across_tempo() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Voice 440.wav");
@@ -706,4 +758,91 @@ fn tempo_only_edit_receipt_binds_audible_audio() {
     )
     .unwrap_err();
     assert!(err.contains("Source audio changed"), "{err}");
+}
+
+#[test]
+fn repitched_audio_edit_keeps_the_original_audio_at_the_cut() {
+    let d = tempfile::tempdir().unwrap();
+    let src = d.path().join("Changing tone.wav");
+    // A chirp (rather than a periodic test tone) detects replay of the wrong source second.
+    let rate = 8000;
+    let chirp: Vec<_> = (0..8 * rate)
+        .map(|n| {
+            let t = f64::from(n) / f64::from(rate);
+            (0.3 * (std::f64::consts::TAU * (101. * t + 17.5 * t * t)).sin()) as f32
+        })
+        .collect();
+    write_test_stereo_wav(&src, rate, &chirp, &chirp);
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    h.project.transport.bpm = 120.;
+    let tid = h.project.add_track("Tape").unwrap();
+    call(&mut h, "search_samples", json!({"folder":d.path()})).unwrap();
+    let c = call(
+        &mut h,
+        "place_audio_sample",
+        json!({"sample_path":src,"track_id":tid,"start_tick":0}),
+    )
+    .unwrap()["clip_id"]
+        .as_u64()
+        .unwrap();
+    call(
+        &mut h,
+        "edit_audio_clips",
+        json!({"track":tid,"clip_id":c,"operation":"resize","length":"5760t"}),
+    )
+    .unwrap();
+    fn bounce(h: &mut TestHost, path: &std::path::Path) -> Vec<f32> {
+        call(h,"bounce_and_analyze",json!({"output_path":path,"format":"float32","sample_rate":48000,"range":"song","tail_secs":0,"analyze_tracks":false})).unwrap();
+        daw_engine::decode_audio_file(path)
+            .unwrap()
+            .left_slice()
+            .to_vec()
+    }
+    for (pitch, follow) in [
+        (12, false),
+        (-12, false),
+        (0, false),
+        (12, true),
+        (-12, true),
+    ] {
+        let clip = h.project.audio_clip_mut(tid, c).unwrap();
+        clip.stretch_mode = daw_core::StretchMode::Repitch;
+        clip.pitch_semitones = pitch;
+        clip.offset_secs = 0.25;
+        clip.follow_tempo = follow;
+        clip.source_window_secs = follow.then_some(1.5);
+        let original = bounce(
+            &mut h,
+            &d.path().join(format!("before-{pitch}-{follow}.wav")),
+        );
+        for op in ["trim_start", "split"] {
+            let edit = call(
+                &mut h,
+                "edit_audio_clips",
+                json!({"operation":op,"track":tid,"clip_id":c,"position":"1920t"}),
+            )
+            .unwrap();
+            let right = edit["clip_id"].as_u64().unwrap();
+            let rendered = bounce(
+                &mut h,
+                &d.path().join(format!("after-{pitch}-{follow}-{op}.wav")),
+            );
+            let err = original[49000..140000]
+                .iter()
+                .zip(&rendered[49000..140000])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                err < 2e-5,
+                "{pitch} semitones, follow={follow} / {op}: retained PCM peak difference {err}"
+            );
+            let expected =
+                0.25 + (if follow { 0.5 } else { 1.0 }) * 2.0_f64.powf(f64::from(pitch) / 12.);
+            assert!(
+                (h.project.audio_clip(tid, right).unwrap().offset_secs - expected).abs() < 1e-12
+            );
+            call(&mut h, "undo", json!({})).unwrap();
+        }
+    }
 }

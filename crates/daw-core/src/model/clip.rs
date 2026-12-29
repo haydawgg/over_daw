@@ -880,6 +880,64 @@ impl AudioClip {
         f32::from(self.pitch_semitones) + self.detune_cents * 0.01
     }
 
+    /// Source seconds per timeline second for a cycle scheduled without an offline
+    /// render. The renderer and non-destructive editing must use identical limits.
+    #[must_use]
+    pub fn direct_playback_rate(
+        &self,
+        tempo: &TempoMap,
+        start_tick: u64,
+        end_tick: u64,
+        cycle: u64,
+    ) -> f64 {
+        if self.stretch_mode != StretchMode::Repitch {
+            return 1.0;
+        }
+        let pitch_ratio = 2.0_f64.powf(f64::from(self.total_pitch_semitones()) / 12.0);
+        let tempo_ratio = if self.follow_tempo {
+            let target_secs =
+                (tempo.tick_to_seconds(end_tick) - tempo.tick_to_seconds(start_tick)).max(1e-6);
+            let source_secs = self.source_duration_secs(tempo)
+                * (end_tick.saturating_sub(start_tick) as f64 / cycle.max(1) as f64);
+            (source_secs / target_secs).clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        (pitch_ratio * tempo_ratio).clamp(0.125, 8.0)
+    }
+
+    /// Convert the nominal edit position to the physical source cursor for a
+    /// directly played repitch cycle. Duration and warp coordinates stay nominal;
+    /// only the new file origin (and take offsets) should advance.
+    pub(super) fn edit_source_origin(&self, tick: u64, tempo: &TempoMap, nominal_secs: f64) -> f64 {
+        if self.stretch_mode != StretchMode::Repitch || !self.warp_markers.is_empty() {
+            return nominal_secs;
+        }
+        let cycle = if self.looped {
+            self.loop_cycle_ticks()
+        } else {
+            self.length_ticks.max(1)
+        };
+        let cycle_start = if self.looped {
+            tick - tick.saturating_sub(self.start_tick) % cycle
+        } else {
+            self.start_tick
+        };
+        let cycle_end = cycle_start.saturating_add(cycle).min(self.end_tick());
+        // Follow-tempo cycles spanning tempo changes are rendered in independent
+        // offline spans. Their nominal warp coordinates are not a direct-rate cursor.
+        if self.follow_tempo
+            && tempo
+                .change_ticks_between(tick.min(cycle_start), cycle_end)
+                .next()
+                .is_some()
+        {
+            return nominal_secs;
+        }
+        let elapsed = tempo.tick_to_seconds(tick) - tempo.tick_to_seconds(cycle_start);
+        self.offset_secs + elapsed * self.direct_playback_rate(tempo, cycle_start, cycle_end, cycle)
+    }
+
     /// Whether the clip needs a pitch-shifting render.
     #[must_use]
     pub fn has_pitch_shift(&self) -> bool {

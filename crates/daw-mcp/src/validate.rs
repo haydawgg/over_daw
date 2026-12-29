@@ -11,8 +11,8 @@
 //! `const`, `minimum`, `maximum`, `minItems`, `maxItems`, `items`,
 //! `required`, `properties`, `additionalProperties`, `oneOf` and `anyOf`.
 //! An object schema that lists `properties` is closed unless it sets
-//! `additionalProperties: true`; free-form maps (plug-in `params`,
-//! `synth_patch`) declare no properties and stay open. String enums match
+//! `additionalProperties: true`; free-form maps (such as plug-in `params`,
+//! which are keyed by the specified plug-in) declare no properties and stay open. String enums match
 //! case-insensitively after trimming, and [`canonical_tool_args`] then
 //! rewrites them to the spelling the schema lists: several tools compare
 //! those strings exactly, so `"Read"` or `"Stop"` used to pass validation
