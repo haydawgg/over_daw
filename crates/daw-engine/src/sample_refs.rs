@@ -651,7 +651,7 @@ pub fn expand_for_plugin_in_reporting<'a>(
         for path in &paths {
             let relative = std::path::Path::new(path);
             let resolved = match base.filter(|_| relative.is_relative()) {
-                Some(base) => base.join(relative),
+                Some(base) => daw_core::file_io::project_media_path(base, path),
                 None => relative.to_path_buf(),
             };
             if !resolved.is_file() {
@@ -667,10 +667,13 @@ pub fn expand_for_plugin_in_reporting<'a>(
         if let Some(base) = base
             && let Some(path) = paths.iter().find(|path| {
                 let relative = std::path::Path::new(path);
-                relative.is_relative() && base.join(relative).is_file()
+                relative.is_relative()
+                    && daw_core::file_io::project_media_path(base, path).is_file()
             })
         {
-            let absolute = base.join(path).to_string_lossy().into_owned();
+            let absolute = daw_core::file_io::project_media_path(base, path)
+                .to_string_lossy()
+                .into_owned();
             if let Some(rewritten) =
                 remap_sample_ref_paths(plugin_id, blob, |_| Some(absolute.clone()))
             {
@@ -684,7 +687,7 @@ pub fn expand_for_plugin_in_reporting<'a>(
         let joined;
         let resolved = match base.filter(|_| relative.is_relative()) {
             Some(base) => {
-                joined = base.join(relative);
+                joined = daw_core::file_io::project_media_path(base, path);
                 joined.as_path()
             }
             None => relative,
@@ -1178,6 +1181,32 @@ mod tests {
         let state = set_pad_sample_ref(&[], 0, &meta, SampleRef::whole("kick.wav"));
         let metas = daw_plugins::parse_pad_metas(&state);
         assert_eq!(metas[0].sample_rate, 44_100);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn windows_authored_sampler_reads_the_relocated_sample_without_timeline_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("Media");
+        std::fs::create_dir(&media).unwrap();
+        let wav = media.join("reed.wav");
+        crate::audio_input::write_recording_wav(&wav, 48_000, &[0.2; 960]).unwrap();
+        let expand = |path: String| {
+            let state = pack_sampler_ref_state(&[], &SampleRef::whole(path), None);
+            expand_for_plugin_in(
+                daw_plugins::SAMPLER_ID,
+                &state,
+                &mut crate::AudioBufferCache::default(),
+                Some(dir.path()),
+            )
+            .unwrap()
+            .into_owned()
+        };
+        let portable = expand(r"Media\reed.wav".into());
+        assert_eq!(portable, expand(wav.to_string_lossy().into_owned()));
+        let literal = dir.path().join(r"Media\reed.wav");
+        crate::audio_input::write_recording_wav(&literal, 48_000, &[0.6; 960]).unwrap();
+        assert_ne!(portable, expand(r"Media\reed.wav".into()));
     }
 
     #[test]

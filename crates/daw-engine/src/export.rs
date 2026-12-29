@@ -1998,7 +1998,7 @@ fn validate_destination(
     let project_dir = project_path.and_then(Path::parent);
     for sample in crate::sample_refs::project_sample_paths(project) {
         let source = match project_dir {
-            Some(dir) => dir.join(sample),
+            Some(dir) => daw_core::file_io::project_media_path(dir, &sample),
             None => sample.into(),
         };
         if paths_refer_to_same_file(path, &source)? {

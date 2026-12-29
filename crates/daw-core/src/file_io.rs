@@ -4,6 +4,29 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+/// Resolve a stored media reference relative to its project folder. On Unix,
+/// an old Windows relative path may use backslashes. Prefer the exact native
+/// spelling (a backslash is a valid filename character), then the translated
+/// spelling only when it identifies an existing file. Do not reinterpret
+/// drive-qualified, rooted or absolute names as legacy relative paths.
+#[must_use]
+pub fn project_media_path(folder: &Path, reference: &str) -> PathBuf {
+    let literal = folder.join(reference);
+    #[cfg(not(windows))]
+    if Path::new(reference).is_relative()
+        && reference.contains('\\')
+        && !reference.starts_with('\\')
+        && reference.as_bytes().get(1) != Some(&b':')
+        && !literal.exists()
+    {
+        let translated = folder.join(reference.replace('\\', "/"));
+        if translated.is_file() {
+            return translated;
+        }
+    }
+    literal
+}
+
 /// Bound the actual read as well as checking the size of the open file:
 /// a file can grow while we read it. Never parse a truncated prefix.
 pub fn read_limited(path: &Path, limit: u64, kind: &str) -> io::Result<Vec<u8>> {

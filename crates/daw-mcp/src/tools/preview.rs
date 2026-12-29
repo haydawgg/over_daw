@@ -176,7 +176,14 @@ impl BatchPreview {
     }
 }
 
-type MediaReceipt = Vec<(std::path::PathBuf, Option<[u8; 32]>)>;
+#[derive(Clone)]
+struct MediaReceipt {
+    folder: std::path::PathBuf,
+    // Keep the spelling the project used, not only the path found at staging.
+    // A native literal filename can appear or disappear before approval,
+    // changing which recording the legacy-compatible lookup would render.
+    sources: Vec<(String, Option<[u8; 32]>)>,
+}
 
 fn file_digest(path: &std::path::Path) -> Result<Option<[u8; 32]>, String> {
     use sha2::{Digest, Sha256};
@@ -223,13 +230,13 @@ fn capture_changed_media_receipt(
     for t in after.tracks.iter().filter(|t| dependencies.contains(&t.id)) {
         for c in t.audio_clips.iter().chain(&t.frozen) {
             if !c.file_path.is_empty() {
-                paths.insert(root.join(&c.file_path));
+                paths.insert(c.file_path.clone());
             }
         }
         for cfg in t.clap_instrument.iter().chain(&t.clap_effects) {
             for name in daw_engine::sample_refs::sample_ref_paths(&cfg.plugin_id, &cfg.state_blob) {
                 if !name.is_empty() {
-                    paths.insert(root.join(name));
+                    paths.insert(name);
                 }
             }
         }
@@ -252,7 +259,7 @@ fn capture_changed_media_receipt(
                 .filter(|c| !c.muted && c.gain > 0.0)
             {
                 if !c.file_path.is_empty() {
-                    paths.insert(root.join(&c.file_path));
+                    paths.insert(c.file_path.clone());
                 }
             }
             if !t.is_frozen() {
@@ -266,7 +273,7 @@ fn capture_changed_media_receipt(
                         daw_engine::sample_refs::sample_ref_paths(&cfg.plugin_id, &cfg.state_blob)
                     {
                         if !name.is_empty() {
-                            paths.insert(root.join(name));
+                            paths.insert(name);
                         }
                     }
                 }
@@ -275,20 +282,28 @@ fn capture_changed_media_receipt(
         for cfg in after.master_effects.iter().filter(|cfg| !cfg.bypassed) {
             for name in daw_engine::sample_refs::sample_ref_paths(&cfg.plugin_id, &cfg.state_blob) {
                 if !name.is_empty() {
-                    paths.insert(root.join(name));
+                    paths.insert(name);
                 }
             }
         }
     }
-    paths
-        .iter()
-        .map(|p| Ok((p.clone(), file_digest(p)?)))
-        .collect()
+    let sources = paths
+        .into_iter()
+        .map(|name| {
+            let digest = file_digest(&daw_core::file_io::project_media_path(root, &name))?;
+            Ok::<_, String>((name, digest))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(MediaReceipt {
+        folder: root.to_owned(),
+        sources,
+    })
 }
 
 fn verify_media_receipt(receipt: &MediaReceipt) -> Result<(), String> {
-    for (path, expected) in receipt {
-        if file_digest(path)? != *expected {
+    for (reference, expected) in &receipt.sources {
+        let path = daw_core::file_io::project_media_path(&receipt.folder, reference);
+        if file_digest(&path)? != *expected {
             return Err(
                 "Source audio changed since this preview was staged. Run a new dry run to pick up the updated file.".into(),
             );

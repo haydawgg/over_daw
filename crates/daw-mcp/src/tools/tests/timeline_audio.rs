@@ -596,3 +596,46 @@ fn master_compressor_approval_binds_detector_only_source_but_not_muted_tracks() 
     call(&mut h, "undo", json!({})).unwrap();
     assert_eq!(h.project, original);
 }
+
+#[cfg(unix)]
+#[test]
+fn reopened_windows_clip_verifies_the_same_recording_that_renders() {
+    let dir = tempfile::tempdir().unwrap();
+    let media = dir.path().join("Media");
+    std::fs::create_dir(&media).unwrap();
+    let wav = media.join("print.wav");
+    write_test_stereo_wav(&wav, 48_000, &[0.1; 480], &[0.1; 480]);
+    let original_bytes = std::fs::read(&wav).unwrap();
+    let mut h = TestHost {
+        project_path: Some(dir.path().join("session.overdaw.json")),
+        ..TestHost::default()
+    };
+    let t = h.project.tracks[0].id;
+    h.project
+        .add_audio_clip(t, "Print", r"Media\print.wav", 0, 480)
+        .unwrap();
+    let initial = h.project.clone();
+    let depth = h.edits.undo_len();
+    let staged = call(&mut h, "batch", json!({"dry_run":true, "actions":[{"tool":"set_track_mix","args":{"track":t,"volume":0.41}}]})).unwrap();
+    let approval = json!({"preview_id": staged["preview_id"]});
+    write_test_stereo_wav(&wav, 48_000, &[0.6; 480], &[0.3; 480]);
+    let err = call(&mut h, "apply_preview", approval.clone()).unwrap_err();
+    assert!(err.contains("Source audio changed"), "{err}");
+    assert_eq!(h.project, initial);
+    assert_eq!(h.edits.undo_len(), depth);
+    std::fs::write(&wav, &original_bytes).unwrap();
+    // A real filename containing a backslash takes precedence on Unix. If one
+    // appears after staging, the renderer will select those bytes instead.
+    let literal = dir.path().join(r"Media\print.wav");
+    write_test_stereo_wav(&literal, 48_000, &[0.4; 480], &[0.2; 480]);
+    assert!(
+        call(&mut h, "apply_preview", approval.clone())
+            .unwrap_err()
+            .contains("Source audio changed")
+    );
+    assert_eq!(h.project, initial);
+    std::fs::remove_file(literal).unwrap();
+    call(&mut h, "apply_preview", approval).unwrap();
+    assert_eq!(h.project.track(t).unwrap().volume, 0.41);
+    assert_eq!(h.edits.undo_len(), depth + 1);
+}

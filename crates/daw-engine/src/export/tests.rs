@@ -392,6 +392,20 @@ fn exports_protect_project_relative_sampler_media_and_its_aliases() {
         validate_export_destination(&project, relative, None),
         Err(ExportError::ProtectedDestination)
     ));
+    // Moving a Windows-authored sampler project must not make its actual
+    // recording (or another link to it) available as an export destination.
+    let legacy = crate::sample_refs::SampleRef::whole(r"Samples\kick.wav");
+    project.tracks[0]
+        .clap_instrument
+        .as_mut()
+        .unwrap()
+        .state_blob = crate::sample_refs::pack_sampler_ref_state(&[], &legacy, None).into();
+    for destination in [&source, &alias] {
+        assert!(matches!(
+            validate_export_destination(&project, destination, Some(&project_path)),
+            Err(ExportError::ProtectedDestination)
+        ));
+    }
 }
 
 #[test]

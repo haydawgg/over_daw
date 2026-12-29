@@ -77,18 +77,7 @@ pub fn resolve_paths(project: &mut Project, project_file: &Path) {
             return None;
         }
         // Never adopt an unrelated same-name file from the launch folder.
-        let mut source = folder.join(relative);
-        if !cfg!(windows)
-            && reference.contains('\\')
-            && !reference.starts_with('\\')
-            && reference.as_bytes().get(1) != Some(&b':')
-            && !source.exists()
-        {
-            let legacy = folder.join(reference.replace('\\', "/"));
-            if legacy.is_file() {
-                source = legacy;
-            }
-        }
+        let source = daw_core::file_io::project_media_path(folder, reference);
         std::path::absolute(source)
             .ok()
             .map(|absolute| absolute.to_string_lossy().into_owned())
