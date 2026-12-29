@@ -18,7 +18,7 @@ point**: the user's ears and requests outrank it.
    (trap, drill, boom bap) or fill the gaps between kicks (house offbeat bass).
    Only one low-end sound should own each moment.
 4. **Harmony and melody in the key.** Chords first, then a sparse melody that
-   leaves room for a vocal. Call `analyze_harmony` to confirm the key.
+   leaves room for a vocal. Call `analyze_harmony` for a MIDI-based key estimate. It considers possible mixer routes in the selected range, including enabled fader, VCA, send and master gain automation; it is not rendered or note-local audibility analysis. Inferred scale tones and phrase sketches use the same evidence. Supply the intended key explicitly when the arrangement or effect tails make the evidence ambiguous.
 5. **Arrange in three or more sections.** Plan which tracks play in each
    section before writing clips (see "Three sections, not two" below). An
    intro followed by everything to the end is only two. Drop the kick for a

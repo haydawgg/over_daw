@@ -1,5 +1,6 @@
 //! Half-open sounding intervals. Chord labels describe pitch sets, never correctness.
 use super::*;
+use crate::tools::arrangement::{level_may_open, send_may_open};
 use std::collections::HashSet;
 
 const SHAPES: &[(&str, &[u8])] = &[
@@ -102,13 +103,16 @@ fn segment(notes: &[&Note], notes_total: usize, weight: &[f64; 12], from: u64, t
         "notes":evidence,"notes_total":notes_total})
 }
 
-/// Find tracks with a path to a static audible destination. Walk backwards so
-/// shared group/return paths are visited once, even with many parallel sends.
-fn audible_tracks(p: &Project) -> HashSet<u64> {
+/// Find tracks with a possible path to a destination within this musical
+/// window. Walk backwards so shared group/return paths are visited once,
+/// even with many parallel sends. This is conservative route evidence, not
+/// sample or note-local playback analysis.
+fn audible_tracks(p: &Project, during: [u64; 2]) -> HashSet<u64> {
     let any_solo = p.tracks.iter().any(|t| t.solo && !t.is_return());
     let mut sources = HashMap::<u64, Vec<u64>>::new();
     let mut sinks = Vec::new();
     let mut external_midi = Vec::new();
+    let master_open = level_may_open(&p.master_volume_automation, p.master_volume, Some(during));
     for t in &p.tracks {
         let vca = t.vca.and_then(|id| p.track(id)).filter(|bus| bus.is_vca());
         if t.muted
@@ -122,17 +126,19 @@ fn audible_tracks(p: &Project) -> HashSet<u64> {
         if t.midi_output_port.is_some() {
             external_midi.push(t.id);
         }
-        let post = t.volume > 0. && vca.is_none_or(|v| v.volume > 0.);
+        let post = crate::tools::fader_may_open_during(p, t, during);
         if post {
             if let Some(bus) = t.output_bus {
                 sources.entry(bus).or_default().push(t.id);
-            } else if t.hardware_output.is_some() || p.master_volume > 0. {
+            } else if t.hardware_output.is_some() || master_open {
                 sinks.push(t.id);
             }
         }
-        for send in &t.sends {
-            if send.level > 0. && (post || send.pre_fader) {
-                sources.entry(send.return_id).or_default().push(t.id);
+        // Engine routing also exposes automation-only sends whose static
+        // post-fader level is zero and hence has no TrackSend entry.
+        for (ret, level, pre) in t.routing().3 {
+            if ret != 0 && (pre || post) && send_may_open(t, ret, level, Some(during)) {
+                sources.entry(ret).or_default().push(t.id);
             }
         }
     }
@@ -164,7 +170,9 @@ pub(in crate::tools) fn harmony(p: &Project, a: &Map<String, Value>) -> Result<V
     let mut notes = Vec::new();
     let mut partial = false;
     let mut remaining = 50_000_u64;
-    let audible = audible_tracks(p);
+    // The musical selection is half-open; the next section's first tick
+    // is not evidence for notes in this range.
+    let audible = audible_tracks(p, [start, end - 1]);
     'tracks: for t in p
         .tracks
         .iter()
@@ -306,6 +314,6 @@ pub(in crate::tools) fn harmony(p: &Project, a: &Map<String, Value>) -> Result<V
     Ok(
         json!({"key_estimate":estimate(&weights,false),"bars":bars.iter().map(|(bar,w)|json!({"bar":bar,"triad":estimate(w,true)})).collect::<Vec<_>>(),
     "segments":segments,"partial":partial,"start_tick":start,"end_tick":end,
-    "basis":"MIDI gates and named rack pitches. Static mute, VCA, faders, solo, buses, sends and MIDI output routing; hardware availability is not measured. No audio, pedal, tuning or automation analysis. Inversion 0 means root, null means unknown or non-chord bass. Tension and passing motion are possibilities, not errors."}),
+    "basis":"MIDI gates and named rack pitches. Mute, solo and possible audio/MIDI routes in this window, including active fader, VCA, send and master gain automation. A route that may open is not evidence of its exact note-local gain; hardware availability is not measured. No rendered audio, plug-in parameter, pedal or tuning analysis. Inversion 0 means root, null means unknown or non-chord bass. Tension and passing motion are possibilities, not errors."}),
     )
 }

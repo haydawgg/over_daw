@@ -548,3 +548,135 @@ fn mixer_snapshot_ignores_deleted_source_strip_but_not_missing_return() {
     assert!(error.contains("Cannot restore 1 saved sends"), "{error}");
     assert_eq!(h.project, without_room);
 }
+
+fn held_level(value: f32) -> daw_core::AutomationLane {
+    use daw_core::{AutomationLane, AutomationPoint};
+    AutomationLane {
+        enabled: true,
+        points: vec![
+            AutomationPoint {
+                tick: 0,
+                value,
+                curve: 0.,
+            },
+            AutomationPoint {
+                tick: 3839,
+                value,
+                curve: 0.,
+            },
+        ],
+    }
+}
+
+#[test]
+fn harmony_and_phrase_sketch_match_muted_control_when_automation_silences_chords() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    let bed = h.project.add_track("Bed").unwrap();
+    let parked = h.project.add_track("Parked").unwrap();
+    let dest = h.project.add_track("Response").unwrap();
+    let c = h.project.add_clip(bed, "D minor", 0, 3840).unwrap();
+    for pitch in [50, 53, 57] {
+        h.project.add_note(bed, c, pitch, 90, 120, 2800).unwrap();
+    }
+    let c = h.project.add_clip(parked, "Alternate", 0, 3840).unwrap();
+    for pitch in [66, 70, 73, 78, 82, 85, 90, 94, 97] {
+        h.project.add_note(parked, c, pitch, 90, 0, 3700).unwrap();
+    }
+    h.project.track_mut(parked).unwrap().volume_automation = held_level(0.);
+    let a = call(&mut h, "analyze_harmony", json!({}));
+    let s = call(&mut h, "suggest_phrase_contour", json!({"track":dest}));
+    h.project.track_mut(parked).unwrap().muted = true;
+    let b = call(&mut h, "analyze_harmony", json!({}));
+    let control = call(&mut h, "suggest_phrase_contour", json!({"track":dest}));
+    assert_eq!(a["key_estimate"], "D minor");
+    assert_eq!(a["segments"], b["segments"]);
+    assert_eq!(s["candidates"], control["candidates"]);
+    // Disabled automation is not silence: the static fader drives playback.
+    let row = h.project.track_mut(parked).unwrap();
+    row.muted = false;
+    row.volume_automation.enabled = false;
+    let audible = call(&mut h, "analyze_harmony", json!({}));
+    assert_ne!(audible["segments"], b["segments"]);
+}
+
+#[test]
+fn harmony_and_phrase_sketch_include_automation_opened_group_and_master() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    let keys = h.project.add_track("Keys").unwrap();
+    let bus = h.project.add_group_track("Bus").unwrap();
+    let dest = h.project.add_track("Response").unwrap();
+    assert!(h.project.set_output_bus(keys, Some(bus)));
+    let c = h.project.add_clip(keys, "Eb minor", 0, 3840).unwrap();
+    for pitch in [51, 54, 58] {
+        h.project.add_note(keys, c, pitch, 90, 0, 3840).unwrap();
+    }
+    let row = h.project.track_mut(bus).unwrap();
+    row.volume = 0.;
+    row.volume_automation = held_level(0.68);
+    h.project.master_volume = 0.;
+    h.project.master_volume_automation = held_level(0.72);
+    let before = call(&mut h, "analyze_harmony", json!({}));
+    assert_eq!(before["segments"][0]["chord"], "Eb minor");
+    let sketch = call(&mut h, "suggest_phrase_contour", json!({"track":dest}));
+    assert_eq!(sketch["estimate_scope"], "project_fallback");
+    let row = h.project.track_mut(bus).unwrap();
+    row.volume = 0.68;
+    row.volume_automation.enabled = false;
+    h.project.master_volume = 0.72;
+    h.project.master_volume_automation.enabled = false;
+    let control = call(&mut h, "analyze_harmony", json!({}));
+    let control_sketch = call(&mut h, "suggest_phrase_contour", json!({"track":dest}));
+    assert_eq!(before["segments"], control["segments"]);
+    assert_eq!(sketch["candidates"], control_sketch["candidates"]);
+}
+
+#[test]
+fn harmony_automation_respects_window_boundaries_send_taps_and_external_midi() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    let t = h.project.add_track("Chord").unwrap();
+    let bus = h.project.add_group_track("Silent group").unwrap();
+    let ret = h.project.add_return_track("Wet return").unwrap();
+    let c = h.project.add_clip(t, "Chord", 0, 7680).unwrap();
+    for start in [0, 3840] {
+        for pitch in [60, 64, 67] {
+            h.project.add_note(t, c, pitch, 90, start, 960).unwrap();
+        }
+    }
+    let read = |h: &mut TestHost, start: u64| {
+        call(h, "analyze_harmony", json!({"start":{"ticks":start}}))["segments"][0]["chord"].clone()
+    };
+    let row = h.project.track_mut(t).unwrap();
+    row.volume_automation = held_level(0.);
+    row.volume_automation.insert_point(3840, 0.68);
+    assert_eq!(read(&mut h, 0), Value::Null);
+    assert_eq!(read(&mut h, 3840), "C major");
+
+    assert!(h.project.set_output_bus(t, Some(bus)));
+    h.project.track_mut(bus).unwrap().muted = true;
+    assert!(h.project.set_send_level_and_tap(t, ret, 0.5, Some(true)));
+    assert_eq!(read(&mut h, 0), "C major", "pre-fader bypass");
+    h.project
+        .track_mut(t)
+        .unwrap()
+        .send_automation
+        .push(daw_core::SendLane {
+            return_id: ret,
+            lane: held_level(0.),
+        });
+    assert_eq!(read(&mut h, 0), Value::Null, "automation shuts the send");
+    // A positive post-fader automation-only send has no static TrackSend.
+    assert!(h.project.set_send_level_and_tap(t, ret, 0., Some(false)));
+    h.project.track_mut(t).unwrap().send_automation[0].lane = held_level(0.5);
+    assert_eq!(read(&mut h, 0), Value::Null, "post follows zero fader");
+    assert_eq!(read(&mut h, 3840), "C major", "automation-only route");
+    h.project.track_mut(ret).unwrap().muted = true;
+    h.project.track_mut(t).unwrap().midi_output_port = Some("External test synth".into());
+    assert_eq!(
+        read(&mut h, 0),
+        "C major",
+        "external MIDI bypasses audio fader"
+    );
+}

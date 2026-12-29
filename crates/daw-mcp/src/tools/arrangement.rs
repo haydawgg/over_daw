@@ -236,7 +236,7 @@ pub fn master_path(p: &Project, source: &Track) -> bool {
 /// range. An enabled fader/send lane takes precedence over its static knob;
 /// monotonic segment interpolation cannot open a level between two zero
 /// endpoints. Include the endpoint held by the stopped transport's tail.
-fn level_may_open(
+pub(super) fn level_may_open(
     lane: &daw_core::AutomationLane,
     fallback: f32,
     during: Option<[u64; 2]>,
@@ -262,7 +262,7 @@ fn fader_may_open(p: &Project, t: &Track, during: Option<[u64; 2]>) -> bool {
             .is_none_or(|v| !v.muted && level_may_open(&v.volume_automation, v.volume, during))
 }
 
-fn send_may_open(t: &Track, ret: u64, level: f32, during: Option<[u64; 2]>) -> bool {
+pub(super) fn send_may_open(t: &Track, ret: u64, level: f32, during: Option<[u64; 2]>) -> bool {
     t.send_automation
         .iter()
         .find(|a| a.return_id == ret && a.lane.is_active())

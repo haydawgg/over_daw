@@ -886,7 +886,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
     let tones = json!({"track":target,"key":string,"mode":{"enum":["major","minor","harmonic_minor","dorian","phrygian","lydian","mixolydian","locrian","ionian","aeolian"]},"low":{},"high":{},"chord_degree":{"type":"integer","minimum":1,"maximum":7},"start":position,"bars":{"type":"integer","minimum":1,"maximum":8}});
     add(
         "get_scale_tones",
-        "Read degrees, seventh chord and MIDI pitches between inclusive low/high (note names or MIDI). Supply a tonic like Eb or estimate from the selected track and bars.",
+        "Read degrees, seventh chord and MIDI pitches between inclusive low/high (note names or MIDI). Supply a tonic like Eb or estimate from MIDI and possible mix routes in the selected track and bars (not rendered audio).",
         &[],
         tones.clone(),
     );
@@ -894,7 +894,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
     sketch.as_object_mut().unwrap().extend(json!({"clip_id":id,"role":{"enum":["hook","bass","counter_melody"]},"density":{"type":"integer","minimum":1,"maximum":16},"pocket":{"enum":["straight","push","behind","swing"]},"track":target,"seed":id,"chromatic":{"type":"boolean"},"repeat":{"type":"boolean"}}).as_object().unwrap().clone());
     add(
         "suggest_phrase_contour",
-        "Read three sketches at a bar boundary. Density is attacks per bar. Supply a free pitched destination for dry-run batches. With clip_id, offer only ending changes in the existing line, preserving its rhythm and density. No project edits.",
+        "Read three sketches at a bar boundary. Density is attacks per bar. Supply a free pitched destination for dry-run batches. With clip_id, offer only ending changes in the existing line, preserving its rhythm and density. Automatic key estimates use MIDI and possible mix routes; supply the intended key if uncertain. No project edits.",
         &[],
         sketch,
     );
@@ -906,7 +906,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
     );
     add(
         "analyze_harmony",
-        "Inspect MIDI harmony, changes, bass, alternate readings and tones from start for 1–64 bars. Optional exclusive end inside the window. Tension is descriptive.",
+        "Inspect MIDI harmony, changes, bass, alternate readings and tones from start for 1–64 bars. Optional exclusive end inside the window. Accounts for possible mix routes including active gain automation; note-local audibility and rendered audio are not measured. Tension is descriptive.",
         &[],
         json!({"track":target,"start":position,"end":position,"bars":bars}),
     );
