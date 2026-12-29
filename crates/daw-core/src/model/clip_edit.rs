@@ -716,37 +716,13 @@ impl Project {
             return false;
         }
         let tempo = self.tempo_map();
-        // Take offsets shift by the source distance from the clip start to
-        // the piece start. Use the wrapped position: on a looped clip a
-        // cycle-aligned piece restarts at the window start, so a boundary
-        // there must not shift takes by a whole cycle (unlike
-        // `source_secs_between`, whose interval-end unwraps boundaries).
-        let offset_delta = |abs_from: u64, abs_to: u64| {
-            (original.source_secs_at_tick(abs_to, &tempo)
-                - original.source_secs_at_tick(abs_from, &tempo))
-            .max(0.0)
-        };
-        let sliced_takes = |piece_start: u64| -> Vec<AudioTake> {
-            let delta = offset_delta(clip_start, piece_start);
-            original
-                .takes
-                .iter()
-                .map(|t| AudioTake {
-                    recording_gaps: t.recording_gaps.clone(),
-                    recording_errors: t.recording_errors,
-                    name: t.name.clone(),
-                    file_path: t.file_path.clone(),
-                    offset_secs: (t.offset_secs + delta).max(0.0),
-                })
-                .collect()
-        };
         let mut next_id = self.next_id.max(1);
         let mut allocate = || {
             let id = next_id;
             next_id = next_id.saturating_add(1);
             id
         };
-        let mut pieces: Vec<(AudioClip, u64)> = Vec::new(); // (clip, absolute start)
+        let mut pieces = Vec::new();
         let mut middle_ids: Vec<u64> = Vec::new();
         if range_start > clip_start {
             for piece in Self::audio_slice_pieces(
@@ -757,10 +733,7 @@ impl Project {
                 &tempo,
                 original.id,
             ) {
-                {
-                    let start_tick = piece.start_tick;
-                    pieces.push((piece, start_tick));
-                }
+                pieces.push(piece);
             }
         }
         let middle_first_id = if pieces.is_empty() {
@@ -777,10 +750,7 @@ impl Project {
             middle_first_id,
         ) {
             middle_ids.push(piece.id);
-            {
-                let start_tick = piece.start_tick;
-                pieces.push((piece, start_tick));
-            }
+            pieces.push(piece);
         }
         if range_end < clip_end {
             let rest_first_id = allocate();
@@ -792,28 +762,19 @@ impl Project {
                 &tempo,
                 rest_first_id,
             ) {
-                {
-                    let start_tick = piece.start_tick;
-                    pieces.push((piece, start_tick));
-                }
+                pieces.push(piece);
             }
         }
-        let orig_active = original.active_take;
         let Some(track) = self.track_mut(track_id) else {
             return false;
         };
         let Some(pos) = track.audio_clips.iter().position(|c| c.id == clip_id) else {
             return false;
         };
-        let mut new_pieces: Vec<AudioClip> = pieces
-            .into_iter()
-            .map(|(mut clip, abs_start)| {
-                clip.takes = sliced_takes(abs_start);
-                clip.active_take = orig_active.min(clip.takes.len().saturating_sub(1));
-                clip
-            })
-            .collect();
-        track.audio_clips.splice(pos..pos + 1, new_pieces.drain(..));
+        // audio_slice_pieces already shifts every take by the physical source
+        // cursor, preserving the shared loop phase and repitch rate. Do not
+        // overwrite those offsets with nominal tick-to-source positions.
+        track.audio_clips.splice(pos..pos + 1, pieces);
         self.next_id = next_id;
         // Mirror the comped take onto every piece overlapping the range.
         // `set_audio_clip_take` shifts warp pins with the chosen take's

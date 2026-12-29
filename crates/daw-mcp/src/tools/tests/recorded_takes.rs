@@ -649,3 +649,124 @@ fn recording_diagnostic_readback_is_bounded_and_flags_omitted_ranges() {
     assert_eq!(detail["recording_gap_ticks_more"], true);
     assert_eq!(detail["visible_recording_gap_count_capped"], false);
 }
+
+/// A swipe must use the same physical source offset as selecting the whole
+/// alternate and then hearing that time range. Include later loop iterations.
+#[test]
+fn repitched_audio_comp_and_later_take_switch_keep_the_same_source_cursor() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("changing-pitch.wav");
+    let samples: Vec<f32> = (0..8 * 48000)
+        .map(|n| {
+            let t = f64::from(n) / 48000.;
+            (0.33 * (std::f64::consts::TAU * (97. * t + 15.5 * t * t)).sin()) as f32
+        })
+        .collect();
+    write_test_stereo_wav(&src, 48000, &samples, &samples);
+    for (pitch, follow, looped) in [
+        (12, false, false),
+        (-12, true, true),
+        (0, false, false),
+        (0, true, true),
+    ] {
+        let mut h = TestHost::default();
+        h.project.tracks.clear();
+        h.project.transport.bpm = 120.;
+        let t = h.project.add_track("Printed phrase").unwrap();
+        let c = h
+            .project
+            .add_audio_clip(
+                t,
+                "Takes",
+                src.to_string_lossy(),
+                0,
+                if looped { 7680 } else { 5760 },
+            )
+            .unwrap();
+        let clip = h.project.audio_clip_mut(t, c).unwrap();
+        clip.stretch_mode = daw_core::StretchMode::Repitch;
+        clip.pitch_semitones = pitch;
+        clip.offset_secs = 0.25;
+        clip.follow_tempo = follow;
+        clip.looped = looped;
+        clip.loop_length_ticks = looped.then_some(3840);
+        clip.source_window_secs = follow.then_some(3.0);
+        clip.takes = [0.25, 1.25]
+            .into_iter()
+            .enumerate()
+            .map(|(i, offset_secs)| AudioTake {
+                recording_gaps: vec![],
+                recording_errors: 0,
+                name: format!("Pass {}", i + 1),
+                file_path: src.to_string_lossy().into_owned(),
+                offset_secs,
+            })
+            .collect();
+        h.project.normalize_derived_state();
+        let bounce = |h: &mut TestHost, label: &str| {
+            let path = tmp.path().join(format!("{pitch}-{follow}-{label}.wav"));
+            call(h,"bounce_and_analyze",json!({"range":"song","format":"float32","tail_secs":0.,"sample_rate":48000,"output_path":path,"analyze_tracks":false})).unwrap();
+            let audio = daw_engine::decode_audio_file(&path).unwrap();
+            audio.left_slice().to_vec()
+        };
+        let origin = h.project.clone();
+        let first = bounce(&mut h, "active");
+        let whole = select(
+            &mut h,
+            json!({"track_id":t,"clip_id":c,"kind":"audio","take":2}),
+        );
+        apply(&mut h, &whole);
+        let second = bounce(&mut h, "alternate");
+        call(&mut h, "undo", json!({})).unwrap();
+        assert_eq!(h.project, origin);
+        let (x, y) = if looped { (4800, 6720) } else { (1920, 3840) };
+        let plan = select(
+            &mut h,
+            json!({"track_id":t,"clip_id":c,"kind":"audio","take":2,"start_tick":x,"end_tick":y}),
+        );
+        assert_eq!(h.project, origin);
+        apply(&mut h, &plan);
+        let a = x as usize * 25;
+        let b = y as usize * 25;
+        let comped = bounce(&mut h, "comp");
+        let compare = |from, to, got: &[f32], want: &[f32]| {
+            let max = got[from..to]
+                .iter()
+                .zip(&want[from..to])
+                .map(|(x, y)| (x - y).abs())
+                .fold(0., f32::max);
+            assert!(
+                max < 2e-5,
+                "pitch={pitch}, follow={follow}, looped={looped}, {from}..{to}, peak error={max}"
+            );
+        };
+        compare(1000, a - 1000, &comped, &first);
+        compare(a + 1000, b - 1000, &comped, &second);
+        compare(b + 1000, first.len() - 1000, &comped, &first);
+        let approved = h.project.clone();
+        call(&mut h, "undo", json!({})).unwrap();
+        assert_eq!(h.project, origin);
+        call(&mut h, "redo", json!({})).unwrap();
+        assert_eq!(h.project, approved);
+        h.project = Project::from_json(&h.project.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(bounce(&mut h, "reopen"), comped);
+        let tail = h
+            .project
+            .track(t)
+            .unwrap()
+            .audio_clips
+            .iter()
+            .find(|c| c.start_tick == y)
+            .unwrap()
+            .id;
+        let tail_plan = select(
+            &mut h,
+            json!({"track_id":t,"clip_id":tail,"kind":"audio","take":2}),
+        );
+        apply(&mut h, &tail_plan);
+        let selected = bounce(&mut h, "tail");
+        compare(b + 1000, first.len() - 1000, &selected, &second);
+        call(&mut h, "undo", json!({})).unwrap();
+        assert_eq!(h.project, approved);
+    }
+}
