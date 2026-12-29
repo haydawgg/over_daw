@@ -1516,37 +1516,78 @@ impl AudioClip {
         self.clamp_fades();
     }
 
+    /// Project one authored fade along its edge. Returning to its anchor
+    /// removes the sliced offset; a fade entirely outside the retained
+    /// piece is no longer part of that piece.
+    fn project_fade(
+        ticks: &mut u64,
+        offset: &mut u64,
+        sliced: &mut bool,
+        removed: u64,
+        restored: u64,
+        length: u64,
+    ) {
+        // Apply both directions to the stored offset before clamping.
+        let new_offset = offset.saturating_add(removed).saturating_sub(restored);
+        if new_offset < *ticks {
+            *offset = new_offset;
+            *sliced = new_offset > 0 || *ticks > length;
+        } else {
+            *ticks = 0;
+            *offset = 0;
+            *sliced = false;
+        }
+    }
+
     /// Projects this clip's fade windows and offsets from `[orig_start, orig_end)`
     /// onto a slice `[from, to)` without altering the underlying gain curve.
     pub fn project_fades_to(&mut self, orig_start: u64, orig_end: u64, from: u64, to: u64) {
         let len = to.saturating_sub(from);
-        // Inward edges advance a retained fade; extending an edge back
-        // restores the removed portion. Clamping the signed difference to
-        // zero *before* adding it would leave a stale offset on extension,
-        // so a trim followed by the inverse trim audibly moved the fade.
-        let new_in_off = self
-            .fade_in_offset_ticks
-            .saturating_add(from.saturating_sub(orig_start))
-            .saturating_sub(orig_start.saturating_sub(from));
-        if new_in_off < self.fade_in_ticks {
-            self.fade_in_offset_ticks = new_in_off;
-            self.fade_in_sliced = new_in_off > 0 || self.fade_in_ticks > len;
-        } else {
-            self.fade_in_ticks = 0;
-            self.fade_in_offset_ticks = 0;
-            self.fade_in_sliced = false;
+        Self::project_fade(
+            &mut self.fade_in_ticks,
+            &mut self.fade_in_offset_ticks,
+            &mut self.fade_in_sliced,
+            from.saturating_sub(orig_start),
+            orig_start.saturating_sub(from),
+            len,
+        );
+        Self::project_fade(
+            &mut self.fade_out_ticks,
+            &mut self.fade_out_offset_ticks,
+            &mut self.fade_out_sliced,
+            orig_end.saturating_sub(to),
+            to.saturating_sub(orig_end),
+            len,
+        );
+    }
+
+    /// A right-edge resize keeps an ordinary fade attached to the edge,
+    /// but an existing sliced fade still refers to the original envelope.
+    /// Project only those anchors before changing length or clamping fades.
+    /// Otherwise extending a split print retains the stale offset and the
+    /// restored interval audibly fades at the wrong position.
+    pub(super) fn project_sliced_fades_for_resize(&mut self, length: u64) {
+        if self.fade_in_sliced || self.fade_in_offset_ticks > 0 {
+            Self::project_fade(
+                &mut self.fade_in_ticks,
+                &mut self.fade_in_offset_ticks,
+                &mut self.fade_in_sliced,
+                0,
+                0,
+                length,
+            );
         }
-        let new_out_off = self
-            .fade_out_offset_ticks
-            .saturating_add(orig_end.saturating_sub(to))
-            .saturating_sub(to.saturating_sub(orig_end));
-        if new_out_off < self.fade_out_ticks {
-            self.fade_out_offset_ticks = new_out_off;
-            self.fade_out_sliced = new_out_off > 0 || self.fade_out_ticks > len;
-        } else {
-            self.fade_out_ticks = 0;
-            self.fade_out_offset_ticks = 0;
-            self.fade_out_sliced = false;
+        if self.fade_out_sliced || self.fade_out_offset_ticks > 0 {
+            let removed = self.length_ticks.saturating_sub(length);
+            let restored = length.saturating_sub(self.length_ticks);
+            Self::project_fade(
+                &mut self.fade_out_ticks,
+                &mut self.fade_out_offset_ticks,
+                &mut self.fade_out_sliced,
+                removed,
+                restored,
+                length,
+            );
         }
     }
 

@@ -7202,6 +7202,77 @@ fn left_trim_extension_restores_the_original_sliced_fade() {
 }
 
 #[test]
+fn right_edge_resize_restores_sliced_outward_fade_without_moving_ordinary_fades() {
+    for looped in [false, true] {
+        let mut project = Project::demo_4bar();
+        project.transport.bpm = 120.0;
+        let track = project.tracks[0].id;
+        let clip = project
+            .add_audio_clip(track, "Drone", "drone.wav", 1920, 7680)
+            .unwrap();
+        let c = project.audio_clip_mut(track, clip).unwrap();
+        c.fade_in_ticks = 480;
+        c.fade_out_ticks = if looped { 5760 } else { 3840 };
+        c.looped = looped;
+        if looped {
+            c.loop_length_ticks = Some(1920);
+            c.source_window_secs = Some(1.0);
+        }
+        let original = c.clone();
+
+        // A normal fade remains attached to the new right edge.
+        let mut ordinary = project.clone();
+        assert!(ordinary.resize_audio_clip(track, clip, 6720));
+        let ordinary = ordinary.audio_clip(track, clip).unwrap();
+        assert_eq!(ordinary.fade_out_ticks, original.fade_out_ticks);
+        assert_eq!(ordinary.fade_out_offset_ticks, 0);
+        assert!(!ordinary.fade_out_sliced);
+
+        let pieces = project.split_audio_clip(track, clip, 7680).unwrap();
+        assert_eq!(pieces.len(), 2);
+        let left = project.audio_clip(track, clip).unwrap();
+        assert_eq!(left.fade_out_offset_ticks, 1920);
+        assert!(left.fade_out_sliced);
+        assert!(project.delete_audio_clip(track, pieces[1]));
+
+        // A partial restoration consumes exactly the recovered fade offset.
+        assert!(project.resize_audio_clip(track, clip, 6720));
+        let left = project.audio_clip(track, clip).unwrap();
+        assert_eq!(left.fade_out_offset_ticks, 960);
+        assert_eq!(left.fade_out_ticks, original.fade_out_ticks);
+        assert!(left.fade_out_sliced);
+        // Trimming back within the existing slice is reversible too.
+        assert!(project.resize_audio_clip(track, clip, 5760));
+        assert_eq!(
+            project
+                .audio_clip(track, clip)
+                .unwrap()
+                .fade_out_offset_ticks,
+            1920
+        );
+
+        assert!(project.resize_audio_clip(track, clip, 7680));
+        let restored = project.audio_clip(track, clip).unwrap();
+        assert_eq!(restored.fade_out_ticks, original.fade_out_ticks);
+        assert_eq!(restored.fade_out_offset_ticks, 0);
+        assert!(!restored.fade_out_sliced);
+        assert_eq!(restored.fade_in_ticks, original.fade_in_ticks);
+        let loaded = Project::from_json(&project.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(
+            loaded
+                .audio_clip(track, clip)
+                .unwrap()
+                .fade_out_offset_ticks,
+            0
+        );
+        assert_eq!(
+            loaded.audio_clip(track, clip).unwrap().fade_out_ticks,
+            original.fade_out_ticks
+        );
+    }
+}
+
+#[test]
 fn retiming_sliced_fade_in_at_song_origin_preserves_its_preroll() {
     let mut p = Project::demo_4bar();
     p.transport.bpm = 120.0;

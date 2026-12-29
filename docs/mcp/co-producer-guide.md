@@ -523,7 +523,7 @@ For `edit_audio_clips`, resize or trim on a warped clip keeps the remaining
 source-to-tick mapping rather than re-stretching its retained performance.
 Pins outside the new window are removed (Undo restores them); when no interior
 pins remain, the resulting linear stretch is represented by Follow Tempo.
-Use the explicit `stretch` operation for intentional new stretch on unwarped clips.
+Use the explicit `stretch` operation for intentional new stretch on unwarped clips. A right-edge resize restores a retained sliced fade toward its original anchor; ordinary unsliced fades remain attached to the edge.
 For linked microphone recordings, inspect `get_clip_edit_scope` first.
 `edit_audio_clips` can split, trim the start, resize, move or mute the entire
 aligned group. Edge edits return every affected track and its resulting clip

@@ -1150,3 +1150,70 @@ fn repitch_terminal_tempo_span_preview_split_and_eof_match_direct_audio() {
     compare(&full, &reference, 49000, 239000);
     assert!(reference[132000..239000].iter().all(|x| *x == 0.));
 }
+
+#[test]
+fn restoring_a_split_prints_right_edge_restores_its_fade_in_mcp() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    h.project.transport.bpm = 120.0;
+    let track = h.project.add_track("Print").unwrap();
+    let clip = h
+        .project
+        .add_audio_clip(track, "Print", "print.wav", 1920, 7680)
+        .unwrap();
+    h.project
+        .audio_clip_mut(track, clip)
+        .unwrap()
+        .fade_out_ticks = 3840;
+
+    let result = call(
+        &mut h,
+        "edit_audio_clips",
+        json!({
+            "track":track,"clip_id":clip,"operation":"split","position":{"ticks":7680}
+        }),
+    )
+    .unwrap();
+    let right = result["clip_id"].as_u64().unwrap();
+    let left = h.project.audio_clip(track, clip).unwrap();
+    assert_eq!(left.fade_out_offset_ticks, 1920);
+    assert!(left.fade_out_sliced);
+    call(
+        &mut h,
+        "edit_audio_clips",
+        json!({"track":track,"clip_id":right,"operation":"delete"}),
+    )
+    .unwrap();
+    let before = h.project.clone();
+    let preview = call(
+        &mut h,
+        "batch",
+        json!({
+            "dry_run":true,"actions":[{"tool":"edit_audio_clips","args":{
+                "track":track,"clip_id":clip,"operation":"resize","length":{"ticks":7680}
+            }}]
+        }),
+    )
+    .unwrap();
+    assert_eq!(h.project, before);
+    call(
+        &mut h,
+        "apply_preview",
+        json!({"preview_id":preview["preview_id"]}),
+    )
+    .unwrap();
+    let left = h.project.audio_clip(track, clip).unwrap();
+    assert_eq!(left.fade_out_ticks, 3840);
+    assert_eq!(left.fade_out_offset_ticks, 0);
+    assert!(!left.fade_out_sliced);
+    call(&mut h, "undo", json!({})).unwrap();
+    assert_eq!(h.project, before);
+    call(&mut h, "redo", json!({})).unwrap();
+    assert_eq!(
+        h.project
+            .audio_clip(track, clip)
+            .unwrap()
+            .fade_out_offset_ticks,
+        0
+    );
+}

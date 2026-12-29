@@ -350,6 +350,7 @@ impl Project {
         let Some(clip) = self.audio_clip_mut(track_id, clip_id) else {
             return false;
         };
+        clip.project_sliced_fades_for_resize(clamped);
         clip.set_length_ticks(clamped);
         if let Some((end, tempo)) = warp_end {
             clip.source_window_secs = Some(end - clip.offset_secs);
