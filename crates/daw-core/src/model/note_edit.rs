@@ -943,6 +943,7 @@ impl Project {
                 .iter()
                 .any(|p| matches!(p.kind, MidiControlKind::PolyPressure(_)));
         let mut retimed = Vec::new();
+        let mut retimed_velocities = Vec::new();
         let mut changed = 0;
         for (index, note) in clip.notes.iter_mut().enumerate() {
             if !note_ids.is_empty() && !note_ids.contains(&note.id) {
@@ -999,17 +1000,23 @@ impl Project {
             if (start, vel) != (note.start_tick, note.velocity) {
                 if follow_pressure && start != note.start_tick {
                     retimed.push((index, start));
+                    retimed_velocities.push(vel);
                 } else {
                     note.start_tick = start;
+                    note.velocity = vel;
+                    changed += 1;
                 }
-                note.velocity = vel;
-                changed += 1;
             }
         }
         if !retimed.is_empty() {
-            control_time::move_start_pressure(clip, &retimed, track_channel);
-            for (index, start) in retimed {
-                clip.notes[index].start_tick = start;
+            control_time::humanize_start_pressure(clip, &mut retimed, track_channel);
+            for ((index, start), vel) in retimed.into_iter().zip(retimed_velocities) {
+                let note = &mut clip.notes[index];
+                if (note.start_tick, note.velocity) != (start, vel) {
+                    note.start_tick = start;
+                    note.velocity = vel;
+                    changed += 1;
+                }
             }
         }
         changed

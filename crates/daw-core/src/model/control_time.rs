@@ -292,35 +292,85 @@ fn owned_pressure<'a>(
         .collect()
 }
 
-/// Move key pressure belonging unambiguously to accepted note starts,
-/// resolving ownership against the immutable original note gates before any
-/// note moves.
-pub(super) fn move_start_pressure(clip: &mut Clip, accepted: &[(usize, u64)], track_channel: u8) {
-    let moved: Vec<MovedNote> = accepted
+/// Pair each uniquely owned pressure point with its move slot and original
+/// tick offset, before mutating ANY of the original note gates.
+fn start_pressure_pairs(
+    clip: &Clip,
+    accepted: &[(usize, u64)],
+    track_channel: u8,
+) -> Vec<(usize, usize, u64)> {
+    let moved: Vec<_> = accepted
         .iter()
         .map(|&(index, _)| MovedNote {
             old: clip.notes[index],
             index,
         })
         .collect();
-    let targets: HashMap<usize, u64> = accepted.iter().copied().collect();
-    let pairs: Vec<(usize, u64)> = owned_pressure(clip, &moved, track_channel)
-        .into_iter()
-        .filter_map(|(point_index, note)| {
-            let new_start = *targets.get(&note.index)?;
-            let offset = clip.control_events[point_index]
-                .tick
-                .saturating_sub(note.old.start_tick);
-            Some((point_index, new_start.saturating_add(offset)))
-        })
+    let slots: HashMap<_, _> = accepted
+        .iter()
+        .enumerate()
+        .map(|(slot, &(note, _))| (note, slot))
         .collect();
-    if pairs.is_empty() {
-        return;
+    owned_pressure(clip, &moved, track_channel)
+        .into_iter()
+        .map(|(point, note)| {
+            (
+                point,
+                slots[&note.index],
+                clip.control_events[point].tick - note.old.start_tick,
+            )
+        })
+        .collect()
+}
+
+fn place_start_pressure(
+    clip: &mut Clip,
+    accepted: &[(usize, u64)],
+    pairs: Vec<(usize, usize, u64)>,
+) {
+    let mut changed = false;
+    for (point, slot, offset) in pairs {
+        let target = accepted[slot].1.saturating_add(offset);
+        if clip.control_events[point].tick != target {
+            clip.control_events[point].tick = target;
+            changed = true;
+        }
     }
-    for (point_index, new_tick) in pairs {
-        clip.control_events[point_index].tick = new_tick;
+    if changed {
+        sort(clip);
     }
-    sort(clip);
+}
+
+pub(super) fn move_start_pressure(clip: &mut Clip, accepted: &[(usize, u64)], ch: u8) {
+    let pairs = start_pressure_pairs(clip, accepted, ch);
+    place_start_pressure(clip, accepted, pairs);
+}
+
+/// Humanize may delay a note that rings past the cycle end, or advance a
+/// note across a partial last repeat. Keep each *played* pressure occurrence
+/// with it: constrain that note's random start rather than losing an event or
+/// inventing another repetition. Already-hidden events remain untouched.
+pub(super) fn humanize_start_pressure(clip: &mut Clip, accepted: &mut [(usize, u64)], ch: u8) {
+    let end = clip.editable_midi_ticks();
+    let tail = if clip.looped {
+        clip.length_ticks % clip.loop_cycle_ticks()
+    } else {
+        0
+    };
+    let mut pairs = start_pressure_pairs(clip, accepted, ch);
+    pairs.retain(|&(point, _, _)| clip.control_events[point].tick < end);
+    for &(point, slot, offset) in &pairs {
+        let target = &mut accepted[slot].1;
+        *target = (*target).min(end.saturating_sub(1).saturating_sub(offset));
+        if tail > 0 && tail < end {
+            if clip.control_events[point].tick < tail {
+                *target = (*target).min(tail.saturating_sub(1).saturating_sub(offset));
+            } else {
+                *target = (*target).max(tail.saturating_sub(offset));
+            }
+        }
+    }
+    place_start_pressure(clip, accepted, pairs);
 }
 
 fn sort(clip: &mut Clip) {
