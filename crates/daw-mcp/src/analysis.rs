@@ -406,7 +406,7 @@ fn bounce_with_stem_renderer(
         .tick_to_sample(end_tick, sample_rate)
         .saturating_sub(tempo.tick_to_sample(start_tick, sample_rate));
     let mut track_reports = Vec::new();
-    let mut activity = std::collections::HashMap::new();
+    let mut local_spectra = std::collections::HashMap::new();
     let mut stem_failures = Vec::new();
     if analyze_tracks {
         // Render every stem over the exact same tick bounds as the mix bounce
@@ -463,20 +463,6 @@ fn bounce_with_stem_renderer(
                     continue;
                 }
             };
-            // A similar spectrum over the full song does not imply simultaneous sound.
-            let block = (stem_audio.sample_rate as usize / 50).max(1);
-            let windows: Vec<bool> = stem_audio
-                .left_slice()
-                .chunks(block)
-                .zip(stem_audio.right_slice().chunks(block))
-                .take((review_frames as usize).div_ceil(block))
-                .map(|(l, r)| {
-                    l.iter()
-                        .zip(r)
-                        .any(|(&l, &r)| l.abs().max(r.abs()) > 0.00178)
-                })
-                .collect();
-            activity.insert(track.id, windows);
             let has_content = !track.clips.is_empty() || !track.playback_audio_clips().is_empty();
             let has_content_in_range = in_range(track);
             let is_audible = audible(track);
@@ -501,6 +487,34 @@ fn bounce_with_stem_renderer(
                     track,
                     [start_tick, end_tick],
                 );
+            // Preserve whole-stem balance (including any tail) but compare
+            // local spectra only over aligned, musical-range FFT windows.
+            // Reuse the existing spectrum pass for the normal no-tail case.
+            let local_frames = (review_frames as usize).min(stem_audio.frame_count());
+            let compare = is_audible && has_content_in_range && !dry_silent;
+            let reuse = compare && local_frames == stem_audio.frame_count();
+            let (spectral_balance, windows) = measure_spectrum(
+                stem_audio.sample_rate,
+                stem_audio.left_slice(),
+                stem_audio.right_slice(),
+                Some(96),
+                reuse,
+            );
+            if compare {
+                let windows = if reuse {
+                    windows
+                } else {
+                    measure_spectrum(
+                        stem_audio.sample_rate,
+                        &stem_audio.left_slice()[..local_frames],
+                        &stem_audio.right_slice()[..local_frames],
+                        Some(96),
+                        true,
+                    )
+                    .1
+                };
+                local_spectra.insert(track.id, windows);
+            }
             track_reports.push(TrackAnalysisDto {
                 track_id: track.id,
                 name: track.name.clone(),
@@ -511,12 +525,7 @@ fn bounce_with_stem_renderer(
                 has_content_in_range,
                 peak_dbfs: amp_to_db(peak),
                 rms_dbfs: amp_to_db(rms_amp),
-                spectral_balance: compute_spectral_balance(
-                    stem_audio.sample_rate,
-                    stem_audio.left_slice(),
-                    stem_audio.right_slice(),
-                    Some(96),
-                ),
+                spectral_balance,
                 silent_warning: is_audible && has_content_in_range && dry_silent && !wet_only,
             });
         }
@@ -591,18 +600,9 @@ fn bounce_with_stem_renderer(
         }
     }
 
-    // Broad-band overlap is a listening cue. It cannot establish perceptual masking.
+    // Broad-band overlap is only a listening cue. Require matching energy
+    // in the same measured window, not just similar whole-song histograms.
     let mut overlap = Vec::new();
-    let bands = |b: &SpectralBalanceDto| {
-        [
-            b.sub_20_60_hz_pct,
-            b.bass_60_250_hz_pct,
-            b.low_mid_250_500_hz_pct,
-            b.mid_500_2k_hz_pct,
-            b.presence_2k_6k_hz_pct,
-            b.air_6k_20k_hz_pct,
-        ]
-    };
     for (i, left) in track_reports.iter().enumerate() {
         if !left.audible_in_mix
             || !left.has_content_in_range
@@ -622,23 +622,16 @@ fn bounce_with_stem_renderer(
                 || !right.has_content_in_range
                 || right.silent_warning
                 || right.wet_only
-                || !activity[&left.track_id]
-                    .iter()
-                    .zip(&activity[&right.track_id])
-                    .any(|(a, b)| *a && *b)
-                || (left.rms_dbfs - right.rms_dbfs).abs() > 12.
             {
                 continue;
             }
-            let shared = bands(&left.spectral_balance)
-                .into_iter()
-                .zip(bands(&right.spectral_balance))
-                .enumerate()
-                .map(|(idx, (a, b))| (idx, a.min(b)))
-                .max_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((idx, share)) = shared
-                && share >= 40.
-            {
+            let (Some(a), Some(b)) = (
+                local_spectra.get(&left.track_id),
+                local_spectra.get(&right.track_id),
+            ) else {
+                continue;
+            };
+            if let Some((idx, share, window)) = strongest_overlap(a, b) {
                 let band = [
                     "20–60 Hz",
                     "60–250 Hz",
@@ -647,9 +640,28 @@ fn bounce_with_stem_renderer(
                     "2–6 kHz",
                     "6–20 kHz",
                 ][idx];
-                overlap.push(json!({"tracks":[left.track_id,right.track_id],"band":band,"shared_min_pct":share}));
+                let start_sample = tempo.tick_to_sample(start_tick, sample_rate);
+                let ticks = [
+                    tempo
+                        .sample_to_tick(start_sample + window.start as u64, sample_rate)
+                        .clamp(start_tick, end_tick),
+                    tempo
+                        .sample_to_tick(
+                            start_sample + (window.start + window.len) as u64,
+                            sample_rate,
+                        )
+                        .clamp(start_tick, end_tick),
+                ];
+                let seconds = [
+                    tempo.tick_to_seconds(start_tick)
+                        + window.start as f64 / f64::from(sample_rate),
+                    (tempo.tick_to_seconds(start_tick)
+                        + (window.start + window.len) as f64 / f64::from(sample_rate))
+                    .min(tempo.tick_to_seconds(end_tick)),
+                ];
+                overlap.push(json!({"tracks":[left.track_id,right.track_id],"band":band,"shared_min_pct":round1(share as f32),"range_ticks":ticks,"song_seconds":seconds,"measurement":"sampled aligned FFT window; possible overlap, not a masking verdict"}));
                 if overlap.len() <= 4 {
-                    diagnostics.push(format!("{} (#{}), {} (#{}): both concentrate energy at {band}. Listen together for possible masking before adjusting EQ.",left.name,left.track_id,right.name,right.track_id));
+                    diagnostics.push(format!("{} (#{}), {} (#{}): both concentrate energy at {band} near {:.2}s. Listen together for possible masking before adjusting EQ.",left.name,left.track_id,right.name,right.track_id,seconds[0]));
                 }
             }
         }
@@ -832,21 +844,82 @@ pub fn analyze_decoded_audio(audio: &DecodedAudio, summary_peak: Option<f32>) ->
     }
 }
 
+/// One sampled FFT window. Small, bounded and aligned across stems, without
+/// holding decoded stems in memory. Activity uses ~20ms peak blocks; a
+/// shared active block and similar local energy are necessary for a cue.
+struct SpectrumWindow {
+    start: usize,
+    len: usize,
+    bands: [f64; 6],
+    power: f64,
+    activity: u64,
+}
+
+fn strongest_overlap<'a>(
+    left: &'a [SpectrumWindow],
+    right: &[SpectrumWindow],
+) -> Option<(usize, f64, &'a SpectrumWindow)> {
+    let mut best = None::<(usize, f64, &SpectrumWindow, f64)>;
+    for (a, b) in left.iter().zip(right) {
+        if a.start != b.start
+            || a.len != b.len
+            || a.activity & b.activity == 0
+            || a.power.min(b.power) < 3.1623e-6
+            || a.power.max(b.power) > a.power.min(b.power) * 10_f64.powf(1.2)
+        {
+            continue;
+        }
+        let Some((idx, share)) = a
+            .bands
+            .iter()
+            .zip(&b.bands)
+            .enumerate()
+            .map(|(idx, (&x, &y))| (idx, x.min(y)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+        else {
+            continue;
+        };
+        let strength = a.power.min(b.power);
+        if share >= 40.
+            && best
+                .as_ref()
+                .is_none_or(|old| strength > old.3 || (strength == old.3 && share > old.1))
+        {
+            best = Some((idx, share, a, strength));
+        }
+    }
+    best.map(|(idx, share, window, _)| (idx, share, window))
+}
+
 pub(crate) fn compute_spectral_balance(
     sample_rate: u32,
     left: &[f32],
     right: &[f32],
     max_windows: Option<usize>,
 ) -> SpectralBalanceDto {
+    measure_spectrum(sample_rate, left, right, max_windows, false).0
+}
+
+fn measure_spectrum(
+    sample_rate: u32,
+    left: &[f32],
+    right: &[f32],
+    max_windows: Option<usize>,
+    capture_windows: bool,
+) -> (SpectralBalanceDto, Vec<SpectrumWindow>) {
+    let mut captured = Vec::new();
     if left.is_empty() || sample_rate == 0 {
-        return SpectralBalanceDto {
-            sub_20_60_hz_pct: 0.0,
-            bass_60_250_hz_pct: 0.0,
-            low_mid_250_500_hz_pct: 0.0,
-            mid_500_2k_hz_pct: 0.0,
-            presence_2k_6k_hz_pct: 0.0,
-            air_6k_20k_hz_pct: 0.0,
-        };
+        return (
+            SpectralBalanceDto {
+                sub_20_60_hz_pct: 0.0,
+                bass_60_250_hz_pct: 0.0,
+                low_mid_250_500_hz_pct: 0.0,
+                mid_500_2k_hz_pct: 0.0,
+                presence_2k_6k_hz_pct: 0.0,
+                air_6k_20k_hz_pct: 0.0,
+            },
+            captured,
+        );
     }
 
     let hann: Vec<f32> = (0..FFT_SIZE)
@@ -865,6 +938,7 @@ pub(crate) fn compute_spectral_balance(
         if pos >= left.len() && pos > 0 {
             break;
         }
+        let mut local = [0.0_f64; 6];
         // Sum the independent channel powers, never a phase-sensitive mono fold-down.
         for channel in [left, right] {
             for i in 0..FFT_SIZE {
@@ -891,7 +965,43 @@ pub(crate) fn compute_spectral_balance(
                 };
                 if let Some(idx) = band_idx {
                     bands[idx] += energy;
+                    if capture_windows {
+                        local[idx] += energy;
+                    }
                 }
+            }
+        }
+        if capture_windows {
+            let len = FFT_SIZE.min(left.len().min(right.len()).saturating_sub(pos));
+            if len > 0 {
+                let total = local.iter().sum::<f64>();
+                if total > 0. {
+                    local.iter_mut().for_each(|x| *x = *x * 100. / total);
+                }
+                let block = (sample_rate as usize / 50).max(FFT_SIZE.div_ceil(64));
+                let mut activity = 0_u64;
+                let mut sum = 0.0;
+                for (i, (l, r)) in left[pos..pos + len]
+                    .chunks(block)
+                    .zip(right[pos..pos + len].chunks(block))
+                    .enumerate()
+                {
+                    for (&x, &y) in l.iter().zip(r) {
+                        if x.is_finite() && y.is_finite() {
+                            sum += (f64::from(x).powi(2) + f64::from(y).powi(2)) * 0.5;
+                            if x.abs().max(y.abs()) > 0.00178 {
+                                activity |= 1 << i;
+                            }
+                        }
+                    }
+                }
+                captured.push(SpectrumWindow {
+                    start: pos,
+                    len,
+                    bands: local,
+                    power: sum / len as f64,
+                    activity,
+                });
             }
         }
         if pos + FFT_SIZE >= left.len() {
@@ -909,14 +1019,17 @@ pub(crate) fn compute_spectral_balance(
         }
     };
 
-    SpectralBalanceDto {
-        sub_20_60_hz_pct: pct(bands[0]),
-        bass_60_250_hz_pct: pct(bands[1]),
-        low_mid_250_500_hz_pct: pct(bands[2]),
-        mid_500_2k_hz_pct: pct(bands[3]),
-        presence_2k_6k_hz_pct: pct(bands[4]),
-        air_6k_20k_hz_pct: pct(bands[5]),
-    }
+    (
+        SpectralBalanceDto {
+            sub_20_60_hz_pct: pct(bands[0]),
+            bass_60_250_hz_pct: pct(bands[1]),
+            low_mid_250_500_hz_pct: pct(bands[2]),
+            mid_500_2k_hz_pct: pct(bands[3]),
+            presence_2k_6k_hz_pct: pct(bands[4]),
+            air_6k_20k_hz_pct: pct(bands[5]),
+        },
+        captured,
+    )
 }
 
 fn peak_and_rms(audio: &DecodedAudio) -> (f32, f32) {
@@ -963,6 +1076,55 @@ mod tests {
         project.transport.loop_region.enabled = true;
         project.transport.loop_region.end_tick = 480;
         project
+    }
+
+    #[test]
+    fn spectral_overlap_requires_matching_frequency_at_the_same_time() {
+        let mut p = Project::demo_4bar();
+        p.tracks[0].clips.clear();
+        p.transport.bpm = 120.;
+        let left = p.tracks[0].id;
+        let right = p.add_track("Reply").unwrap();
+        for id in [left, right] {
+            let t = p.track_mut(id).unwrap();
+            t.patch.waveform = daw_core::Waveform::Sine;
+            t.patch.adsr.release_secs = 0.025;
+            t.patch.gain = 0.45;
+            t.volume = 0.6;
+        }
+        let a = p.add_clip(left, "Call", 0, 15_360).unwrap();
+        let b = p.add_clip(right, "Reply", 0, 15_360).unwrap();
+        p.add_note(left, a, 45, 90, 0, 6_800).unwrap();
+        let high = p.add_note(left, a, 84, 90, 8_100, 1_900).unwrap();
+        p.add_note(right, b, 48, 90, 7_680, 6_800).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let report = |p: &Project, name: &str| {
+            let args = json!({"output_path":dir.path().join(name), "range":"song", "tail_secs":0., "analyze_tracks":true});
+            bounce_and_analyze_project(p, None, args.as_object().unwrap()).unwrap()
+        };
+        let separated = report(&p, "separated.wav");
+        assert!(
+            separated["spectral_overlap"].as_array().unwrap().is_empty(),
+            "{}",
+            separated["spectral_overlap"]
+        );
+        // Keep the same timings and make the overlapping notes genuinely low.
+        p.track_mut(left).unwrap().clips[0]
+            .notes
+            .iter_mut()
+            .find(|n| n.id == high)
+            .unwrap()
+            .pitch = 43;
+        let together = report(&p, "together.wav");
+        assert!(
+            together["spectral_overlap"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|cue| cue["band"] == "60–250 Hz"),
+            "{}",
+            together["spectral_overlap"]
+        );
     }
 
     #[test]

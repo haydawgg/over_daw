@@ -531,6 +531,55 @@ fn masked_missing_clip_only_blocks_export_when_a_send_reaches_master() {
 }
 
 #[test]
+fn vca_muted_missing_media_does_not_block_master_or_return_bounce() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = Project::demo_4bar();
+    let t = p.add_track("Parked source").unwrap();
+    let vca = p.add_vca_track("Parked VCA").unwrap();
+    let ret = p.add_return_track("Wet bus").unwrap();
+    p.add_audio_clip(
+        t,
+        "Absent",
+        dir.path().join("absent.wav").to_string_lossy(),
+        0,
+        960,
+    )
+    .unwrap();
+    assert!(p.set_track_vca(t, Some(vca)));
+    assert!(p.set_send_level(t, ret, 0.5));
+    p.track_mut(t).unwrap().sends[0].pre_fader = true;
+    p.track_mut(vca).unwrap().muted = true;
+    let cfg = ExportConfig {
+        sample_rate: 8000,
+        tail_secs: 0.,
+        ..ExportConfig::default()
+    };
+    let mix = dir.path().join("mix.wav");
+    let wet = dir.path().join("wet.wav");
+    export_project_to_wav(&p, &mix, cfg).expect("VCA mute gates dry and pre-fader sends");
+    export_tracks_to_wav(&p, &wet, cfg, ExportOptions::default(), &[ret])
+        .expect("muted feeder is not necessary for a return stem");
+    let direct = dir.path().join("direct.wav");
+    p.track_mut(vca).unwrap().muted = false;
+    p.track_mut(t).unwrap().muted = true;
+    export_project_to_wav(&p, &direct, cfg).unwrap();
+    assert_eq!(std::fs::read(&mix).unwrap(), std::fs::read(direct).unwrap());
+    p.track_mut(t).unwrap().muted = false;
+    let rejected = dir.path().join("rejected.wav");
+    assert!(matches!(
+        export_project_to_wav(&p, &rejected, cfg),
+        Err(ExportError::MissingMedia(_))
+    ));
+    assert!(!rejected.exists());
+    // A VCA set to zero is NOT a mute: pre-fader sends remain audible.
+    p.track_mut(vca).unwrap().volume = 0.;
+    assert!(matches!(
+        export_project_to_wav(&p, &rejected, cfg),
+        Err(ExportError::MissingMedia(_))
+    ));
+}
+
+#[test]
 fn missing_media_requires_explicit_silence_permission() {
     let source = temp_wav_path("missing_source");
     let destination = temp_wav_path("missing_media_choice");

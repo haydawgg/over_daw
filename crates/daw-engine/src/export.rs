@@ -596,6 +596,17 @@ struct Excerpt {
     samples: Vec<f32>,
 }
 
+/// A static VCA mute closes the same gate as an explicit track mute,
+/// including pre-fader sends and detector feeds. A zero VCA fader does
+/// not close that gate. Match the graph's valid VCA assignment check.
+fn muted_for_render(project: &Project, track: &daw_core::Track) -> bool {
+    track.muted
+        || track
+            .vca
+            .and_then(|id| project.track(id))
+            .is_some_and(|vca| vca.is_vca() && vca.muted)
+}
+
 /// The audible closure of a render tapped at `taps`: the tapped nodes,
 /// members of tapped groups, senders into any audible return (including
 /// nested returns), and sidechain sources of audible inserts — every
@@ -626,7 +637,7 @@ pub fn audible_dependency_ids(project: &Project, taps: &[u64]) -> Vec<u64> {
                 grew = true;
                 continue;
             }
-            if track.muted && !taps.contains(&track.id) {
+            if muted_for_render(project, track) && !taps.contains(&track.id) {
                 continue;
             }
             let member_of_audible_bus = track.output_bus.is_some_and(|bus| audible.contains(&bus));
@@ -673,7 +684,9 @@ pub(crate) fn master_dependencies(project: &Project) -> Vec<u64> {
         .tracks
         .iter()
         .filter(|track| {
-            !track.muted && track.output_bus.is_none() && track.hardware_output.is_none()
+            !muted_for_render(project, track)
+                && track.output_bus.is_none()
+                && track.hardware_output.is_none()
         })
         .map(|track| track.id)
         .collect();
@@ -682,7 +695,12 @@ pub(crate) fn master_dependencies(project: &Project) -> Vec<u64> {
             .master_effects
             .iter()
             .filter(|cfg| !cfg.bypassed)
-            .filter_map(|cfg| cfg.sidechain_track_id),
+            .filter_map(|cfg| cfg.sidechain_track_id)
+            .filter(|id| {
+                project
+                    .track(*id)
+                    .is_some_and(|track| !muted_for_render(project, track))
+            }),
     );
     audible_dependency_ids(project, &taps)
 }

@@ -392,7 +392,17 @@ fn open_session(path: &Path, start: Option<&str>) -> Result<Project, String> {
     let project = match start.unwrap_or("empty") {
         "empty" => HeadlessHost::empty_project(),
         "demo" => Project::demo_4bar(),
-        file => load(Path::new(file), "--start")?,
+        file => {
+            // Save As keeps media attached to the source project, not to an
+            // accidentally same-named file beside the new song. Use the same
+            // path handling as a desktop copy; no external media is moved.
+            let source = Path::new(file);
+            let mut copied = load(source, "--start")?;
+            daw_save::resolve_paths(&mut copied, source);
+            let destination = std::path::absolute(path)
+                .map_err(|e| format!("could not resolve destination {}: {e}", path.display()))?;
+            daw_save::paths::prepare_for_save(&copied, &destination)
+        }
     };
     // Claim the name without replacing: a file that appeared since the check
     // above is somebody's song too.
@@ -437,6 +447,45 @@ mod tests {
         assert!(Args::parse(&argv(&["--case"]), &["case"], &[]).is_err());
         let zero = Args::parse(&argv(&["--runs", "0"]), &["runs"], &[]).unwrap();
         assert!(zero.number("runs", 1, 1..=100).is_err());
+    }
+
+    #[test]
+    fn serve_copies_relative_media_from_source_folder_not_destination_decoy() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let target = temp.path().join("target");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(source.join("same.wav"), b"source-song").unwrap();
+        std::fs::write(target.join("same.wav"), b"decoy").unwrap();
+        let src = source.join("original.overdaw.json");
+        let dst = target.join("variant.overdaw.json");
+        let mut p = HeadlessHost::empty_project();
+        let tid = p.tracks[0].id;
+        p.add_audio_clip(tid, "Relative", "same.wav", 0, 960)
+            .unwrap();
+        p.save_to_file(&src).unwrap();
+        let original = std::fs::read(&src).unwrap();
+        let copied = open_session(&dst, Some(src.to_str().unwrap())).unwrap();
+        assert_eq!(
+            copied.tracks[0].audio_clips[0].file_path,
+            source.join("same.wav").to_str().unwrap()
+        );
+        let loaded = Project::load_from_file(&dst).unwrap();
+        assert_eq!(
+            loaded.tracks[0].audio_clips[0].file_path,
+            source.join("same.wav").to_str().unwrap()
+        );
+        assert_eq!(std::fs::read(src).unwrap(), original);
+        assert_eq!(std::fs::read(target.join("same.wav")).unwrap(), b"decoy");
+        // A same-directory copy should stay portable.
+        let same_folder = source.join("same-folder.overdaw.json");
+        let copied = open_session(
+            &same_folder,
+            Some(source.join("original.overdaw.json").to_str().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(copied.tracks[0].audio_clips[0].file_path, "same.wav");
     }
 
     #[test]
