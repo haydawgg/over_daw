@@ -19,6 +19,64 @@ fn a_stale_midi_approval_does_not_consume_the_current_receipt() {
 }
 
 #[test]
+fn clip_export_requires_playable_events_not_hidden_source_data() {
+    let dir = tempfile::tempdir().unwrap();
+    for (label, length, cycle, first_outside) in [
+        ("cropped", 960, None, 960),
+        ("hidden-cycle", 2880, Some(480), 480),
+        ("partial-first-cycle", 480, Some(1920), 480),
+    ] {
+        let mut h = TestHost::default();
+        let t = h.project.add_track("Dispatch").unwrap();
+        let c = h.project.add_clip(t, "Late answer", 480, 3840).unwrap();
+        h.project
+            .add_note(t, c, 74, 98, first_outside + 36, 100)
+            .unwrap();
+        h.project
+            .add_control_point(
+                t,
+                c,
+                daw_core::MidiControlKind::PitchBend,
+                first_outside,
+                100,
+            )
+            .unwrap();
+        let clip = h.project.clip_mut(t, c).unwrap();
+        clip.length_ticks = length;
+        clip.looped = cycle.is_some();
+        clip.loop_length_ticks = cycle;
+
+        let path = dir.path().join(format!("{label}.mid"));
+        let mut args = json!({"path":path,"track":t,"clip_id":c});
+        let before = h.project.clone();
+        let error = call_tool(&mut h, "export_midi_clip", &args).unwrap_err();
+        assert!(error.contains("no notes or controllers in the playable range"));
+        assert_eq!(h.project, before);
+        assert!(h.memory.midi_export.is_none());
+        assert!(!path.exists());
+
+        // A visible controller with no playable notes is still a useful part.
+        h.project
+            .add_control_point(t, c, daw_core::MidiControlKind::ControlChange(1), 7, 77)
+            .unwrap();
+        args["export_id"] =
+            call_tool(&mut h, "export_midi_clip", &args).unwrap()["export_id"].clone();
+        call_tool(&mut h, "export_midi_clip", &args).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let source = daw_core::midi::clip_sources(&bytes).unwrap();
+        assert_eq!(source.parts.len(), 1);
+        assert!(source.parts[0].1.notes.is_empty());
+        assert!(
+            source.parts[0]
+                .1
+                .control_events
+                .iter()
+                .all(|p| p.value == 77)
+        );
+    }
+}
+
+#[test]
 fn clip_export_keeps_its_channel_in_the_full_arrangement() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("lead.mid");

@@ -315,13 +315,13 @@ pub fn resource_templates() -> Vec<Value> {
         json!({
             "uriTemplate": "overdaw://tracks/{track}",
             "name": "Track Detail",
-            "description": "Routing, mix, plug-ins, and clip summaries for one track (ID or name).",
+            "description": "Routing, mix, plug-ins, and clip summaries for one track. Use an ID or a UTF-8 percent-encoded name.",
             "mimeType": "application/json",
         }),
         json!({
             "uriTemplate": "overdaw://tracks/{track}/clip/{clip}",
             "name": "Clip Detail",
-            "description": "Full MIDI notes and step-sequencer pattern grids for one clip.",
+            "description": "Full MIDI notes and step-sequencer pattern grids for one clip. Use IDs or UTF-8 percent-encoded names as separate path segments.",
             "mimeType": "application/json",
         }),
     ]
@@ -526,7 +526,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "track": { "description": "Track ID, track name, or \"master\"." },
                     "slot": { "type": "string", "default": "instrument", "description": "\"instrument\" or \"effect\" (or \"effect:N\")." },
                     "effect_index": { "type": "integer", "minimum": 0 },
-                    "params": { "type": "object", "description": "Map of parameter name (or numeric ID string) -> target number." },
+                    "params": { "type": "object", "description": "Map of parameter name (or numeric ID string) -> target number. Use one selector per control." },
                     "disable_automation": { "type": "boolean", "default": false, "description": "Disable active automation only for the targeted parameters, retaining all lane points." }
                 }
             }

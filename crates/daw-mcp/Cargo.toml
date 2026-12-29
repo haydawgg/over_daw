@@ -13,6 +13,7 @@ daw-plugins.workspace = true
 daw-save.workspace = true
 rustfft = "6.4"
 getrandom = "0.4"
+percent-encoding = "2"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

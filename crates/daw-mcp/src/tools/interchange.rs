@@ -71,8 +71,18 @@ fn export(
     for point in &mut c.control_events {
         point.channel.get_or_insert(fallback);
     }
-    if c.notes.is_empty() && c.control_events.is_empty() {
-        return Err("Empty MIDI clip".into());
+    // A nondestructive trim preserves source events beyond the right edge.
+    // MIDI export flattens only the playable portion (and only the first
+    // source period for a loop). Do not issue a receipt for an eventless
+    // file that even inspect_midi_file and import_midi_clip cannot use.
+    let playable = c.length_ticks.min(c.editable_midi_ticks());
+    if !c.notes.iter().any(|n| n.start_tick < playable)
+        && !c
+            .control_events
+            .iter()
+            .any(|p| p.tick < playable && p.kind.is_persistable())
+    {
+        return Err("Empty MIDI clip: no notes or controllers in the playable range. Extend the clip or choose a different clip.".into());
     }
     // Use the settings active at the original clip's first tick. Changes
     // strictly inside become clip-relative; a change at its end is not

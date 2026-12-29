@@ -1232,6 +1232,90 @@ fn instrument_opt_in_leaves_same_param_id_on_inserts_active() {
 }
 
 #[test]
+fn resource_template_names_decode_once_within_each_path_segment() {
+    let mut host = TestHost::default();
+    let track = host.project.add_track("Café + Glass/clip/A").unwrap();
+    let clip = host
+        .project
+        .add_clip(track, "Turn %20/2+B", 0, 3840)
+        .unwrap();
+    host.project.add_note(track, clip, 63, 75, 0, 240).unwrap();
+    let name_uri = "overdaw://tracks/Caf%C3%A9%20%2B%20Glass%2Fclip%2FA";
+    let named = read_resource(&mut host, name_uri).unwrap();
+    assert_eq!(
+        named,
+        read_resource(&mut host, &format!("overdaw://tracks/{track}")).unwrap()
+    );
+    // '+' is literal in a path, %2520 denotes a literal '%20', and %2F does not split a name.
+    let named_clip =
+        read_resource(&mut host, &format!("{name_uri}/clip/Turn%20%2520%2F2+B")).unwrap();
+    assert_eq!(
+        named_clip,
+        read_resource(&mut host, &format!("overdaw://tracks/{track}/clip/{clip}")).unwrap()
+    );
+    assert_eq!(named_clip["note_count"], 1);
+    assert!(
+        read_resource(&mut host, "overdaw://tracks/%FF")
+            .unwrap_err()
+            .contains("UTF-8")
+    );
+}
+
+#[test]
+fn parameter_aliases_are_atomic_and_echo_each_control_once() {
+    let mut host = TestHost::default();
+    let track = host.project.tracks[0].id;
+    call_tool_with_discovery(
+        &mut host,
+        "mount_plugin",
+        &json!({"track":track,"slot":"effect","plugin":"reverb","params":{"Mix":0.24}}),
+    )
+    .unwrap();
+    let initial = host.project.clone();
+    let revision = host.edit_revision();
+    let args = json!({"track":track,"slot":"effect:0","params":{"4":0.82,"Mix":0.17}});
+    let err = call_tool(&mut host, "set_plugin_params", &args).unwrap_err();
+    assert!(
+        err.contains("same parameter") && err.contains("ID 4") && err.contains("Mix"),
+        "{err}"
+    );
+    for dry_run in [true, false] {
+        let err = call_tool(
+            &mut host,
+            "batch",
+            &json!({"dry_run":dry_run,"actions":[
+                {"tool":"set_track_mix","args":{"track":track,"name":"Must roll back"}},
+                {"tool":"set_plugin_params","args":args}
+            ]}),
+        )
+        .unwrap_err();
+        assert!(err.contains("same parameter"), "{err}");
+        assert!(host.preview.is_none());
+    }
+    // Equal aliases are refused too: one control takes one selector.
+    let err = call_tool(
+        &mut host,
+        "set_plugin_params",
+        &json!({"track":track,"slot":"effect:0","params":{"4":0.52,"mix":0.52}}),
+    )
+    .unwrap_err();
+    assert!(err.contains("same parameter"), "{err}");
+    assert_eq!(host.project, initial);
+    assert_eq!(host.edit_revision(), revision);
+    let yes = call_tool(
+        &mut host,
+        "set_plugin_params",
+        &json!({"track":track,"slot":"effect:0","params":{"mix":0.52}}),
+    )
+    .unwrap();
+    assert_eq!(yes["updated"], json!([{"id":4,"value":0.52}]));
+    assert_eq!(yes["readback_pending"], false);
+    assert!((yes["params"][0]["value"].as_f64().unwrap() - 0.52).abs() < 1e-6);
+    host.undo().unwrap();
+    assert_eq!(host.project, initial);
+}
+
+#[test]
 fn plugin_params_filter_and_page_and_set_echoes_only_what_changed() {
     let mut host = TestHost::default();
     call_tool(

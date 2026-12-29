@@ -412,6 +412,16 @@ pub fn call_tool_with_discovery(
     }
 }
 
+/// Decode a single URI-template component, after splitting its path so an
+/// encoded slash in a name cannot turn into a different resource route.
+fn resource_name(segment: &str) -> Result<std::borrow::Cow<'_, str>, String> {
+    percent_encoding::percent_decode_str(segment)
+        .decode_utf8()
+        .map_err(|_| {
+            "invalid UTF-8 in the resource name; use a UTF-8 percent-encoded name or ID".into()
+        })
+}
+
 /// Reads an MCP resource URI (`overdaw://...`).
 pub fn read_resource(host: &mut impl LiveHostBackend, uri: &str) -> Result<Value, String> {
     if uri == "overdaw://project/overview" {
@@ -423,11 +433,17 @@ pub fn read_resource(host: &mut impl LiveHostBackend, uri: &str) -> Result<Value
     if let Some(rest) = uri.strip_prefix("overdaw://tracks/") {
         if let Some((track_str, clip_str)) = rest.split_once("/clip/") {
             let mut map = Map::new();
-            map.insert("track".to_owned(), Value::String(track_str.to_owned()));
-            map.insert("clip".to_owned(), Value::String(clip_str.to_owned()));
+            map.insert(
+                "track".to_owned(),
+                Value::String(resource_name(track_str)?.into_owned()),
+            );
+            map.insert(
+                "clip".to_owned(),
+                Value::String(resource_name(clip_str)?.into_owned()),
+            );
             return get_clip_detail(host.project(), &map);
         }
-        let track_id = resolve_track_id_str(host.project(), rest)?;
+        let track_id = resolve_track_id_str(host.project(), &resource_name(rest)?)?;
         let project = host.project();
         let meter = project.signature_map();
         let track = project
