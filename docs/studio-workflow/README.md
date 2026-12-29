@@ -1,6 +1,6 @@
 # OverDAW desktop walkthrough
 
-These screenshots show the Windows app fullscreen at 1920 × 1080 and 100% scale. The first, fourth and fifth examples use the included [Glass Transit project](../live-views/glass-transit.overdaw.json).
+These screenshots show the Windows app fullscreen at 1920 × 1080 and 100% scale. Opening Perform closes the Library, as does opening Co-Producer below 1650 logical pixels. You can reopen it with the Browser button. The first, fourth and fifth examples use the included [Glass Transit project](../live-views/glass-transit.overdaw.json).
 
 ## Compare a change before applying it
 
@@ -30,6 +30,8 @@ Choose **Field** in the Mixer. Drag a source sideways for pan and vertically for
 
 ## Rehearse a section change
 
-Choose **Perform**. With playback stopped, select **Next section** to move from Wake to Climb. During playback the same control queues a launch at a bar boundary. In longer sets, use **Earlier pads** and **More pads** to browse without seeking. **Arrange** and **×** both restore your previous **Tracks**, **Split** or **Editor** layout.
+Choose **Perform**. With playback stopped, select **Next section** to move from Wake to Climb. During playback the same control queues a launch at a bar boundary. The **1–9** keys trigger the first nine sections from anywhere in Perform unless a text field, popup or dialog has focus. Hover first when using the docked Cue Desk in Arrange.
+
+In longer sets, **Earlier pads** and **More pads** pause automatic paging without seeking. Use **Follow NOW** or step to the previous or next section to resume following playback. **Arrange** and **×** both restore your previous **Tracks**, **Split** or **Editor** layout.
 
 ![Perform showing four section pads, a bar clock and the arrangement](perform.webp)

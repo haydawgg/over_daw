@@ -246,18 +246,18 @@ impl DawApp {
                     "Hold repeats the section and follows its next launch".into(),
                     DESK,
                 )
-            } else if playing {
-                (
-                    "Pick the next section: it starts on the downbeat · 1–9 with the pointer here"
-                        .into(),
-                    MUTED,
-                )
             } else {
-                (
-                    "Pick a starting section, then press Play (Space) · 1–9 with the pointer here"
-                        .into(),
-                    MUTED,
-                )
+                let hint = if self.layout.panes == crate::app_state::Panes::Timeline {
+                    "1–9 launch sections 1–9"
+                } else {
+                    "1–9 with the pointer here"
+                };
+                let action = if playing {
+                    "Launch on the downbeat"
+                } else {
+                    "Pick a section, then press Space"
+                };
+                (format!("{action} · {hint}"), MUTED)
             };
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -295,8 +295,7 @@ impl DawApp {
             egui::Key::Num8,
             egui::Key::Num9,
         ];
-        // Only while the pointer is over the Cue Desk: elsewhere 1–3 pick the
-        // note editor's tools. A held key's repeats are swallowed too, but
+        // A held key's repeats are swallowed too, but
         // never re-pick: a second pick of the same section cancels its cue.
         let key = self.live_views.cue_keys.then(|| {
             ui.input_mut(|i| {
@@ -331,21 +330,19 @@ impl DawApp {
         let last_page = (sections.len() - 1) / per_page;
         let page = &mut self.live_views.pad_page;
         *page = (*page).min(last_page);
+        let browsing = &mut self.live_views.browsing_pads;
         if large {
             let focus = self
                 .live_views
                 .pending
                 .as_ref()
                 .map(|q| q.marker)
-                .or_else(|| current.map(|s| s.marker_id))
-                .map(|id| (id, per_page));
-            if self.live_views.pad_focus != focus {
-                self.live_views.pad_focus = focus;
-                if let Some((marker, _)) = focus
-                    && let Some(index) = sections.iter().position(|s| s.marker_id == marker)
-                {
-                    *page = index / per_page;
-                }
+                .or_else(|| current.map(|s| s.marker_id));
+            if !*browsing
+                && let Some(marker) = focus
+                && let Some(index) = sections.iter().position(|s| s.marker_id == marker)
+            {
+                *page = index / per_page;
             }
             let anchor = self
                 .live_views
@@ -367,7 +364,13 @@ impl DawApp {
                 .filter(eligible)
                 .find(|s| s.start_tick > anchor);
             ui.horizontal(|ui| {
-                for (label, target) in [("Previous section", prev), ("Next section", next)] {
+                let short = last_page > 0 && ui.available_width() < 660.;
+                let nav = if short {
+                    [("Prev", prev), ("Next", next)]
+                } else {
+                    [("Previous section", prev), ("Next section", next)]
+                };
+                for (label, target) in nav {
                     if ui
                         .add_enabled(!locked && target.is_some(), egui::Button::new(label))
                         .on_hover_text(
@@ -375,15 +378,20 @@ impl DawApp {
                         )
                         .clicked()
                     {
+                        *browsing = false;
                         pick = target;
                     }
                 }
                 if last_page > 0 {
                     ui.separator();
                     if ui
-                        .add_enabled(*page > 0, egui::Button::new("Earlier pads"))
+                        .add_enabled(
+                            *page > 0,
+                            egui::Button::new(if short { "Earlier" } else { "Earlier pads" }),
+                        )
                         .clicked()
                     {
+                        *browsing = true;
                         *page -= 1;
                     }
                     let first = *page * per_page;
@@ -397,10 +405,21 @@ impl DawApp {
                         .strong(),
                     );
                     if ui
-                        .add_enabled(*page < last_page, egui::Button::new("More pads"))
+                        .add_enabled(
+                            *page < last_page,
+                            egui::Button::new(if short { "More" } else { "More pads" }),
+                        )
                         .clicked()
                     {
+                        *browsing = true;
                         *page += 1;
+                    }
+                    if ui
+                        .add(egui::Button::selectable(!*browsing, "Follow NOW"))
+                        .on_hover_text("Follow the current or queued section as playback advances")
+                        .clicked()
+                    {
+                        *browsing = !*browsing;
                     }
                 }
                 if let Some(section) = current.filter(|_| ui.available_width() >= 90.) {
@@ -462,7 +481,18 @@ impl DawApp {
                         let unit = if span.contains('–') { "bars" } else { "bar" };
                         let position = format!("{unit} {span}");
                         let label = format!("{title}\n{position}");
-                        let text_width = pad_size.x - 2. * ui.spacing().button_padding.x - 6.;
+                        let shortcut = i < digit_keys.len();
+                        let text_width = pad_size.x
+                            - if shortcut {
+                                54.
+                            } else {
+                                2. * ui.spacing().button_padding.x + 6.
+                            };
+                        let title = if shortcut {
+                            format!("{}{state}", s.name)
+                        } else {
+                            title
+                        };
                         let line = |text| {
                             theme::fit_label(ui, text, theme::typography::body(), text_width)
                         };
@@ -486,6 +516,25 @@ impl DawApp {
                                 &label,
                             )
                         });
+                        if shortcut {
+                            let center = pad.rect.left_center() + vec2(17., 0.);
+                            let keycap = egui::Rect::from_center_size(center, vec2(16., 19.));
+                            let ink = if locked || !in_loop { MUTED } else { DESK };
+                            ui.painter().rect(
+                                keycap,
+                                3.,
+                                theme::alpha(ink, 20),
+                                (1., ink),
+                                egui::StrokeKind::Inside,
+                            );
+                            ui.painter().text(
+                                center,
+                                egui::Align2::CENTER_CENTER,
+                                i + 1,
+                                FontId::monospace(12.),
+                                ink,
+                            );
+                        }
                         let color = crate::timeline::section_color(&s.name);
                         ui.painter().rect_filled(
                             egui::Rect::from_min_size(
@@ -510,8 +559,8 @@ impl DawApp {
                 });
             });
         if let Some(s) = pick {
-            // Even reselecting the current section with a hotkey reveals its page.
             if large
+                && !*browsing
                 && let Some(index) = sections
                     .iter()
                     .position(|section| section.marker_id == s.marker_id)

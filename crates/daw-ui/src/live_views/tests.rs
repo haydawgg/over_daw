@@ -240,6 +240,13 @@ fn queued_section_reveals_its_page_without_seeking() {
     app.choose_cue(&target);
     draw(&mut app);
     assert_eq!(app.live_views.pad_page, 0);
+    app.live_views.browsing_pads = true;
+    app.transport.playhead_tick = target.start_tick;
+    draw(&mut app);
+    assert_eq!(app.live_views.pad_page, 0);
+    app.live_views.browsing_pads = false;
+    draw(&mut app);
+    assert_eq!(app.live_views.pad_page, 1);
 }
 
 #[test]

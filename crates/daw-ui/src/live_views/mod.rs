@@ -23,8 +23,7 @@ pub(super) struct LiveViews {
     score: desk::ScoreDial,
     perform_return: Option<crate::app_state::Panes>,
     pad_page: usize,
-    // Follow changes, without snapping back while the user browses another page.
-    pad_focus: Option<(u64, usize)>,
+    browsing_pads: bool,
     field_selection: Option<u64>,
     serial: u64,
     pending: Option<Cue>,
@@ -32,8 +31,7 @@ pub(super) struct LiveViews {
     notice: String,
     /// Whether the Cue panel was open last frame, to clear cues on close.
     cue_was_open: bool,
-    /// The pointer is over the Cue panel and no text field, dialog or popup
-    /// owns the keyboard: only then may a digit launch a section.
+    /// Perform owns digits across the workspace. A docked desk needs hover.
     cue_keys: bool,
 }
 
@@ -92,7 +90,7 @@ impl DawApp {
         self.clear_live_cues();
         self.live_views.score = Default::default();
         self.live_views.perform_return = None;
-        self.live_views.pad_focus = None;
+        self.live_views.browsing_pads = false;
         self.live_views.pad_page = 0;
         self.live_views.field_selection = None;
     }
@@ -125,7 +123,7 @@ impl DawApp {
             self.leave_perform();
         }
         if !open || self.layout.panes != crate::app_state::Panes::Timeline {
-            self.live_views.pad_focus = None;
+            self.live_views.browsing_pads = false;
             self.live_views.pad_page = 0;
             self.live_views.perform_return = None;
         }
@@ -134,7 +132,8 @@ impl DawApp {
 
     /// The Cue Desk bar docked above the arrangement and its Sections lane.
     pub(super) fn draw_cue_panel(&mut self, ui: &mut egui::Ui) {
-        self.live_views.cue_keys = ui.rect_contains_pointer(ui.max_rect())
+        self.live_views.cue_keys = (self.layout.panes == crate::app_state::Panes::Timeline
+            || ui.rect_contains_pointer(ui.max_rect()))
             && crate::modal_focus::shortcuts_allowed(ui.ctx());
         egui::Frame::new()
             .fill(theme::palette::BG1)

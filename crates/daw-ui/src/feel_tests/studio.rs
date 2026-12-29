@@ -25,6 +25,19 @@ fn perform_pages_follow_navigation_but_allow_browsing() {
     tap(&mut w, "More pads");
     range(&w, "15–16 of 16");
     assert_eq!(w.app.transport.playhead_tick, 0);
+    // The pointer is over the arrangement. Digits keep their absolute
+    // meaning, and the manually chosen page survives a section change.
+    w.step(vec![egui::Event::PointerMoved(egui::pos2(600., 740.))]);
+    w.step(key_stroke(egui::Key::Num9));
+    w.settle();
+    assert_eq!(w.app.transport.playhead_tick, 8 * 3840);
+    range(&w, "15–16 of 16");
+    tap(&mut w, "Follow NOW");
+    range(&w, "1–14 of 16");
+    tap(&mut w, "More pads");
+    tap(&mut w, "Next section");
+    range(&w, "1–14 of 16");
+    tap(&mut w, "More pads");
     tap(&mut w, "Earlier pads");
     let pad = w.find("14  Part 14\nbar 14");
     assert!(
@@ -38,6 +51,30 @@ fn perform_pages_follow_navigation_but_allow_browsing() {
     assert!(w.nodes.iter().any(|n| n.0.contains("Part 15  ·  NOW")));
     tap(&mut w, "Previous section");
     range(&w, "1–14 of 16");
+}
+
+#[test]
+fn digits_need_hover_when_docked_and_never_override_text_entry() {
+    let mut w = Window::new(1280., 720.);
+    w.app.project.transport.loop_region.enabled = false;
+    w.app.run_command(crate::CommandId::CueDesk, &w.ctx, w.time);
+    w.settle();
+    let away = egui::Event::PointerMoved(egui::pos2(500., 570.));
+    w.step(vec![away.clone()]);
+    w.step(key_stroke(egui::Key::Num2));
+    assert_eq!(w.app.transport.playhead_tick, 0);
+    w.choose_segment("Perform");
+    w.step(vec![away]);
+    w.step(key_stroke(egui::Key::Num2));
+    w.settle();
+    let second = w.app.project.sections()[1].start_tick;
+    assert_eq!(w.app.transport.playhead_tick, second);
+    w.app
+        .run_command(crate::CommandId::FindCommand, &w.ctx, w.time);
+    w.settle();
+    assert!(w.ctx.text_edit_focused());
+    w.step(key_stroke(egui::Key::Num1));
+    assert_eq!(w.app.transport.playhead_tick, second);
 }
 
 #[test]
