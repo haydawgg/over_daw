@@ -1249,23 +1249,10 @@ mod tests {
 
     #[test]
     fn relative_base_gm_soundfont_is_absolutized() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("gm.sf2"), b"not a real font").unwrap();
         let cwd = std::env::current_dir().unwrap();
-        let rel_base = match dir.path().strip_prefix(&cwd) {
-            Ok(rel) => rel.to_path_buf(),
-            Err(_) => {
-                // Walk up from cwd using parent components to stay thread-safe (no set_current_dir).
-                let mut rel = std::path::PathBuf::new();
-                for _ in cwd.components().skip(1) {
-                    rel.push("..");
-                }
-                for c in dir.path().components().skip(1) {
-                    rel.push(c.as_os_str());
-                }
-                rel
-            }
-        };
+        let dir = tempfile::tempdir_in(&cwd).unwrap();
+        std::fs::write(dir.path().join("gm.sf2"), b"not a real font").unwrap();
+        let rel_base = dir.path().strip_prefix(&cwd).unwrap();
         assert!(rel_base.is_relative(), "{rel_base:?}");
         let state = daw_plugins::pack_gm_state("gm.sf2", 0, false, 0, 0.0, 0.0, 0.0);
         let mut cache = crate::AudioBufferCache::default();
@@ -1273,7 +1260,7 @@ mod tests {
             daw_plugins::GM_PLAYER_ID,
             &state,
             &mut cache,
-            Some(&rel_base),
+            Some(rel_base),
         )
         .unwrap();
         let std::borrow::Cow::Owned(bytes) = expanded else {
