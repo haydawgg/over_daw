@@ -481,7 +481,9 @@ impl DawApp {
                     let narrow = ui.max_rect().width() < 1180.0;
                     let row = ui.max_rect();
                     let left_end = ui.cursor().left();
-                    let wide_nav = width >= 1400.;
+                    // Keep the four workspaces at 1080p / 150% zoom. Search
+                    // yields its label first, then the panel icons give way.
+                    let wide_nav = width >= 1152.;
                     let view_labels: &[&str] = if wide_nav {
                         &["Arrange", "Patterns", "Mixer", "Perform"]
                     } else {
@@ -993,7 +995,9 @@ mod tests {
 
     #[test]
     fn header_has_one_centered_view_switcher_that_never_overlaps() {
-        for width in [1104.0, 1280.0, 1340.0, 1424.0, 1600.0, 1784.0, 1920.0] {
+        for width in [
+            1104.0, 1180.0, 1200.0, 1210.0, 1280.0, 1340.0, 1424.0, 1600.0, 1784.0, 1920.0,
+        ] {
             let header = Header::new(width);
             let mut views: Vec<_> = header
                 .nodes
@@ -1003,12 +1007,20 @@ mod tests {
             views.sort_by(|a, b| a.2.left().total_cmp(&b.2.left()));
             let labels: Vec<&str> = views.iter().map(|(label, ..)| label.as_str()).collect();
             // Layout presets live in View › Layouts, not in a second switcher.
-            let expected: &[&str] = if width >= 1400. {
+            let expected: &[&str] = if width >= 1180. {
                 &["Arrange", "Patterns", "Mixer", "Perform"]
             } else {
                 &["Arrange", "Mixer"]
             };
             assert_eq!(labels, expected, "{width}");
+            for pair in views.windows(2) {
+                assert!(pair[0].2.right() <= pair[1].2.left(), "{width}: {pair:?}");
+            }
+            if width == 1280. {
+                let search = header.bounds("Search commands…");
+                assert!(search.width() < 64. && search.left() > views[3].2.right());
+                assert!(views.iter().all(|v| header.screen.contains_rect(v.2)));
+            }
             let switcher = views
                 .iter()
                 .map(|(_, _, rect)| *rect)
