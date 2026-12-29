@@ -319,11 +319,15 @@ fn mounted_tail_frames(
     plugins: &mut [(u64, Option<u64>, LoadedClapPlugin)],
     cap: u64,
     mut chains: std::collections::HashMap<u64, u64>,
-    mut reported: impl FnMut(u64, &mut LoadedClapPlugin) -> u32,
-) -> u64 {
+    mut reported: impl FnMut(u64, &mut LoadedClapPlugin) -> Result<u32, ClapHostError>,
+) -> Result<u64, ExportError> {
     let mut master = 0;
     for (id, _, plugin) in plugins {
-        let amount = reported(*id, plugin);
+        let amount = reported(*id, plugin).map_err(|source| ExportError::Clap {
+            track_id: *id,
+            plugin_id: plugin.plugin_id.clone(),
+            source,
+        })?;
         let chain = if *id == daw_core::MASTER_BUS_ID {
             &mut master
         } else {
@@ -331,9 +335,9 @@ fn mounted_tail_frames(
         };
         *chain = add_plugin_tail(*chain, amount, cap);
     }
-    serial_tail_frames(tracks, &chains, cap)
+    Ok(serial_tail_frames(tracks, &chains, cap)
         .saturating_add(master)
-        .min(cap)
+        .min(cap))
 }
 
 impl Default for ExportConfig {
@@ -1634,8 +1638,8 @@ fn render_to_wav_inner(
             offline.plugins,
             max_auto_tail_frames,
             Default::default(),
-            |_, plugin| plugin.tail_frames(),
-        ));
+            |_, plugin| Ok(plugin.tail_frames()),
+        )?);
     }
     if song_frames.saturating_add(tail_frames) > max_wav_frames {
         return Err(ExportError::RangeTooLarge);
@@ -1716,9 +1720,9 @@ fn render_to_wav_inner(
                             |id, plugin| {
                                 engine
                                     .processed_local_tail(id, plugin.role)
-                                    .unwrap_or_else(|| plugin.tail_frames())
+                                    .map_or_else(|| plugin.processed_controller_tail(), Ok)
                             },
-                        );
+                        )?;
                         tail_frames = tail_frames.max(actual);
                         let total_frames = song_frames.saturating_add(tail_frames);
                         if total_frames > max_wav_frames {
