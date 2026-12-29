@@ -569,3 +569,53 @@ fn placement_rejects_late_audio_collision_and_over_limit_without_changes() {
     assert!(app.plan_stroke(Stroke::Copy(src), t + 1, bar).is_err());
     assert_eq!(before, app.project);
 }
+
+#[test]
+fn patterns_and_the_step_editor_name_every_lane_alike() {
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    let mut frame = eframe::Frame::_new_kittest();
+    let mut texts = |a: &mut DawApp| {
+        let mut texts = Vec::new();
+        for _ in 0..3 {
+            let raw = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1900., 1600.),
+                )),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(raw, |ui| eframe::App::ui(a, ui, &mut frame));
+            out.textures_delta.clear();
+            texts = out
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect();
+        }
+        texts
+    };
+    let mut a = DawApp::new();
+    a.apply_capture_scenario(crate::capture::Scenario::PatternDesk);
+    let names = crate::step_editor::lane_names(None);
+    let desk = texts(&mut a);
+    a.set_desk_open(false);
+    a.set_panes(crate::app_state::Panes::Editor);
+    let steps = texts(&mut a);
+    for name in &names {
+        assert!(!name.is_empty());
+        assert!(desk.contains(name), "Patterns has no {name:?}: {desk:?}");
+        assert!(steps.contains(name), "steps have no {name:?}: {steps:?}");
+    }
+    // A rack's own names win, and an empty pad says which pad it is.
+    let mut pads: [String; 16] = Default::default();
+    pads[6] = "Dusty hat".into();
+    let names = crate::step_editor::lane_names(Some(&pads));
+    assert_eq!(
+        (names[0].as_str(), names[2].as_str()),
+        ("Pad 1", "Dusty hat")
+    );
+}
