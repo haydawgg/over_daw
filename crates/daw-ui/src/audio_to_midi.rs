@@ -15,6 +15,7 @@ use eframe::egui;
 use crate::project_files::FilePicker;
 use crate::{DawApp, first_selected_clip};
 
+use daw_transcribe::beatbox::Voice;
 use daw_transcribe::worker::{Quality, spawn_pipeline_with_quality};
 mod clip_tracks;
 mod correction;
@@ -73,6 +74,10 @@ pub(crate) struct AudioToMidiPanel {
     progress_fraction: f32,
     /// Batch 2/3: transcription engine, cleanup, GM SoundFont and A/B stems.
     mode: TranscriptionMode,
+    /// The user's own beatbox sounds, once learned.
+    voice: Option<Voice>,
+    /// The next beatbox recording opens with examples to learn.
+    teach: bool,
     prune_out_of_key_bleed: bool,
     follow_tempo_drift: bool,
     include_muted_audio_stems: bool,
@@ -121,6 +126,8 @@ impl Default for AudioToMidiPanel {
             stage: String::new(),
             progress_fraction: 0.0,
             mode: TranscriptionMode::SingleInstrument(MidiStemKind::Other),
+            voice: None,
+            teach: true,
             prune_out_of_key_bleed: false,
             follow_tempo_drift: false,
             include_muted_audio_stems: false,
@@ -141,6 +148,7 @@ impl AudioToMidiPanel {
                                 TranscriptionMode::SingleInstrument(_) => "Single instrument",
                                 TranscriptionMode::Melody => "Vocals / solo melody",
                                 TranscriptionMode::Drums => "Drums",
+                                TranscriptionMode::Beatbox(_) => "Beatboxing",
                                 TranscriptionMode::SixStemHybrid => {
                                     "Full song · separate instruments"
                                 }
@@ -156,6 +164,13 @@ impl AudioToMidiPanel {
                                 ui.selectable_value(&mut self.mode, TranscriptionMode::SingleInstrument(single), "Single instrument");
                                 ui.selectable_value(&mut self.mode, TranscriptionMode::Melody, "Vocals / solo melody");
                                 ui.selectable_value(&mut self.mode, TranscriptionMode::Drums, "Drums");
+                                // Any beatbox mode keeps the row lit, whichever voice it holds.
+                                let beatbox = matches!(previous, TranscriptionMode::Beatbox(_));
+                                if ui.selectable_label(beatbox, "Beatboxing").clicked() && !beatbox {
+                                    self.voice = saved_voice();
+                                    self.teach = self.voice.is_none();
+                                    self.mode = TranscriptionMode::Beatbox(self.voice);
+                                }
                                 ui.selectable_value(
                                     &mut self.mode,
                                     TranscriptionMode::SixStemHybrid,
@@ -201,6 +216,10 @@ impl AudioToMidiPanel {
                         ui.selectable_value(kind, choice, choice.label());
                     }
                 });
+        }
+        if matches!(self.mode, TranscriptionMode::Beatbox(_)) {
+            self.draw_beatbox_options(ui);
+            return;
         }
         let mode = self.mode;
         if previous != mode {
@@ -271,6 +290,45 @@ impl AudioToMidiPanel {
         ui.small("Raise thresholds to reduce extra notes. Lower them to recover quieter notes.");
     }
 
+    fn draw_beatbox_options(&mut self, ui: &mut egui::Ui) {
+        if let Some(voice) = self.voice {
+            ui.checkbox(
+                &mut self.teach,
+                "This recording starts by teaching my sounds",
+            )
+            .on_hover_text("Learn them again, for another person or microphone");
+            if !self.teach {
+                let [kicks, snares, hats] = voice.heard;
+                ui.label(format!(
+                    "Uses the sounds it learned from you ({kicks} kicks, {snares} snares, \
+                     {hats} hi-hats)."
+                ));
+            }
+        }
+        if self.teach {
+            ui.label("Record this in one go, then choose the file:");
+            for step in [
+                "1.  Four kicks, then a pause",
+                "2.  Four snares, then a pause",
+                "3.  Four hi-hats, then a pause",
+                "4.  Your beat",
+            ] {
+                ui.label(step);
+            }
+            ui.small(
+                "Pause for at least a second. OverDAW remembers your sounds, so next time you \
+                 can go straight to the beat.",
+            );
+        }
+        self.mode = TranscriptionMode::Beatbox(self.voice.filter(|_| !self.teach));
+        ui.add_space(4.0);
+        ui.add(
+            crate::theme::ValueSlider::new(&mut self.onset_threshold, 0.05..=0.95)
+                .text("Onset threshold"),
+        );
+        ui.small("Raise it if breaths become hits. Lower it if soft hits go missing.");
+    }
+
     fn enabled_stems(&self) -> Vec<MidiStemKind> {
         if let Some(kind) = self.mode.direct_kind() {
             return vec![kind];
@@ -329,6 +387,12 @@ impl AudioToMidiPanel {
         self.replace_initialized = false;
     }
 
+    /// Opens on the beatbox instructions, for screenshots.
+    pub(crate) fn capture_beatbox(&mut self) {
+        self.mode = TranscriptionMode::Beatbox(None);
+        self.open = true;
+    }
+
     pub(crate) fn set_file_path(&mut self, path: PathBuf) {
         self.file_path = Some(path);
         self.url.clear();
@@ -378,6 +442,15 @@ impl AudioToMidiPanel {
         self.sf_download_progress
             .store(0.0_f32.to_bits(), Ordering::Relaxed);
     }
+}
+
+/// The beatbox sounds learned in an earlier session.
+fn saved_voice() -> Option<Voice> {
+    Voice::from_text(&std::fs::read_to_string(voice_path()?).ok()?)
+}
+
+fn voice_path() -> Option<PathBuf> {
+    Some(crate::app_settings::data_dir()?.join("beatbox-sounds.txt"))
 }
 
 /// Deletes the project-media copies `adopt_import_media` made for an import
@@ -480,6 +553,24 @@ fn choice_label(choice: &InstrumentChoice) -> String {
 }
 
 impl DawApp {
+    fn keep_voice(&mut self, voice: Voice, ui_time: f64) {
+        self.audio_to_midi.voice = Some(voice);
+        self.audio_to_midi.teach = false;
+        let saved = voice_path().ok_or_else(|| std::io::Error::other("no data folder"));
+        if let Err(err) = saved.and_then(|path| {
+            if let Some(folder) = path.parent() {
+                std::fs::create_dir_all(folder)?;
+            }
+            std::fs::write(path, voice.to_text())
+        }) {
+            self.set_status(
+                format!("Learned your sounds, but could not save them for next time: {err}"),
+                true,
+                ui_time,
+            );
+        }
+    }
+
     fn start_audio_to_midi_import(&mut self, ui_time: f64) {
         let panel = &self.audio_to_midi;
         if panel.is_running() {
@@ -820,6 +911,15 @@ impl DawApp {
                         | PipelineProgress::Error(_)
                 )
             });
+        if !cancel_requested
+            && let Some(voice) = drained.iter().find_map(|event| match event {
+                PipelineProgress::Learned(voice) => Some(*voice),
+                _ => None,
+            })
+        {
+            self.keep_voice(voice, ui_time);
+        }
+
         if !terminal {
             if !cancel_requested {
                 for event in &drained {
@@ -847,7 +947,8 @@ impl DawApp {
                         PipelineProgress::Warning(warning) => {
                             self.audio_to_midi.stage = warning.clone();
                         }
-                        PipelineProgress::Ready(_)
+                        PipelineProgress::Learned(_)
+                        | PipelineProgress::Ready(_)
                         | PipelineProgress::Cancelled
                         | PipelineProgress::Error(_) => {}
                     }
@@ -1876,6 +1977,23 @@ mod tests {
             project_generation: app.doc.generation.wrapping_add(generation_offset),
             staging: None,
         });
+    }
+
+    #[test]
+    fn learned_beatbox_sounds_are_kept_for_the_next_recording() {
+        let text = "7 ".repeat(72) + "4 5 6";
+        let voice = Voice::from_text(&text).unwrap();
+        let mut app = DawApp::new();
+        assert!(app.audio_to_midi.teach);
+        fake_job(&mut app, PipelineProgress::Learned(voice), false, 0);
+        app.poll_audio_to_midi(0.0);
+        assert!(
+            app.audio_to_midi.is_running(),
+            "the beat is still being read"
+        );
+        assert!(!app.audio_to_midi.teach);
+        assert_eq!(app.audio_to_midi.voice, Some(voice));
+        assert_eq!(saved_voice(), Some(voice));
     }
 
     #[test]

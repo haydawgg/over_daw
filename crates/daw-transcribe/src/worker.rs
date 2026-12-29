@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::{Receiver, Sender, channel};
 
+use super::beatbox::{self, Voice};
 use super::ingest::{
     load_audio, prepare_for_separation_with_cancel, prepare_for_transcription_with_cancel,
 };
@@ -25,6 +26,9 @@ pub enum TranscriptionMode {
     SingleInstrument(StemKind),
     Melody,
     Drums,
+    /// Vocal percussion, named by the person's own examples. `None` learns
+    /// them from the start of the recording.
+    Beatbox(Option<Voice>),
     /// 6-stem HTDemucs separation + per-stem Basic Pitch / spectral transcription.
     #[default]
     SixStemHybrid,
@@ -37,7 +41,7 @@ impl TranscriptionMode {
         match self {
             Self::SingleInstrument(kind) => Some(kind),
             Self::Melody => Some(StemKind::Vocals),
-            Self::Drums => Some(StemKind::Drums),
+            Self::Drums | Self::Beatbox(_) => Some(StemKind::Drums),
             Self::SixStemHybrid | Self::MuScriptorMultiInstrument => None,
         }
     }
@@ -79,6 +83,8 @@ impl PipelineConfig {
 pub enum PipelineProgress {
     /// Non-fatal backend fallback notice (shown immediately, kept in the result).
     Warning(String),
+    /// The sounds a beatbox recording opened with, to keep for the next one.
+    Learned(Voice),
     Downloading(f32),
     SeparatingStems(f32),
     TranscribingStem(StemKind, f32),
@@ -278,6 +284,11 @@ fn run_pipeline_quality(
     let send = |event: PipelineProgress| {
         let _ = progress.send(event);
     };
+    // There is one way to name a voice's own sounds.
+    let quality = match config.mode {
+        TranscriptionMode::Beatbox(_) => Quality::Standard,
+        _ => quality,
+    };
     check_cancelled(cancel)?;
     if config.mode == TranscriptionMode::SixStemHybrid
         && let SeparatorBackend::Api { endpoint } = &config.backend
@@ -305,8 +316,22 @@ fn run_pipeline_quality(
             MAX_PIPELINE_DURATION_SECS / 60.0
         )));
     }
-    let mix = prepare_for_separation_with_cancel(&audio, cancel)?;
+    let mut mix = prepare_for_separation_with_cancel(&audio, cancel)?;
     drop(audio);
+    let voice = match config.mode {
+        TranscriptionMode::Beatbox(None) => {
+            let (voice, start) = beatbox::learn(&mix, &config.transcription)?;
+            // The examples are not part of the beat, which then starts at once.
+            let skip = ((start - 0.02).max(0.0) * f64::from(mix.sample_rate)) as usize;
+            for channel in &mut mix.channels {
+                channel.drain(..skip.min(channel.len()));
+            }
+            send(PipelineProgress::Learned(voice));
+            Some(voice)
+        }
+        TranscriptionMode::Beatbox(known) => known,
+        _ => None,
+    };
     let mut source_audio = super::review::SourceAudio::from_mix(&mix, cancel)?;
 
     // Batch 3: MuScriptor transcribes the full mix into GM instrument tracks
@@ -457,13 +482,20 @@ fn run_pipeline_quality(
             Some(prepare_for_transcription_with_cancel(audio, cancel)?)
         };
         let prepared = prepared_owned.as_ref().unwrap_or(audio);
-        if direct.is_some() {
+        // The correction editor cannot repeat a beatbox pass.
+        if direct.is_some() && voice.is_none() {
             source_audio.settings =
                 Some((quality, settings, config.mode == TranscriptionMode::Melody));
         }
         let mut output = if silent {
             super::transcribe::MelodicOutput {
                 notes: Vec::new(),
+                control_events: Vec::new(),
+                warning: None,
+            }
+        } else if let Some(voice) = &voice {
+            super::transcribe::MelodicOutput {
+                notes: beatbox::transcribe(audio, voice, &settings),
                 control_events: Vec::new(),
                 warning: None,
             }
@@ -481,7 +513,9 @@ fn run_pipeline_quality(
             )?
         };
         if kind == StemKind::Drums {
-            drum_label = Some(if quality == Quality::Fast || output.warning.is_some() {
+            drum_label = Some(if voice.is_some() {
+                "Your beatbox sounds"
+            } else if quality == Quality::Fast || output.warning.is_some() {
                 "DSP drums"
             } else {
                 "OaF drums (ONNX)"
@@ -1060,6 +1094,43 @@ mod tests {
             level_db(&AudioBuffer::new(44_100, vec![])),
             f32::NEG_INFINITY
         );
+    }
+
+    #[test]
+    fn a_beatbox_take_teaches_its_sounds_once_and_leaves_only_the_beat() {
+        let (audio, truth) = beatbox::tests::lesson(beatbox::tests::MOUTHS[1]);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("beat.wav");
+        let interleaved: Vec<f32> = audio.channels[0].iter().flat_map(|&s| [s, s]).collect();
+        daw_engine::write_recording_wav(&path, audio.sample_rate, &interleaved).unwrap();
+        let mut config = config_for(path);
+        let mut run = |known| {
+            config.mode = TranscriptionMode::Beatbox(known);
+            let (tx, rx) = channel();
+            let result = run_pipeline(
+                &config,
+                &FailingSeparator,
+                &SpectralMelodicTranscriber,
+                &AtomicBool::new(false),
+                &tx,
+            )
+            .unwrap();
+            let learned = drain(&rx).into_iter().find_map(|event| match event {
+                PipelineProgress::Learned(voice) => Some(voice),
+                _ => None,
+            });
+            (result.stems[0].notes.clone(), learned)
+        };
+        let (beat, learned) = run(None);
+        assert!(learned.is_some());
+        let named: Vec<_> = beat.iter().map(|note| note.pitch).collect();
+        let expected: Vec<_> = truth.iter().map(|&(_, pitch)| pitch).collect();
+        assert_eq!(named, expected);
+        assert!(beat[0].start_secs < 0.05, "the examples are cut away");
+
+        // The same recording with the sounds already known: nothing is cut.
+        let (all, again) = run(learned);
+        assert_eq!((all.len(), again), (truth.len() + 12, None));
     }
 
     #[test]

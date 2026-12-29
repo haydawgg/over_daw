@@ -2,6 +2,12 @@
 
 For a dry track, choose **Single instrument**, **Vocals / solo melody** or **Drums**. These modes skip separation. For a mix, select **Full song** and enable only the parts you want. The built-in separator uses overlapping filters and can put the same note on more than one instrument.
 
+## Beatboxing
+
+Choose **Beatboxing** and record in one go: four kicks, a pause, four snares, a pause, four hi-hats, a pause, then your beat. Pause for at least a second each time. OverDAW compares every later hit with your own sounds instead of with real drums, cuts the examples away and keeps only the beat. It remembers the sounds, so the next recording can go straight to the beat. Teach it again for another person or microphone.
+
+It names each hit kick, snare or closed hi-hat, one at a time. If two of your sounds are too alike, it says which. So far this is tested on generated sounds only, not measured on real recordings.
+
 ## Quality
 
 - **Standard** uses the built-in detector in a default build. In an ONNX build the default is **Neural**, with **Fast DSP** available to skip neural inference and model downloads.

@@ -84,6 +84,8 @@ pub(crate) enum Scenario {
     /// the strip below, and the library's instruments (one starred, one
     /// recent) docked beside it; the inspector's Instrument tab links there.
     DevicesUnder,
+    /// Audio to MIDI explaining how to teach it beatbox sounds.
+    Beatbox,
 }
 
 pub(crate) struct Capture {
@@ -135,6 +137,7 @@ impl Capture {
             Ok("tuner") => Scenario::Tuner,
             Ok("vocal-take") => Scenario::VocalTake,
             Ok("devices-under") => Scenario::DevicesUnder,
+            Ok("beatbox") => Scenario::Beatbox,
             _ => Scenario::Demo,
         };
         Some(Self {
@@ -651,6 +654,7 @@ impl DawApp {
                 self.samples.favorite_plugins = vec![daw_plugins::DRUMS_ID.to_owned()];
                 self.samples.recent_plugins = vec!["org.overdaw.fm-keys".to_owned()];
             }
+            Scenario::Beatbox => self.audio_to_midi.capture_beatbox(),
             Scenario::Empty | Scenario::Start | Scenario::Demo => {}
         }
     }

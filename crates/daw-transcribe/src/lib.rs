@@ -3,6 +3,7 @@
 //! a project. Split out of `daw-engine` so the real-time engine builds
 //! without the ML, download and hashing dependencies.
 
+pub mod beatbox;
 pub mod drum_kit;
 mod expression;
 pub mod ingest;
