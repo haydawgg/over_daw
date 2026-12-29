@@ -62,8 +62,9 @@ impl HeadlessHost {
 
     /// Keeps every bounce inside `dir`: a bounce without `output_path` gets
     /// `bounce-N.wav` there, a relative `output_path` resolves against it,
-    /// and a path outside it is refused. A scripted session can then never
-    /// write audio anywhere else on the machine.
+    /// and a path outside it is refused, however either path is spelled. A
+    /// scripted session can then never write audio anywhere else on the
+    /// machine.
     #[must_use]
     pub fn with_bounce_dir(mut self, dir: PathBuf) -> Self {
         self.bounce_dir = Some(dir);
@@ -93,29 +94,25 @@ impl HeadlessHost {
             },
             Some(v) => {
                 let given = Path::new(v.as_str().ok_or_else(outside)?);
-                let p = if given.is_absolute() {
-                    given.to_path_buf()
-                } else {
-                    dir.join(given)
-                };
-                // Only plain names below the folder: no "..", and the parent
-                // must really be the folder or inside it (symlinks resolved).
-                let below = p.strip_prefix(dir).map_err(|_| outside())?;
-                if below
+                // No "..", even one that would come back inside.
+                if given
                     .components()
-                    .any(|c| !matches!(c, std::path::Component::Normal(_)))
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
                 {
                     return Err(outside());
                 }
-                let parent = p.parent().ok_or_else(outside)?;
+                // An absolute path replaces `dir` here. Compare resolved
+                // folders, not spellings: the same folder can be written
+                // `C:\run` or `\\?\C:\run`, or reached through a symlink.
+                let joined = dir.join(given);
+                let name = joined.file_name().ok_or_else(outside)?;
+                let parent = joined.parent().ok_or_else(outside)?;
                 let real_dir = dir
                     .canonicalize()
                     .map_err(|e| format!("bounce folder: {e}"))?;
                 let real_parent = parent.canonicalize().map_err(|_| outside())?;
-                if !real_parent.starts_with(&real_dir) {
-                    return Err(outside());
-                }
-                p
+                let below = real_parent.strip_prefix(&real_dir).map_err(|_| outside())?;
+                dir.join(below).join(name)
             }
         };
         args.insert("output_path".into(), json!(path.display().to_string()));
@@ -525,5 +522,55 @@ mod tests {
         names.retain(|n| n != "out");
         names.sort();
         assert_eq!(names, ["bounce-1.wav", "mix.wav", "v2.wav"]);
+    }
+
+    /// The folder and the caller's path can spell the same place
+    /// differently: `serve` resolves its project path, which on Windows
+    /// gives `\\?\C:\run` where a client says `C:\run`.
+    #[test]
+    fn absolute_bounce_paths_match_the_folder_however_it_is_spelled() {
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("run");
+        std::fs::create_dir_all(real.join("takes")).unwrap();
+        #[cfg(unix)]
+        let plain = {
+            let link = root.path().join("link");
+            std::os::unix::fs::symlink(&real, &link).unwrap();
+            link
+        };
+        #[cfg(not(unix))]
+        let plain = real.clone();
+        let resolved = real.canonicalize().unwrap();
+        assert_ne!(plain, resolved);
+
+        for (n, (dir, caller)) in [(&resolved, &plain), (&plain, &resolved)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut h = host_in(dir);
+            for name in [format!("mix-{n}.wav"), format!("takes/mix-{n}.wav")] {
+                let r = bounce(&mut h, json!({"output_path": caller.join(&name)})).unwrap();
+                // Reported under the session's own folder, like other bounces.
+                assert_eq!(Path::new(r["wav_path"].as_str().unwrap()), dir.join(&name));
+                assert!(real.join(&name).exists());
+            }
+
+            // The other spelling is no way out of the folder.
+            for outside in [
+                caller.parent().unwrap().join("escape.wav"),
+                caller.join("..").join("escape.wav"),
+                caller.join("missing").join("escape.wav"),
+                caller.with_file_name("run-2").join("escape.wav"),
+                caller.clone(),
+            ] {
+                let err = bounce(&mut h, json!({"output_path": outside})).unwrap_err();
+                assert!(
+                    err.contains("bounce folder"),
+                    "{}: {err}",
+                    outside.display()
+                );
+            }
+        }
+        assert!(!root.path().join("escape.wav").exists());
     }
 }
