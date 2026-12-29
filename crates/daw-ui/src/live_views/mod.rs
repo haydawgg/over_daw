@@ -99,6 +99,7 @@ impl DawApp {
 
     pub(super) fn enter_perform(&mut self) {
         let previous = self.layout.panes;
+        self.set_sample_browser_open(false);
         self.timeline.cue_panel_open = true;
         self.set_panes(crate::app_state::Panes::Timeline);
         self.live_views.perform_return = Some(previous);

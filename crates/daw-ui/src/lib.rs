@@ -523,6 +523,7 @@ impl DawApp {
             },
             layout: app_state::Layout {
                 panes: Default::default(),
+                producer_was_visible: false,
                 restored: false,
                 ui_zoom: 1.0,
                 inspector_width: settings.inspector_width,
@@ -840,6 +841,14 @@ impl eframe::App for DawApp {
         let frame_snapshot = self.edits.frame_before().cloned();
         self.drain_auto_write_requests(ui_time, frame_snapshot.as_ref());
         self.capture_new_dialogs(&ctx);
+        let producer_visible = self.coproducer.visible();
+        if producer_visible
+            && !self.layout.producer_was_visible
+            && ctx.content_rect().width() < 1650.
+        {
+            self.set_sample_browser_open(false);
+        }
+        self.layout.producer_was_visible = producer_visible;
         edits.discrete |= self.draw_sample_browser(ui, ui_time);
 
         let producer_ui = self.reserve_producer(ui);

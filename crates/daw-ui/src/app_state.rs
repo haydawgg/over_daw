@@ -144,6 +144,8 @@ pub(crate) enum Panes {
 /// Window layout, panel visibility and persisted preferences.
 pub(crate) struct Layout {
     pub(crate) panes: Panes,
+    /// Detect an opening transition without fighting a manual Library reopen.
+    pub(crate) producer_was_visible: bool,
     /// Settings as last written to disk; layout changes are saved when they differ.
     pub(crate) persisted_settings: app_settings::AppSettings,
     /// Layout autosave is on (off in screenshot mode so captures never touch settings).

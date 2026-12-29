@@ -59,6 +59,27 @@ fn perform_exits_restore_the_original_pane() {
     }
 }
 
+#[test]
+fn library_yields_on_entry_but_can_be_reopened_in_each_workspace() {
+    for (width, height, producer) in [(1280., 720., "AI"), (1920., 1080., "Co-Producer")] {
+        let mut w = Window::new(width, height);
+        tap(&mut w, "Sample Browser");
+        assert!(w.app.samples.open);
+        tap(&mut w, producer);
+        assert!(w.app.coproducer.visible());
+        assert_eq!(w.app.samples.open, width >= 1650.);
+        if !w.app.samples.open {
+            tap(&mut w, "Sample Browser");
+        }
+        assert!(w.app.samples.open);
+        tap(&mut w, producer);
+        w.choose_segment("Perform");
+        assert!(!w.app.samples.open);
+        tap(&mut w, "Sample Browser");
+        assert!(w.app.samples.open && w.app.timeline.cue_panel_open);
+    }
+}
+
 fn mix() -> Window {
     let mut w = Window::new(1920., 1080.);
     w.app.project.tracks.clear();
