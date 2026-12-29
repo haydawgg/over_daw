@@ -34,12 +34,7 @@ pub(crate) fn score_cues(p: &Project, start: u64, end: u64) -> (Vec<Value>, bool
     let parts: Vec<_> = p
         .tracks
         .iter()
-        .filter(|t| {
-            !t.muted
-                && !t.is_frozen()
-                && crate::tools::master_path(p, t)
-                && (!solo || Track::solo_audible(t, &p.tracks))
-        })
+        .filter(|t| !t.is_frozen() && report_track_audible(p, t, &g, solo))
         .take(128)
         .flat_map(|t| collect(t, &g, &mut budget))
         .collect();

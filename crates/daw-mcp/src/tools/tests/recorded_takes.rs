@@ -545,3 +545,107 @@ fn punch_returns_to_expression_inherited_from_an_earlier_clip() {
         "restore the intro's expression, not a reset: {real:?}"
     );
 }
+
+#[test]
+fn audio_take_readback_exposes_file_diagnostics_and_active_timeline_gaps() {
+    let mut h = TestHost::default();
+    h.project.transport.bpm = 120.0;
+    let t = h.project.tracks[0].id;
+    let id = h
+        .project
+        .add_audio_clip(t, "Take", "passes.wav", 0, 3840)
+        .unwrap();
+    let c = h.project.audio_clip_mut(t, id).unwrap();
+    c.recording_gaps = vec![(0.32, 0.47), (2.65, 2.88)];
+    c.recording_errors = 2;
+    c.takes = vec![
+        AudioTake {
+            name: "Pass 1".into(),
+            file_path: "passes.wav".into(),
+            offset_secs: 0.,
+            recording_gaps: c.recording_gaps.clone(),
+            recording_errors: 2,
+        },
+        AudioTake {
+            name: "Pass 2".into(),
+            file_path: "passes.wav".into(),
+            offset_secs: 2.,
+            recording_gaps: c.recording_gaps.clone(),
+            recording_errors: 2,
+        },
+    ];
+    let before = h.project.clone();
+    let list = call(
+        &mut h,
+        "list_clip_takes",
+        json!({"kind":"audio","track_id":t,"clip_id":id}),
+    )
+    .unwrap();
+    assert_eq!(list["takes"][1]["recording_errors"], 2);
+    assert_eq!(list["takes"][1]["source_recording_gap_count"], 2);
+    assert_eq!(
+        list["takes"][1]["source_recording_gaps_secs"],
+        json!([[0.32, 0.47], [2.65, 2.88]])
+    );
+    let detail = call(
+        &mut h,
+        "get_audio_clip_detail",
+        json!({"track_id":t,"clip_id":id}),
+    )
+    .unwrap();
+    assert_eq!(detail["recording_errors"], 2);
+    assert_eq!(detail["recording_gap_ticks"], json!([[615, 903]]));
+    assert_eq!(detail["recording_gap_ticks_more"], false);
+    assert_eq!(h.project, before);
+    assert_eq!(h.edits.undo_len(), 0);
+}
+
+#[test]
+fn recording_diagnostic_readback_is_bounded_and_flags_omitted_ranges() {
+    let mut h = TestHost::default();
+    h.project.transport.bpm = 120.0;
+    let t = h.project.tracks[0].id;
+    let id = h
+        .project
+        .add_audio_clip(t, "Many gaps", "passes.wav", 0, 3840)
+        .unwrap();
+    let c = h.project.audio_clip_mut(t, id).unwrap();
+    c.recording_gaps = (0..80)
+        .map(|i| {
+            let s = i as f64 * 0.02;
+            (s, s + 0.01)
+        })
+        .collect();
+    c.takes = vec![AudioTake {
+        name: "Pass".into(),
+        file_path: "passes.wav".into(),
+        offset_secs: 0.,
+        recording_gaps: vec![],
+        recording_errors: 0,
+    }];
+    let list = call(
+        &mut h,
+        "list_clip_takes",
+        json!({"kind":"audio","track_id":t,"clip_id":id}),
+    )
+    .unwrap();
+    assert_eq!(list["takes"][0]["source_recording_gap_count"], 80);
+    assert_eq!(
+        list["takes"][0]["source_recording_gaps_secs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        16
+    );
+    assert_eq!(list["takes"][0]["source_recording_gaps_more"], true);
+    let detail = call(
+        &mut h,
+        "get_audio_clip_detail",
+        json!({"track_id":t,"clip_id":id}),
+    )
+    .unwrap();
+    assert_eq!(detail["visible_recording_gap_count"], 80);
+    assert_eq!(detail["recording_gap_ticks"].as_array().unwrap().len(), 64);
+    assert_eq!(detail["recording_gap_ticks_more"], true);
+    assert_eq!(detail["visible_recording_gap_count_capped"], false);
+}

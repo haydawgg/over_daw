@@ -207,3 +207,253 @@ fn previews_report_which_beat_warnings_they_add_and_fix() {
     let staged = call_tool(&mut h, "batch", &mix).unwrap();
     assert!(staged.get("beat_check").is_none(), "{staged:#}");
 }
+
+#[test]
+fn pad_tuning_measures_the_selected_and_inherited_source_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("Two original tones.wav");
+    let first = decaying_tone(98., 0.8, 48_000);
+    let second: Vec<f32> = decaying_tone(116.54094, 0.8, 48_000)
+        .into_iter()
+        .map(|x| x * 0.55)
+        .collect();
+    let joined = [first, second].concat();
+    write_test_stereo_wav(&source, 48_000, &joined, &joined);
+    let mut h = TestHost::default();
+    call_tool(
+        &mut h,
+        "create_track",
+        &json!({"name":"Rack","plugin":"drum-rack"}),
+    )
+    .unwrap();
+    call_tool(
+        &mut h,
+        "load_drum_rack_pad",
+        &json!({"track":"Rack","pad":"kick","sample_path":source,"start_frac":0.5,"end_frac":1.0}),
+    )
+    .unwrap();
+    let r = call_tool(
+        &mut h,
+        "load_drum_rack_pad",
+        &json!({"track":"Rack","pad":"kick","sample_path":source,"tune_to":"F2"}),
+    )
+    .unwrap();
+    assert_eq!(r["tuning"]["detected"], "A#2", "{r}");
+    assert_eq!(r["tuning"]["source_frame_range"], json!([38400, 76800]));
+    assert!(
+        (r["pitch_semitones"].as_f64().unwrap() + 5.).abs() < 0.2,
+        "{r}"
+    );
+}
+
+#[test]
+fn side_only_stereo_sample_is_not_silent_and_can_be_tuned() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("Original side tone.wav");
+    let left = decaying_tone(164.81378, 1.0, 48_000);
+    let right: Vec<f32> = left.iter().map(|&x| -x).collect();
+    write_test_stereo_wav(&source, 48_000, &left, &right);
+    let mut h = TestHost::default();
+    let search = call_tool(&mut h, "search_samples", &json!({"folder":dir.path()})).unwrap();
+    let a = &search["samples"][0]["audio"];
+    assert_ne!(a["silent"], true, "{a}");
+    assert!(a["peak_dbfs"].as_f64().unwrap() > -10., "{a}");
+    assert_eq!(a["pitch"]["note"], "E3", "{a}");
+    assert_eq!(a["mono_cancellation"], true);
+    assert_eq!(a["mono_fold_down_rms_dbfs"], -120.0);
+    call_tool(
+        &mut h,
+        "create_track",
+        &json!({"name":"Rack","plugin":"drum-rack"}),
+    )
+    .unwrap();
+    let r = call_tool(
+        &mut h,
+        "load_drum_rack_pad",
+        &json!({"track":"Rack","pad":"kick","sample_path":source,"tune_to":"G3"}),
+    )
+    .unwrap();
+    assert_eq!(r["tuning"]["detected"], "E3", "{r}");
+    assert!(
+        (r["pitch_semitones"].as_f64().unwrap() - 3.).abs() < 0.2,
+        "{r}"
+    );
+}
+
+#[test]
+fn pad_tuning_refuses_an_unpitched_selected_window_without_changing_the_pad() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("Tone then silence.wav");
+    let x = [decaying_tone(98., 0.8, 48_000), vec![0.0; 38_400]].concat();
+    write_test_stereo_wav(&source, 48_000, &x, &x);
+    let mut h = TestHost::default();
+    call_tool(
+        &mut h,
+        "create_track",
+        &json!({"name":"Rack","plugin":"drum-rack"}),
+    )
+    .unwrap();
+    call_tool(
+        &mut h,
+        "load_drum_rack_pad",
+        &json!({"track":"Rack","pad":"kick","sample_path":source}),
+    )
+    .unwrap();
+    let before = h.project.clone();
+    let r = call_tool(
+        &mut h,
+        "load_drum_rack_pad",
+        &json!({"track":"Rack","pad":"kick","sample_path":source,"start_frac":0.5,"end_frac":1.0,"tune_to":"F2"}),
+    );
+    assert!(r.is_err(), "{r:?}");
+    assert_eq!(h.project, before);
+}
+
+#[test]
+fn pattern_timing_upsert_preserves_an_existing_cropped_loop() {
+    let mut h = TestHost::default();
+    let track = call_tool(
+        &mut h,
+        "create_track",
+        &json!({"name":"Kit","plugin":"drums"}),
+    )
+    .unwrap()["track_id"]
+        .as_u64()
+        .unwrap();
+    let created = call_tool(&mut h, "upsert_drum_pattern", &json!({"track":"Kit","looped":true,"clip_length":{"ticks":1920},"lanes":{"kick":"x.......x.......","snare":"....x.......x..."}})).unwrap();
+    let clip = created["clip_id"].as_u64().unwrap();
+    let q = h.project.clone();
+    let preview = call_tool(&mut h, "batch", &json!({"dry_run":true,"actions":[{"tool":"upsert_drum_pattern","args":{"track":"Kit","clip_id":clip,"timing":{"snare":{"4":45}}}}]})).unwrap();
+    assert_eq!(h.project, q);
+    call_tool(
+        &mut h,
+        "apply_preview",
+        &json!({"preview_id":preview["preview_id"]}),
+    )
+    .unwrap();
+    let actual = h.project.clip(track, clip).unwrap().clone();
+    assert_eq!(actual.length_ticks, 1920);
+    assert_eq!(actual.loop_cycle_ticks(), 3840);
+    assert_eq!(
+        actual.pattern.as_ref().unwrap().hit(0, 1, 4).unwrap().nudge,
+        45
+    );
+    // A surgical timing operation must have exactly the same visible result.
+    call_tool(&mut h, "undo", &json!({})).unwrap();
+    assert_eq!(h.project, q);
+    let detail=call_tool(&mut h,"batch",&json!({"dry_run":true,"actions":[{"tool":"edit_drum_hits","args":{"track":"Kit","clip_id":clip,"hits":[{"lane":"snare","step":4,"nudge":45}]}}]})).unwrap();
+    call_tool(
+        &mut h,
+        "apply_preview",
+        &json!({"preview_id":detail["preview_id"]}),
+    )
+    .unwrap();
+    assert_eq!(h.project.clip(track, clip).unwrap(), &actual);
+}
+
+#[test]
+fn pattern_upsert_hidden_chained_hit_does_not_lengthen_the_visible_arrangement() {
+    let mut h = TestHost::default();
+    let track = call_tool(
+        &mut h,
+        "create_track",
+        &json!({"name":"Kit","plugin":"drums"}),
+    )
+    .unwrap()["track_id"]
+        .as_u64()
+        .unwrap();
+    let created=call_tool(&mut h,"upsert_drum_pattern",&json!({"track":"Kit","chain":["A","B"],"looped":true,"clip_length":{"ticks":4800},"variations":{"A":{"kick":"x.......x......."},"B":{"snare":"....x.......x..."}}})).unwrap();
+    let clip = created["clip_id"].as_u64().unwrap();
+    let before = h.project.compile_sequence();
+    call_tool(
+        &mut h,
+        "upsert_drum_pattern",
+        &json!({"track":"Kit","clip_id":clip,"variation":"B","timing":{"snare":{"12":-60}}}),
+    )
+    .unwrap();
+    let after = h.project.clip(track, clip).unwrap();
+    assert_eq!(after.length_ticks, 4800);
+    assert_eq!(after.loop_cycle_ticks(), 7680);
+    assert_eq!(
+        after.pattern.as_ref().unwrap().hit(1, 1, 12).unwrap().nudge,
+        -60
+    );
+    // Hidden pattern data can change without manufacturing an audible hit.
+    assert_eq!(h.project.compile_sequence().events, before.events);
+}
+
+#[test]
+fn pattern_upsert_keeps_deliberate_crops_but_allows_explicit_and_full_cycle_growth() {
+    let mut h = TestHost::default();
+    let track = call_tool(
+        &mut h,
+        "create_track",
+        &json!({"name":"Kit","plugin":"drums"}),
+    )
+    .unwrap()["track_id"]
+        .as_u64()
+        .unwrap();
+    let clip = call_tool(&mut h, "upsert_drum_pattern", &json!({"track":"Kit","looped":true,"clip_length":{"ticks":1920},"lanes":{"kick":"x.......x......."}})).unwrap()["clip_id"].as_u64().unwrap();
+    // Even a new two-variation source must respect the existing short placement.
+    call_tool(
+        &mut h,
+        "upsert_drum_pattern",
+        &json!({"track":"Kit","clip_id":clip,"chain":["A","A"]}),
+    )
+    .unwrap();
+    let c = h.project.clip(track, clip).unwrap();
+    assert_eq!(c.length_ticks, 1920);
+    assert_eq!(c.loop_cycle_ticks(), 7680);
+    assert!(c.pattern_in_sync());
+    // A deliberately requested timeline length is authoritative.
+    call_tool(
+        &mut h,
+        "upsert_drum_pattern",
+        &json!({"track":"Kit","clip_id":clip,"clip_length":{"ticks":7680}}),
+    )
+    .unwrap();
+    assert_eq!(h.project.clip(track, clip).unwrap().length_ticks, 7680);
+    // Preserve the previous convenience for extending an uncropped full cycle.
+    call_tool(
+        &mut h,
+        "upsert_drum_pattern",
+        &json!({"track":"Kit","clip_id":clip,"chain":["A","A","A"]}),
+    )
+    .unwrap();
+    let c = h.project.clip(track, clip).unwrap();
+    assert_eq!(c.length_ticks, 11520);
+    assert_eq!(c.loop_cycle_ticks(), 11520);
+    assert!(c.pattern_in_sync());
+}
+
+#[test]
+fn pattern_upsert_keeps_non_integer_multi_cycle_crop() {
+    let mut h = TestHost::default();
+    let track = call_tool(
+        &mut h,
+        "create_track",
+        &json!({"name":"Kit","plugin":"drums"}),
+    )
+    .unwrap()["track_id"]
+        .as_u64()
+        .unwrap();
+    // 1-bar cycle (3840 ticks) cropped to 1.5 bars (5760 ticks).
+    let clip = call_tool(
+        &mut h,
+        "upsert_drum_pattern",
+        &json!({"track":"Kit","looped":true,"clip_length":{"ticks":5760},"lanes":{"kick":"x.......x......."}}),
+    )
+    .unwrap()["clip_id"]
+        .as_u64()
+        .unwrap();
+    call_tool(
+        &mut h,
+        "upsert_drum_pattern",
+        &json!({"track":"Kit","clip_id":clip,"chain":["A","A"]}),
+    )
+    .unwrap();
+    let c = h.project.clip(track, clip).unwrap();
+    assert_eq!(c.length_ticks, 5760);
+    assert_eq!(c.loop_cycle_ticks(), 7680);
+    assert!(c.pattern_in_sync());
+}

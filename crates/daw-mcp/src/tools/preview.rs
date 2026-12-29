@@ -176,7 +176,14 @@ impl BatchPreview {
     }
 }
 
-type MediaReceipt = Vec<(std::path::PathBuf, Option<[u8; 32]>)>;
+#[derive(Clone)]
+struct MediaReceipt {
+    folder: std::path::PathBuf,
+    // Keep the spelling the project used, not only the path found at staging.
+    // A native literal filename can appear or disappear before approval,
+    // changing which recording the legacy-compatible lookup would render.
+    sources: Vec<(String, Option<[u8; 32]>)>,
+}
 
 fn file_digest(path: &std::path::Path) -> Result<Option<[u8; 32]>, String> {
     use sha2::{Digest, Sha256};
@@ -194,52 +201,149 @@ fn file_digest(path: &std::path::Path) -> Result<Option<[u8; 32]>, String> {
     Ok(Some(hash.finalize().into()))
 }
 
-fn capture_new_media_receipt(
+fn resolve_receipt_path(folder: &std::path::Path, reference: &str) -> std::path::PathBuf {
+    if daw_core::file_io::is_foreign_absolute(reference)
+        && std::path::Path::new(reference).is_relative()
+    {
+        return std::path::PathBuf::from(reference);
+    }
+    daw_core::file_io::project_media_path(folder, reference)
+}
+
+fn capture_changed_media_receipt(
     before: &Project,
     after: &Project,
     origin: Option<&std::path::Path>,
 ) -> Result<MediaReceipt, String> {
-    let root = origin
+    let raw_root = origin
         .and_then(std::path::Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."));
+    let root = std::path::absolute(raw_root).unwrap_or_else(|_| raw_root.to_owned());
     let mut paths = std::collections::BTreeSet::new();
-    for t in &after.tracks {
-        let old = before.track(t.id);
-        for c in t.audio_clips.iter().chain(&t.frozen) {
-            if !c.file_path.is_empty()
-                && !old.is_some_and(|o| {
-                    o.audio_clips
-                        .iter()
-                        .chain(&o.frozen)
-                        .any(|v| v.id == c.id && v.file_path == c.file_path)
-                })
-            {
-                paths.insert(root.join(&c.file_path));
+    // A note/mix/automation edit may change existing media without changing
+    // the clip or plug-in state. A group/return mix or an insert's sidechain
+    // can also depend on audio on an *unchanged* upstream track. Use the
+    // same transitive dependency closure as native track/stem rendering.
+    // A local preview does not bind unrelated mix tracks or certify a
+    // full-mix audition. An actual master processing edit (or tempo/meter
+    // edit affecting timeline alignment/warping), however, targets the
+    // complete Master render rather than a single track strip.
+    let mut edited: Vec<_> = after
+        .tracks
+        .iter()
+        .filter(|t| before.track(t.id) != Some(t))
+        .map(|t| t.id)
+        .collect();
+    let changed_vcas: std::collections::HashSet<u64> = edited
+        .iter()
+        .copied()
+        .filter(|id| {
+            after.track(*id).is_some_and(daw_core::Track::is_vca)
+                || before.track(*id).is_some_and(daw_core::Track::is_vca)
+        })
+        .collect();
+    if !changed_vcas.is_empty() {
+        for t in &after.tracks {
+            if t.vca.is_some_and(|vca| changed_vcas.contains(&vca)) && !edited.contains(&t.id) {
+                edited.push(t.id);
             }
         }
-        if old.is_none_or(|o| {
-            o.clap_instrument != t.clap_instrument || o.clap_effects != t.clap_effects
-        }) {
-            for cfg in t.clap_instrument.iter().chain(&t.clap_effects) {
-                for name in
-                    daw_engine::sample_refs::sample_ref_paths(&cfg.plugin_id, &cfg.state_blob)
-                {
-                    if !name.is_empty() {
-                        paths.insert(root.join(name));
-                    }
+        for t in &before.tracks {
+            if t.vca.is_some_and(|vca| changed_vcas.contains(&vca))
+                && after.track(t.id).is_some()
+                && !edited.contains(&t.id)
+            {
+                edited.push(t.id);
+            }
+        }
+    }
+    let dependencies: std::collections::HashSet<_> =
+        daw_engine::export::audible_dependency_ids(after, &edited)
+            .into_iter()
+            .collect();
+    for t in after.tracks.iter().filter(|t| dependencies.contains(&t.id)) {
+        for c in t.audio_clips.iter().chain(&t.frozen) {
+            if !c.file_path.is_empty() {
+                paths.insert(c.file_path.clone());
+            }
+        }
+        for cfg in t.clap_instrument.iter().chain(&t.clap_effects) {
+            for name in daw_engine::sample_refs::sample_ref_paths(&cfg.plugin_id, &cfg.state_blob) {
+                if !name.is_empty() {
+                    paths.insert(name);
                 }
             }
         }
     }
-    paths
-        .iter()
-        .map(|p| Ok((p.clone(), file_digest(p)?)))
-        .collect()
+    let timing_changed = before.transport.bpm != after.transport.bpm
+        || before.tempo_points != after.tempo_points
+        || before.transport.time_signature != after.transport.time_signature
+        || before.signature_points != after.signature_points;
+    if timing_changed
+        || before.master_volume != after.master_volume
+        || before.master_mono != after.master_mono
+        || before.master_effects != after.master_effects
+        || before.master_volume_automation != after.master_volume_automation
+        || before.master_param_automation != after.master_param_automation
+    {
+        // Match the offline Master renderer's own source selection. A
+        // muted/non-solo/monitor-only source does not suddenly become part
+        // of a master fader receipt. Keep local edited-track coverage above,
+        // including its conservative coverage of dormant project media.
+        let master_ids = daw_engine::export::master_render_dependency_ids(after);
+        for t in after.tracks.iter().filter(|t| master_ids.contains(&t.id)) {
+            for c in t
+                .playback_audio_clips()
+                .iter()
+                .filter(|c| !c.muted && c.gain > 0.0)
+            {
+                if !c.file_path.is_empty() {
+                    paths.insert(c.file_path.clone());
+                }
+            }
+            if !t.is_frozen() {
+                for cfg in t
+                    .clap_instrument
+                    .iter()
+                    .chain(&t.clap_effects)
+                    .filter(|cfg| !cfg.bypassed)
+                {
+                    for name in
+                        daw_engine::sample_refs::sample_ref_paths(&cfg.plugin_id, &cfg.state_blob)
+                    {
+                        if !name.is_empty() {
+                            paths.insert(name);
+                        }
+                    }
+                }
+            }
+        }
+        for cfg in after.master_effects.iter().filter(|cfg| !cfg.bypassed) {
+            for name in daw_engine::sample_refs::sample_ref_paths(&cfg.plugin_id, &cfg.state_blob) {
+                if !name.is_empty() {
+                    paths.insert(name);
+                }
+            }
+        }
+    }
+    let sources = paths
+        .into_iter()
+        .map(|name| {
+            let digest = file_digest(&resolve_receipt_path(&root, &name))?;
+            Ok::<_, String>((name, digest))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(MediaReceipt {
+        folder: root,
+        sources,
+    })
 }
 
 fn verify_media_receipt(receipt: &MediaReceipt) -> Result<(), String> {
-    for (path, expected) in receipt {
-        if file_digest(path)? != *expected {
+    for (reference, expected) in &receipt.sources {
+        let path = resolve_receipt_path(&receipt.folder, reference);
+        if file_digest(&path)? != *expected {
             return Err(
                 "Source audio changed since this preview was staged. Run a new dry run to pick up the updated file.".into(),
             );
@@ -361,7 +465,7 @@ pub(super) fn stage(
         result["preview_id"] = Value::Null;
         return Ok(result);
     }
-    let media_receipt = capture_new_media_receipt(&before, &after, host.project_path())?;
+    let media_receipt = capture_changed_media_receipt(&before, &after, host.project_path())?;
     if !alternative {
         host.memory().expire_others();
     }

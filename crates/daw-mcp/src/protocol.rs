@@ -472,7 +472,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "gain_db": { "type": "number", "minimum": -60.0, "maximum": 24.0 },
                     "pan": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
                     "pitch_semitones": { "type": "number", "minimum": -24.0, "maximum": 24.0 },
-                    "tune_to": { "type": "string", "description": "Tune a pitched sample (808, tuned kick, bass hit) to the song: measure its pitch and set pitch_semitones. A pitch class like \"F\" takes the nearest shift; \"F1\" is exact. Requires sample_path; not with pitch_semitones." },
+                    "tune_to": { "type": "string", "description": "Tune a pitched sample (808, tuned kick, bass hit) to the song: measure the selected pad source range (including inherited trim bounds) and set pitch_semitones. A pitch class like \"F\" takes the nearest shift; \"F1\" is exact. Requires sample_path; not with pitch_semitones." },
                     "start_frac": { "type": "number", "minimum": 0.0, "maximum": 0.99 },
                     "end_frac": { "type": "number", "minimum": 0.01, "maximum": 1.0 },
                     "decay_secs": { "type": "number", "minimum": 0.01, "maximum": 30.0 },
@@ -593,7 +593,7 @@ pub fn tool_definitions() -> Vec<Value> {
                         "description": "Move existing hits in `variation` off the 16th grid without restating them: drum lane -> { step: ticks }, e.g. { \"snare\": { \"4\": 20, \"12\": 20 } } lays the backbeat back. One step is 240 ticks; nudge is -120..=120 (0..=120 on step 0), negative plays early, 0 puts the hit back on the grid. get_clip_detail reports current timing."
                     },
                     "looped": { "type": "boolean" },
-                    "clip_length": { "description": "Optional timeline clip length (e.g. \"4 bars\") when looped." },
+                    "clip_length": { "description": "Optional timeline clip length (e.g. \"4 bars\") when looped. An existing loop cropped below its full cycle keeps that visible length unless explicitly changed." },
                     "lanes": {
                         "type": "object",
                         "description": "Map of drum lane (kick, snare, closed_hat, open_hat, clap, rim, tom_low, crash, ride, etc.) -> grid string ('.' rest, 'x' hit, 'X' accent, 'o' ghost, '2'-'4' ratchets, spaces/'|' ignored) or step array. A grid string has one character per step of that lane's grid: 16 per bar at 1/16, 24 at 1/16t, 32 at 1/32, 12 at 1/8t. Step objects take step, velocity, chance, repeats, accent and nudge (ticks, up to half a step: 120 at 1/16 and 1/8t, 80 at 1/16t, 60 at 1/32; never negative on step 0)."
@@ -697,14 +697,14 @@ pub fn tool_definitions() -> Vec<Value> {
                     "clip": { "description": "Optional clip ID or name." },
                     "grid": { "type": "string", "enum": ["bar", "beat", "1/1", "1/4", "1/8", "1/8t", "1/16", "1/16t", "1/32", "eighth", "eighth_triplet", "sixteenth", "sixteenth_triplet", "thirtysecond"], "default": "1/16", "description": "Bar and beat follow the meter. Fractions are fixed note values." },
                     "strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 1.0 },
-                    "swing": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0 },
+                    "swing": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0, "description": "Swing 1/8, 1/16 and 1/32 restarts at each barline. Bar, beat and triplet grids remain straight. Fixed 1/1 and 1/4 retain their absolute note-value grid. The result reports effective_swing." },
                     "note_ids": { "type": "array", "minItems":1, "items": { "type": "integer" } }
                 }
             }
         }),
         json!({
             "name": "search_samples",
-            "description": "Search the cached index, favorites, or sample folders. Inspect source, complete and truncated: a bounded folder scan may report partial results. The first results include `audio`: kind (one_shot/loop/long), duration, attack and body length in ms, tone (sub-heavy/dark/balanced/bright) with band percentages, detected pitch (note and cents) for tonal sounds such as 808s, kicks and bass, and BPM/key read from the filename. Choose sounds by these, not by name alone.",
+            "description": "Search the cached index, favorites, or sample folders. Inspect source, complete and truncated: a bounded folder scan may report partial results. The first results include `audio`: kind (one_shot/loop/long), duration, attack and body length in ms, tone (sub-heavy/dark/balanced/bright) with band percentages, stereo/mono fold-down level and cancellation evidence, detected pitch (note and cents) for tonal sounds such as 808s, kicks and bass, and BPM/key read from the filename. Choose sounds by these, not by name alone.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -733,7 +733,12 @@ pub fn tool_definitions() -> Vec<Value> {
                     "true_peak_ceiling_dbtp":{"type":"number","minimum":-24,"maximum":0,"default":0,"description":"Report headroom against this reconstruction ceiling. Does not apply limiting or change audio."},
                     "allow_missing_media": { "type":"boolean", "default": false, "description": "Explicitly allow an incomplete mix. Inspect partial, omissions and stem_coverage; by default missing media aborts without publishing a WAV." },
                     "musical_review": { "type": "boolean", "default": false, "description": "Return bounded, timecoded listening cues (score timing, chokes, phrase returns and measured stem competition/mono translation). These are hypotheses for preview, not an automatic judgment; raw audio stays local." },
-                    "analyze_tracks": { "type": "boolean", "default": true, "description": "Inspect up to 16 source tracks for silence and headroom." }
+                    "analyze_tracks": { "type": "boolean", "default": true, "description": "Measure a bounded diagnostic page. Large grouped sessions default to top-level buses; request tracks or explicit IDs to inspect individual sources." },
+                    "stem_scope": { "type": "string", "enum": ["auto","tracks","buses"], "default": "auto", "description": "Auto uses top-level group/return taps on large grouped projects, otherwise source tracks. Bus taps omit Master processing." },
+                    "stem_track_ids": { "type": "array", "minItems":1, "maxItems":128,"items":{"type":"integer","minimum":1}, "description":"Explicit source, group or return IDs, in requested order. Use pending_ids from the previous page to target unmeasured tracks." },
+                    "stem_offset":{"type":"integer","minimum":0,"maximum":128,"default":0,"description":"Offset within the current ordered scope or explicit IDs; next_offset is returned. If edits reorder the scope, use explicit IDs."},
+                    "stem_limit":{"type":"integer","minimum":1,"maximum":16,"default":16,"description":"Maximum targeted stems in this call. A verified Master can survive optional stem budget exhaustion; check stem_coverage status and pending_ids."},
+                    "stem_render_mode":{"type":"string","enum":["auto","full_graph"],"default":"auto","description":"Auto may remove unrelated instrument rows for independent built-in stem renders; full_graph requests the conservative original graph. Both preserve song-prefix history."}
                 }
             }
         }),
@@ -872,7 +877,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
     );
     add(
         "get_audio_clip_detail",
-        "Read a specific timeline audio clip's source window, placement, fades, looping, stretch and pitch from the project without opening its audio file.",
+        "Read a specific timeline audio clip's source window, placement, fades, looping, stretch, pitch and saved recording diagnostics without opening its audio file. Recording gap ticks are the first 64 projected half-open song ranges within the active clip; file-wide stream errors are not a per-range error count. Missing markers do not prove the audio is defect-free.",
         &["track_id", "clip_id"],
         json!({"track_id":{"type":"integer","minimum":1},"clip_id":{"type":"integer","minimum":1}}),
     );
@@ -886,7 +891,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
     let tones = json!({"track":target,"key":string,"mode":{"enum":["major","minor","harmonic_minor","dorian","phrygian","lydian","mixolydian","locrian","ionian","aeolian"]},"low":{},"high":{},"chord_degree":{"type":"integer","minimum":1,"maximum":7},"start":position,"bars":{"type":"integer","minimum":1,"maximum":8}});
     add(
         "get_scale_tones",
-        "Read degrees, seventh chord and MIDI pitches between inclusive low/high (note names or MIDI). Supply a tonic like Eb or estimate from the selected track and bars.",
+        "Read degrees, seventh chord and MIDI pitches between inclusive low/high (note names or MIDI). Supply a tonic like Eb or estimate from MIDI and possible mix routes during written note gates in the selected track and bars (not rendered audio).",
         &[],
         tones.clone(),
     );
@@ -894,7 +899,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
     sketch.as_object_mut().unwrap().extend(json!({"clip_id":id,"role":{"enum":["hook","bass","counter_melody"]},"density":{"type":"integer","minimum":1,"maximum":16},"pocket":{"enum":["straight","push","behind","swing"]},"track":target,"seed":id,"chromatic":{"type":"boolean"},"repeat":{"type":"boolean"}}).as_object().unwrap().clone());
     add(
         "suggest_phrase_contour",
-        "Read three sketches at a bar boundary. Density is attacks per bar. Supply a free pitched destination for dry-run batches. With clip_id, offer only ending changes in the existing line, preserving its rhythm and density. No project edits.",
+        "Read three sketches at a bar boundary. Density is attacks per bar. Supply a free pitched destination for dry-run batches. With clip_id, offer only ending changes in the existing line, preserving its rhythm and density. Automatic key estimates use MIDI and possible mix routes during written note gates; supply the intended key if uncertain. No project edits.",
         &[],
         sketch,
     );
@@ -906,7 +911,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
     );
     add(
         "analyze_harmony",
-        "Inspect MIDI harmony, changes, bass, alternate readings and tones from start for 1–64 bars. Optional exclusive end inside the window. Tension is descriptive.",
+        "Inspect MIDI harmony, changes, bass, alternate readings and tones from start for 1–64 bars. Optional exclusive end inside the window. Accounts for possible mix routes during written note gates including active gain automation; exact loudness, effects and instrument tails and rendered audio are not measured. Dense routing may return partial evidence. Tension is descriptive.",
         &[],
         json!({"track":target,"start":position,"end":position,"bars":bars}),
     );
@@ -979,7 +984,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
                 "edit_clips"
             },
             if audio {
-                "Edit an audio clip. Linked audio moves and mutes apply to all aligned group members; other linked edits require the timeline. Mute silences the clip without removing anything. Stretch preserves source duration on unlooped clips without warp pins. Move, duplicate, trim_start and split take timeline position."
+                "Edit an audio clip. Linked audio moves and mutes apply to all aligned group members; other linked edits require the timeline. Mute silences the clip without removing anything. Stretch preserves source duration on unlooped clips without warp pins. Resize/trim of warped clips preserves the retained source-to-tick curve; a resulting pin-free linear stretch follows tempo, and Undo restores removed pins. Move, duplicate, trim_start and split take timeline position."
             } else {
                 "Edit a MIDI clip. Move, duplicate, trim_start and split take timeline position. Split returns right clip_id. Mute silences the clip without removing anything."
             },
@@ -1001,9 +1006,9 @@ fn extend_tools(tools: &mut Vec<Value>) {
     );
     add(
         "apply_groove",
-        "Pull target note starts toward nearest source onsets in timeline ticks, optionally filtering source pitch (e.g. kick 36). Target edits affect all repeats.",
+        "Pull target note starts toward nearest source onsets in timeline ticks, optionally filtering source pitch (e.g. kick 36). Target edits affect all repeats and move exclusive note-owned key pressure with their attacks. Moves that shorten an audible gate or reveal a hidden attack at a cropped repeat are held and counted in held_at_clip_end.",
         &["track", "clip_id", "source_track", "source_clip"],
-        json!({"track":target,"clip_id":id,"source_track":target,"source_clip":id,"source_pitch":{},"strength":{"type":"number","minimum":0,"maximum":1},"window_ticks":{"type":"integer","default":120,"maximum":3840},"note_ids":{"type":"array","items":id,"minItems":1},"detach_pattern":{"type":"boolean","default":false,"description":"Required to groove a step-pattern clip: its notes become plain MIDI and grid edits stop. Notes that would run past the clip end stay put and are counted in held_at_clip_end."}}),
+        json!({"track":target,"clip_id":id,"source_track":target,"source_clip":id,"source_pitch":{},"strength":{"type":"number","minimum":0,"maximum":1},"window_ticks":{"type":"integer","default":120,"maximum":3840},"note_ids":{"type":"array","items":id,"minItems":1},"detach_pattern":{"type":"boolean","default":false,"description":"Required to groove a step-pattern clip: its notes become plain MIDI and grid edits stop. Notes that would run past a clip or cropped repeat boundary stay put and are counted in held_at_clip_end."}}),
     );
     add(
         "get_recording_status",
@@ -1014,7 +1019,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
     let clip_kind = json!({"type":"string","enum":["audio","midi"]});
     add(
         "list_clip_takes",
-        "Read one clip’s recorded passes by stable IDs from get_session_overview. Take numbers start at 1. No recording, playback, or file access.",
+        "Read one clip’s recorded passes by stable IDs from get_session_overview. Take numbers start at 1. Audio passes include file-wide input stream error count and up to 16 source-file gap intervals in seconds; these are not necessarily inside the take window. No recording, playback, or file access.",
         &["track_id", "clip_id", "kind"],
         json!({"track_id":id,"clip_id":id,"kind":clip_kind,"offset":id,"limit":{"type":"integer","minimum":1,"maximum":64,"default":16}}),
     );

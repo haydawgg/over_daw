@@ -8,7 +8,7 @@
 
 use super::comp_expression::neutral;
 use super::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Which notes a transform moved, and where from.
 pub(super) enum Moved {
@@ -59,7 +59,13 @@ fn resting(kind: MidiControlKind) -> Option<i16> {
 
 /// Stretches controllers about `anchor` like the notes they accompany.
 /// Points before the anchor (a pedal pressed early, a patch) stay.
-pub(super) fn scale(clip: &mut Clip, moved: &Moved, anchor: u64, scaled: impl Fn(u64) -> u64) {
+pub(super) fn scale(
+    clip: &mut Clip,
+    moved: &Moved,
+    anchor: u64,
+    track_channel: u8,
+    scaled: impl Fn(u64) -> u64,
+) {
     match moved {
         Moved::Everything => {
             for point in &mut clip.control_events {
@@ -69,7 +75,7 @@ pub(super) fn scale(clip: &mut Clip, moved: &Moved, anchor: u64, scaled: impl Fn
             }
         }
         Moved::Some(notes) => {
-            for (point, note) in owned_pressure(clip, notes) {
+            for (point, note) in owned_pressure(clip, notes, track_channel) {
                 let start = clip.notes[note.index].start_tick;
                 let offset = clip.control_events[point].tick - note.old.start_tick;
                 clip.control_events[point].tick = start.saturating_add(scaled(offset));
@@ -84,6 +90,7 @@ pub(super) fn reverse(
     clip: &mut Clip,
     moved: &Moved,
     span: std::ops::Range<u64>,
+    track_channel: u8,
     allocate: &mut impl FnMut() -> u64,
 ) {
     // Each run of points that reverses together: where it lies, where it
@@ -95,7 +102,10 @@ pub(super) fn reverse(
             for (index, point) in clip.control_events.iter().enumerate() {
                 if span.contains(&point.tick) && !is_setup(point.kind) {
                     lanes
-                        .entry((point.kind.order_key(), point.channel))
+                        .entry((
+                            point.kind.order_key(),
+                            point.channel.unwrap_or(track_channel),
+                        ))
                         .or_default()
                         .push(index);
                 }
@@ -108,7 +118,7 @@ pub(super) fn reverse(
         }
         Moved::Some(notes) => {
             let mut lanes: BTreeMap<usize, (std::ops::Range<u64>, Vec<usize>)> = BTreeMap::new();
-            for (point, note) in owned_pressure(clip, notes) {
+            for (point, note) in owned_pressure(clip, notes, track_channel) {
                 lanes
                     .entry(note.index)
                     .or_insert_with(|| (note.old.start_tick..note.old.end_tick(), Vec::new()))
@@ -127,16 +137,27 @@ pub(super) fn reverse(
     for (from, to, mut points) in runs {
         points.sort_by_key(|&index| clip.control_events[index].tick);
         let lane = clip.control_events[points[0]];
+        let lane_channel = lane.channel.unwrap_or(track_channel);
         let first = lane.value;
-        let before = clip
-            .control_events
-            .iter()
-            .filter(|p| p.tick < from.start && p.kind == lane.kind && p.channel == lane.channel)
-            .max_by_key(|p| p.tick)
-            .map(|p| p.value)
-            // Unknown until the first point: take it as already there.
-            .or_else(|| resting(lane.kind))
-            .unwrap_or(first);
+        let before = if matches!(moved, Moved::Some(_))
+            && matches!(lane.kind, MidiControlKind::PolyPressure(_))
+        {
+            // This run belongs to one sounding note. A previous note on
+            // the same key is not its starting pressure state.
+            0
+        } else {
+            clip.control_events
+                .iter()
+                .filter(|p| {
+                    p.tick < from.start
+                        && p.kind == lane.kind
+                        && p.channel.unwrap_or(track_channel) == lane_channel
+                })
+                .max_by_key(|p| p.tick)
+                .map(|p| p.value)
+                .or_else(|| resting(lane.kind))
+                .unwrap_or(first)
+        };
         let curve: Vec<(u64, i16)> = points
             .iter()
             .map(|&index| {
@@ -145,7 +166,18 @@ pub(super) fn reverse(
             })
             .collect();
         let mut ids = points.iter().map(|&index| clip.control_events[index].id);
-        for (tick, value) in mirrored(&curve, &from, before, resting(lane.kind)) {
+        // Controller points at or past the exclusive clip/cycle end are not
+        // compiled. A generated cleanup must play, otherwise a damper or
+        // bend carries into the next clip (or repeat). Place that cleanup at
+        // the last playable tick when it would land on or past the edge.
+        let playable_end = clip.editable_midi_ticks();
+        let cleanup_at =
+            if to.saturating_add(from.end - from.start) >= playable_end && to < playable_end {
+                from.start.saturating_add(playable_end - 1 - to)
+            } else {
+                from.end
+            };
+        for (tick, value) in mirrored(&curve, &from, before, resting(lane.kind), cleanup_at) {
             reversed.push(MidiControlPoint {
                 id: ids.next().unwrap_or_else(&mut *allocate),
                 tick: to.saturating_add(tick - from.start),
@@ -174,6 +206,7 @@ fn mirrored(
     span: &std::ops::Range<u64>,
     before: i16,
     resting: Option<i16>,
+    cleanup_at: u64,
 ) -> Vec<(u64, i16)> {
     let Some(&(_, last)) = curve.last() else {
         return Vec::new();
@@ -200,16 +233,23 @@ fn mirrored(
         };
         put(tick, end);
     }
+    drop(put);
     // A pedal let go (or a bend centred) by the end is still let go after.
+    // Do not overwrite a reversed step landing at the same boundary tick:
+    // keep it immediately before the release.
     if resting == Some(last) && end != last {
-        put(span.end, last);
+        out.push((cleanup_at, last));
     }
     out
 }
 
 /// Key pressure inside a moved note, paired with that note. Pressure that
 /// another note of the same key could claim is left alone.
-fn owned_pressure<'a>(clip: &Clip, notes: &'a [MovedNote]) -> Vec<(usize, &'a MovedNote)> {
+fn owned_pressure<'a>(
+    clip: &Clip,
+    notes: &'a [MovedNote],
+    track_channel: u8,
+) -> Vec<(usize, &'a MovedNote)> {
     if !clip
         .control_events
         .iter()
@@ -219,23 +259,19 @@ fn owned_pressure<'a>(clip: &Clip, notes: &'a [MovedNote]) -> Vec<(usize, &'a Mo
     }
     /// A note's start and end, and the note itself if it moved.
     type Span<'a> = (u64, u64, Option<&'a MovedNote>);
-    let mut keys: HashMap<(u8, Option<u8>), Vec<Span>> = HashMap::new();
+    let mut keys: HashMap<(u8, u8), Vec<Span>> = HashMap::new();
     let moved: HashSet<usize> = notes.iter().map(|note| note.index).collect();
     for note in notes {
         let old = &note.old;
-        keys.entry((old.pitch, old.channel)).or_default().push((
-            old.start_tick,
-            old.end_tick(),
-            Some(note),
-        ));
+        keys.entry((old.pitch, old.channel.unwrap_or(track_channel)))
+            .or_default()
+            .push((old.start_tick, old.end_tick(), Some(note)));
     }
     for (index, note) in clip.notes.iter().enumerate() {
         if !moved.contains(&index) {
-            keys.entry((note.pitch, note.channel)).or_default().push((
-                note.start_tick,
-                note.end_tick(),
-                None,
-            ));
+            keys.entry((note.pitch, note.channel.unwrap_or(track_channel)))
+                .or_default()
+                .push((note.start_tick, note.end_tick(), None));
         }
     }
     clip.control_events
@@ -246,7 +282,7 @@ fn owned_pressure<'a>(clip: &Clip, notes: &'a [MovedNote]) -> Vec<(usize, &'a Mo
                 return None;
             };
             let mut owners = keys
-                .get(&(pitch, point.channel))?
+                .get(&(pitch, point.channel.unwrap_or(track_channel)))?
                 .iter()
                 .filter(|(start, end, _)| (*start..*end).contains(&point.tick));
             let owner = owners.next()?.2;
@@ -256,9 +292,501 @@ fn owned_pressure<'a>(clip: &Clip, notes: &'a [MovedNote]) -> Vec<(usize, &'a Mo
         .collect()
 }
 
+/// Move key pressure belonging unambiguously to accepted quantized notes,
+/// resolving ownership against the immutable original note gates before any
+/// note moves.
+pub(super) fn move_quantized_pressure(
+    clip: &mut Clip,
+    accepted: &[(usize, u64)],
+    track_channel: u8,
+) {
+    let moved: Vec<MovedNote> = accepted
+        .iter()
+        .map(|&(index, _)| MovedNote {
+            old: clip.notes[index],
+            index,
+        })
+        .collect();
+    let targets: HashMap<usize, u64> = accepted.iter().copied().collect();
+    let pairs: Vec<(usize, u64)> = owned_pressure(clip, &moved, track_channel)
+        .into_iter()
+        .filter_map(|(point_index, note)| {
+            let new_start = *targets.get(&note.index)?;
+            let offset = clip.control_events[point_index]
+                .tick
+                .saturating_sub(note.old.start_tick);
+            Some((point_index, new_start.saturating_add(offset)))
+        })
+        .collect();
+    if pairs.is_empty() {
+        return;
+    }
+    for (point_index, new_tick) in pairs {
+        clip.control_events[point_index].tick = new_tick;
+    }
+    sort(clip);
+}
+
 fn sort(clip: &mut Clip) {
-    clip.control_events
-        .sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
+    clip.control_events.sort_by_key(|p| p.dispatch_key());
+}
+
+/// Only explicitly observed, repeatable channel-wide expression. RPN,
+/// NRPN, trigger messages and per-key pressure are not safe join state.
+fn safe_expression(kind: MidiControlKind) -> bool {
+    matches!(
+        kind,
+        MidiControlKind::PitchBend
+            | MidiControlKind::ChannelPressure
+            | MidiControlKind::ControlChange(1 | 7 | 10 | 11 | 64 | 66 | 67 | 74)
+    )
+}
+
+/// Difference between two known receiver contexts, ordered just before
+/// authored events on the destination boundary. Do not guess an unknown
+/// bank selector (or unknown expression value), or resend a Program Change
+/// merely to restore a pending bank. Histories are in playback order.
+fn copy_join_setup(
+    track_channel: u8,
+    current: &[MidiControlPoint],
+    desired: &[MidiControlPoint],
+    authored: &[MidiControlPoint],
+    channels: &BTreeSet<u8>,
+) -> Vec<MidiControlPoint> {
+    use super::clip::bank_prefix;
+    use MidiControlKind::{ControlChange as C, ProgramChange as P};
+    let channel = |p: &MidiControlPoint| p.channel.unwrap_or(track_channel);
+    let key = |p: &MidiControlPoint| (channel(p), p.kind.order_key());
+    let authored_keys: BTreeSet<_> = authored.iter().map(key).collect();
+    let old_banks = bank_prefix(current, &[], track_channel);
+    let new_banks = bank_prefix(desired, &[], track_channel);
+    let mut setup = Vec::new();
+    let selected = |state: &[(MidiControlKind, i16)]| {
+        state
+            .iter()
+            .position(|p| p.0 == P)
+            .map(|i| state[..=i].to_vec())
+            .unwrap_or_default()
+    };
+    for &ch in channels {
+        let signature = |points: &[MidiControlPoint]| {
+            points
+                .iter()
+                .filter(|p| channel(p) == ch)
+                .map(|p| (p.kind, p.value))
+                .collect::<Vec<_>>()
+        };
+        let old = signature(&old_banks);
+        let new = signature(&new_banks);
+        if old == new {
+            continue;
+        }
+        let (old_selected, new_selected) = (selected(&old), selected(&new));
+        // If a destination previously set a bank component which was never
+        // observed at the source's latched program, replaying the old PC
+        // would select an unknown patch. Preserve only observed pending
+        // selectors in that case. An authored PC at the boundary must win.
+        let observed_selection = [C(0), C(32)].into_iter().all(|kind| {
+            !old.iter().any(|p| p.0 == kind) || new_selected.iter().any(|p| p.0 == kind)
+        });
+        if !new_selected.is_empty()
+            && old_selected != new_selected
+            && observed_selection
+            && !authored_keys.contains(&(ch, P.order_key()))
+        {
+            setup.extend(new_banks.iter().filter(|p| channel(p) == ch).copied());
+        } else {
+            for kind in [C(0), C(32)] {
+                if let Some(p) = new_banks
+                    .iter()
+                    .rev()
+                    .find(|p| channel(p) == ch && p.kind == kind)
+                    && old.iter().rev().find(|p| p.0 == kind).map(|p| p.1) != Some(p.value)
+                {
+                    setup.push(*p);
+                }
+            }
+        }
+    }
+    let previous: BTreeMap<_, _> = current
+        .iter()
+        .filter(|p| safe_expression(p.kind))
+        .map(|p| (key(p), p.value))
+        .collect();
+    let target: BTreeMap<_, _> = desired
+        .iter()
+        .filter(|p| safe_expression(p.kind) && channels.contains(&channel(p)))
+        .map(|p| (key(p), *p))
+        .collect();
+    for (k, p) in target {
+        if !authored_keys.contains(&k) && previous.get(&k).copied() != Some(p.value) {
+            setup.push(p);
+        }
+    }
+    for p in &mut setup {
+        p.tick = 0;
+    }
+    setup.sort_by_key(|p| p.dispatch_key());
+    setup
+}
+
+/// A new synthesized entry must not create a state change we cannot
+/// restore at the original destination. Unknown original receiver setup is
+/// not a licence to invent a default program, bank or expression value.
+fn protect_unknown_resume(
+    track_channel: u8,
+    entry: &mut Vec<MidiControlPoint>,
+    current: &[MidiControlPoint],
+    authored: &[MidiControlPoint],
+    resume_channels: &BTreeSet<u8>,
+) {
+    use super::clip::bank_prefix;
+    use MidiControlKind::{ControlChange as C, ProgramChange as P};
+    let channel = |p: &MidiControlPoint| p.channel.unwrap_or(track_channel);
+    let key = |p: &MidiControlPoint| (channel(p), p.kind.order_key());
+    let known_current = current.iter().map(key).collect::<BTreeSet<_>>();
+    // A bank selector authored *after* the first ProgramChange on `ch` does
+    // not protect that earlier ProgramChange from latching whatever bank
+    // `entry` leaves behind.
+    let authored_before_pc = |ch: u8, kind: MidiControlKind| -> bool {
+        authored
+            .iter()
+            .filter(|p| channel(p) == ch)
+            .take_while(|p| p.kind != P)
+            .any(|p| p.kind == kind)
+    };
+    let known_non_bank_authored = authored
+        .iter()
+        .filter(|p| !p.kind.is_bank_program())
+        .map(key)
+        .collect::<BTreeSet<_>>();
+    let banks = bank_prefix(current, &[], track_channel);
+    let mut unsafe_banks = BTreeSet::new();
+    for &ch in resume_channels {
+        let selected = banks
+            .iter()
+            .filter(|p| channel(p) == ch)
+            .take_while(|p| p.kind != P)
+            .map(|p| p.kind)
+            .collect::<Vec<_>>();
+        let has_program =
+            |points: &[MidiControlPoint]| points.iter().any(|p| channel(p) == ch && p.kind == P);
+        let entry_program = has_program(entry);
+        let authored_program = has_program(authored);
+        if entry_program && !has_program(&banks) && !authored_program {
+            unsafe_banks.insert(ch);
+        }
+        for kind in [C(0), C(32)] {
+            if !entry.iter().any(|p| channel(p) == ch && p.kind == kind) {
+                continue;
+            }
+            let authored_selector = authored_before_pc(ch, kind);
+            let known_selector =
+                known_current.contains(&(ch, kind.order_key())) || authored_selector;
+            if !known_selector
+                || (entry_program && !authored_program && !selected.contains(&kind))
+                || (authored_program
+                    && !authored_selector
+                    && !banks.iter().any(|p| channel(p) == ch && p.kind == kind))
+            {
+                unsafe_banks.insert(ch);
+            }
+        }
+    }
+    entry.retain(|p| {
+        !resume_channels.contains(&channel(p))
+            || if p.kind.is_bank_program() {
+                !unsafe_banks.contains(&channel(p))
+            } else {
+                known_current.contains(&key(p)) || known_non_bank_authored.contains(&key(p))
+            }
+    });
+}
+
+/// The inserted copy must hear the source's known state and the displaced
+/// destination must resume its own. Clip-local split chase alone misses
+/// setup placed in separate earlier clips. Work is bounded across tracks;
+/// a safe-mode over-budget song must not infer from an incomplete history.
+pub(super) fn copy_time_setups(
+    track: &Track,
+    start: u64,
+    end: u64,
+    dest: u64,
+    _work: &mut usize,
+) -> (Vec<MidiControlPoint>, Vec<MidiControlPoint>) {
+    let none = || (Vec::new(), Vec::new());
+    // Skip only freezes that copy_time_to / insert_time preserve.
+    // Freezes overlapping [start, end) or straddling `dest` are invalidated,
+    // exposing the underlying MIDI clips again.
+    if track.frozen.as_ref().is_some_and(|c| {
+        let overlaps_source = c.start_tick < end && c.end_tick() > start;
+        let straddles_dest = c.start_tick < dest && c.end_tick() > dest;
+        !overlaps_source && !straddles_dest
+    }) || !track.clips.iter().any(|c| {
+        !c.muted
+            && c.control_events
+                .iter()
+                .any(|p| p.kind.is_bank_program() || safe_expression(p.kind))
+    }) {
+        return none();
+    }
+    let chan = track.midi_output_channel;
+    let channel = |p: &MidiControlPoint| p.channel.unwrap_or(chan);
+    let mut history = Vec::new();
+    let limit = end.max(dest);
+    let mut control_work = MAX_COMPILED_CONTROL_EVENTS;
+    for c in track
+        .clips
+        .iter()
+        .filter(|c| !c.muted && c.start_tick <= limit)
+    {
+        if !c
+            .control_events
+            .iter()
+            .any(|p| p.kind.is_bank_program() || safe_expression(p.kind))
+        {
+            continue;
+        }
+        for (p, local) in c.iter_control_occurrences() {
+            let tick = c.start_tick.saturating_add(local);
+            if tick <= limit && (p.kind.is_bank_program() || safe_expression(p.kind)) {
+                let Some(left) = control_work.checked_sub(1) else {
+                    return none();
+                };
+                control_work = left;
+                history.push(MidiControlPoint { tick, ..*p });
+            }
+        }
+    }
+    if history.is_empty() {
+        return none();
+    }
+    history.sort_by_key(|p| p.dispatch_key());
+    let source = history.partition_point(|p| p.tick < start);
+    let finish = history.partition_point(|p| p.tick < end);
+    let destination = history.partition_point(|p| p.tick < dest);
+    let source_edge = history.partition_point(|p| p.tick <= start);
+    let dest_edge = history.partition_point(|p| p.tick <= dest);
+    let src_span = &history[source..finish];
+    let mut note_work = MAX_COMPILED_NOTE_EVENTS;
+    let note_channels = |from: u64, to: u64, work: &mut usize| -> Option<BTreeSet<u8>> {
+        let mut channels = BTreeSet::new();
+        for c in track.clips.iter().filter(|c| {
+            !c.muted && c.start_tick < to && c.start_tick.saturating_add(c.length_ticks) > from
+        }) {
+            for (n, _, _) in c.note_occurrences_in(
+                from.saturating_sub(c.start_tick),
+                to.saturating_sub(c.start_tick).min(c.length_ticks),
+            ) {
+                *work = work.checked_sub(1)?;
+                channels.insert(n.channel.unwrap_or(chan));
+                if channels.len() >= 16 {
+                    return Some(channels);
+                }
+            }
+        }
+        Some(channels)
+    };
+    let Some(mut source_channels) = note_channels(start, end, &mut note_work) else {
+        return none();
+    };
+    source_channels.extend(src_span.iter().map(channel));
+    if source_channels.is_empty() {
+        return none();
+    }
+    let Some(mut resume_channels) = note_channels(dest, u64::MAX, &mut note_work) else {
+        return none();
+    };
+    resume_channels.retain(|ch| source_channels.contains(ch));
+    let current = &history[..destination];
+    let mut entry = copy_join_setup(
+        chan,
+        current,
+        &history[..source],
+        &history[source..source_edge],
+        &source_channels,
+    );
+    protect_unknown_resume(
+        chan,
+        &mut entry,
+        current,
+        &history[destination..dest_edge],
+        &resume_channels,
+    );
+    // Project the actual entry setup and copied authored messages in their
+    // dispatch order. This also leaves an unknown/unobserved bank alone.
+    let mut projected = current.to_vec();
+    projected.extend(entry.iter().copied());
+    projected.extend(src_span.iter().copied());
+    let resume = copy_join_setup(
+        chan,
+        &projected,
+        current,
+        &history[destination..dest_edge],
+        &resume_channels,
+    );
+    (entry, resume)
+}
+
+/// Known channel-wide state which must survive a destructive ripple cut.
+/// Unlike a trim of one clip, a deleted section can contain an entire setup
+/// clip, and the next ordinary clip can depend on its latched state. Return a
+/// small, explicit setup sequence for the new join, before authored events
+/// at that boundary. This is not a replay of arbitrary MIDI commands.
+pub(super) fn ripple_cut_setup(
+    track: &Track,
+    start: u64,
+    end: u64,
+    _work: &mut usize,
+) -> Vec<MidiControlPoint> {
+    use super::clip::bank_prefix;
+    use std::collections::BTreeSet;
+    let channel = |p: &MidiControlPoint| p.channel.unwrap_or(track.midi_output_channel);
+    let key = |p: &MidiControlPoint| (channel(p), p.kind.order_key());
+    // A freeze wholly before/after the cut remains the playback source;
+    // don't spend the active MIDI scan budget on it. A straddled freeze is
+    // later invalidated by delete_time, so its source state may need care.
+    if track
+        .frozen
+        .as_ref()
+        .is_some_and(|c| c.end_tick() <= start || c.start_tick >= end)
+    {
+        return Vec::new();
+    }
+    // No surviving MIDI performance means there is no reason to create a
+    // new timeline item. Muted clips cannot establish the sounding state.
+    if !track
+        .clips
+        .iter()
+        .filter(|c| !c.muted && c.start_tick.saturating_add(c.length_ticks) > end)
+        .any(|c| {
+            c.note_occurrences_in(end.saturating_sub(c.start_tick), c.length_ticks)
+                .next()
+                .is_some()
+        })
+    {
+        return Vec::new();
+    }
+    // Match the compiler's stable same-tick order, including bank messages
+    // from different clips and explicit/track-following channel spellings.
+    // Bound each track independently so unrelated CCs on early tracks
+    // cannot starve later tracks' setup restoration.
+    let mut control_work = MAX_COMPILED_CONTROL_EVENTS;
+    let mut history = Vec::new();
+    for c in track
+        .clips
+        .iter()
+        .filter(|c| !c.muted && c.start_tick <= end)
+    {
+        if !c
+            .control_events
+            .iter()
+            .any(|p| p.kind.is_bank_program() || safe_expression(p.kind))
+        {
+            continue;
+        }
+        for (p, local) in c.iter_control_occurrences() {
+            let tick = c.start_tick.saturating_add(local);
+            if tick <= end && (p.kind.is_bank_program() || safe_expression(p.kind)) {
+                let Some(remaining) = control_work.checked_sub(1) else {
+                    return Vec::new();
+                };
+                control_work = remaining;
+                history.push(MidiControlPoint { tick, ..*p });
+            }
+        }
+    }
+    if !history.iter().any(|p| (start..end).contains(&p.tick)) {
+        return Vec::new();
+    }
+    history.sort_by_key(|p| p.dispatch_key());
+    let left = history.partition_point(|p| p.tick < start);
+    let resume = history.partition_point(|p| p.tick < end);
+    let before = &history[..left];
+    let at_end = &history[..resume];
+    let authored: Vec<_> = history[resume..]
+        .iter()
+        .map(|p| MidiControlPoint { tick: 0, ..*p })
+        .collect();
+    let authored_keys: BTreeSet<_> = authored.iter().map(key).collect();
+    let mut setup = Vec::new();
+
+    // A deleted program change may have selected a bank, then a later
+    // selector may have prepared a different pending bank. Restore the
+    // selected bank/PC/pending protocol in that precise order. A pending-
+    // only change doesn't warrant replaying the sounding program.
+    let affected_banks: BTreeSet<_> = history[left..resume]
+        .iter()
+        .filter(|p| p.kind.is_bank_program())
+        .map(channel)
+        .collect();
+    if !affected_banks.is_empty() {
+        let previous = bank_prefix(before, &[], track.midi_output_channel);
+        let desired = bank_prefix(at_end, &[], track.midi_output_channel);
+        let edge = bank_prefix(at_end, &authored, track.midi_output_channel);
+        for ch in affected_banks {
+            let state = |points: &[MidiControlPoint]| {
+                points
+                    .iter()
+                    .filter(|p| channel(p) == ch)
+                    .map(|p| (p.kind, p.value))
+                    .collect::<Vec<_>>()
+            };
+            let selected = |points: &[(MidiControlKind, i16)]| {
+                points
+                    .iter()
+                    .position(|p| p.0 == MidiControlKind::ProgramChange)
+                    .map(|i| points[..=i].to_vec())
+                    .unwrap_or_default()
+            };
+            let old = state(&previous);
+            let new = state(&desired);
+            if old == new {
+                continue;
+            }
+            if selected(&old) != selected(&new) {
+                // `bank_prefix` omits the old PC if the surviving boundary
+                // has one of its own; that PC will latch the restored bank.
+                setup.extend(edge.iter().filter(|p| channel(p) == ch).copied());
+            } else {
+                for kind in [
+                    MidiControlKind::ControlChange(0),
+                    MidiControlKind::ControlChange(32),
+                ] {
+                    if let Some(p) = desired
+                        .iter()
+                        .rev()
+                        .find(|p| channel(p) == ch && p.kind == kind)
+                        && old.iter().rev().find(|x| x.0 == kind).map(|x| x.1) != Some(p.value)
+                    {
+                        setup.push(*p);
+                    }
+                }
+            }
+        }
+    }
+    let previous: BTreeMap<_, _> = before
+        .iter()
+        .filter(|p| safe_expression(p.kind))
+        .map(|p| (key(p), p.value))
+        .collect();
+    let removed: BTreeMap<_, _> = history[left..resume]
+        .iter()
+        .filter(|p| safe_expression(p.kind))
+        .map(|p| (key(p), *p))
+        .collect();
+    for (k, p) in removed {
+        // In particular, a removed explicit neutral bend/pedal release
+        // matters just as much as a non-neutral expression value.
+        if !authored_keys.contains(&k) && previous.get(&k).copied() != Some(p.value) {
+            setup.push(p);
+        }
+    }
+    for p in &mut setup {
+        p.tick = 0;
+    }
+    setup.sort_by_key(|p| p.dispatch_key());
+    setup
 }
 
 #[cfg(test)]
@@ -292,6 +820,88 @@ mod tests {
             .iter()
             .rfind(|(at, _)| *at <= tick)
             .map_or(before, |p| p.1)
+    }
+
+    #[test]
+    fn selective_scale_resolves_channel_alias_and_leaves_shared_pressure() {
+        let (mut p, t, c) = clip();
+        p.track_mut(t).unwrap().midi_output_channel = 3;
+        let a = p.add_note(t, c, 64, 90, 120, 1200).unwrap();
+        p.add_note_with_channel(t, c, 64, 68, 600, 300, Some(3))
+            .unwrap();
+        let b = p
+            .add_note_with_channel(t, c, 69, 91, 1920, 960, Some(3))
+            .unwrap();
+        let one = p
+            .add_control_point_with_channel(
+                t,
+                c,
+                MidiControlKind::PolyPressure(64),
+                430,
+                110,
+                Some(3),
+            )
+            .unwrap();
+        let shared = p
+            .add_control_point(t, c, MidiControlKind::PolyPressure(64), 700, 88)
+            .unwrap();
+        let two = p
+            .add_control_point(t, c, MidiControlKind::PolyPressure(69), 2200, 115)
+            .unwrap();
+        p.scale_notes_time(t, c, &[a, b], 1, 2);
+        let clip = p.clip(t, c).unwrap();
+        for (id, tick, ch) in [(one, 275, Some(3)), (shared, 700, None), (two, 1160, None)] {
+            let point = clip.control_events.iter().find(|e| e.id == id).unwrap();
+            assert_eq!((point.tick, point.channel), (tick, ch));
+        }
+    }
+
+    #[test]
+    fn selective_reverse_mirrors_effective_channel_pressure_not_the_previous_note() {
+        let (mut p, t, c) = clip();
+        p.track_mut(t).unwrap().midi_output_channel = 3;
+        p.add_note(t, c, 75, 80, 0, 120).unwrap();
+        let prior = p
+            .add_control_point(t, c, MidiControlKind::PolyPressure(75), 60, 71)
+            .unwrap();
+        let a = p
+            .add_note_with_channel(t, c, 75, 94, 200, 1000, Some(3))
+            .unwrap();
+        let b = p.add_note(t, c, 71, 82, 1940, 730).unwrap();
+        p.add_note(t, c, 73, 88, 3450, 920).unwrap();
+        p.add_control_point(t, c, MidiControlKind::PolyPressure(75), 500, 113)
+            .unwrap();
+        assert_eq!(p.reverse_notes(t, c, &[a, b]), 2);
+        assert_eq!(
+            points(&p, t, c, MidiControlKind::PolyPressure(75)),
+            [(60, 71), (1670, 113), (2370, 0)]
+        );
+        assert_eq!(p.clip(t, c).unwrap().control_events[0].id, prior);
+    }
+
+    #[test]
+    fn reversed_pedal_release_plays_at_the_clip_and_each_loop_boundary() {
+        let (mut p, t, c) = clip();
+        p.resize_clip(t, c, 3840);
+        p.add_note(t, c, 60, 100, 0, 960).unwrap();
+        p.add_note(t, c, 64, 100, 2880, 960).unwrap();
+        p.add_control_point(t, c, SUSTAIN, 0, 127).unwrap();
+        p.add_control_point(t, c, SUSTAIN, 1920, 0).unwrap();
+        let mut looped = p.clone();
+        looped.set_clip_looped(t, c, true);
+        looped.resize_clip(t, c, 7680);
+        for (q, expected) in [(&mut p, vec![3839]), (&mut looped, vec![3839, 7679])] {
+            q.reverse_notes(t, c, &[]);
+            assert_eq!(points(q, t, c, SUSTAIN), [(0, 0), (1920, 127), (3839, 0)]);
+            let release = q
+                .compile_sequence()
+                .control_events
+                .iter()
+                .filter(|e| e.kind == SUSTAIN && e.value == 0 && e.tick % 3840 != 0)
+                .map(|e| e.tick)
+                .collect::<Vec<_>>();
+            assert_eq!(release, expected);
+        }
     }
 
     #[test]

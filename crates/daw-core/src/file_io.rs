@@ -4,6 +4,51 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
+/// Whether `reference` is an absolute path written on another operating
+/// system: rooted (`/Users/…`, `\\server\share`) or with a drive letter
+/// (`C:\…`, `C:/…`). `Path::is_relative` calls these relative on the
+/// other OS, and joining them onto the project folder would corrupt them.
+#[must_use]
+pub fn is_foreign_absolute(reference: &str) -> bool {
+    let bytes = reference.as_bytes();
+    let drive = bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && bytes.get(2).is_none_or(|&b| b == b'/' || b == b'\\');
+    drive || reference.starts_with('/') || reference.starts_with('\\')
+}
+
+/// Resolve a stored media reference relative to its project folder. On Unix,
+/// an old Windows relative path may use backslashes. Prefer the exact native
+/// spelling (a backslash is a valid filename character), then the translated
+/// spelling only when it stays inside `folder` (no `..` traversal) and
+/// identifies an existing file. Do not reinterpret drive-qualified, rooted
+/// or absolute names as legacy relative paths.
+#[must_use]
+pub fn project_media_path(folder: &Path, reference: &str) -> PathBuf {
+    let literal = folder.join(reference);
+    #[cfg(not(windows))]
+    if Path::new(reference).is_relative()
+        && reference.contains('\\')
+        && !is_foreign_absolute(reference)
+        && !literal.exists()
+    {
+        let normalized = reference.replace('\\', "/");
+        let rel = Path::new(&normalized);
+        if rel.is_relative()
+            && !rel
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            let translated = folder.join(rel);
+            if translated.is_file() {
+                return translated;
+            }
+        }
+    }
+    literal
+}
+
 /// Bound the actual read as well as checking the size of the open file:
 /// a file can grow while we read it. Never parse a truncated prefix.
 pub fn read_limited(path: &Path, limit: u64, kind: &str) -> io::Result<Vec<u8>> {

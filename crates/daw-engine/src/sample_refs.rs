@@ -648,29 +648,34 @@ pub fn expand_for_plugin_in_reporting<'a>(
     if is_gm_player(plugin_id) {
         let paths = sample_ref_paths(plugin_id, blob);
         let mut missing = Vec::new();
+        let mut first_valid_relative = None;
         for path in &paths {
             let relative = std::path::Path::new(path);
-            let resolved = match base.filter(|_| relative.is_relative()) {
-                Some(base) => base.join(relative),
+            let is_rel = relative.is_relative();
+            let resolved = match base.filter(|_| is_rel) {
+                Some(base) => daw_core::file_io::project_media_path(base, path),
                 None => relative.to_path_buf(),
             };
             if !resolved.is_file() {
                 missing.push(format!("SoundFont {path} is missing"));
-            } else if let Err(error) = daw_plugins::gm_player::validate_soundfont(&resolved) {
-                missing.push(format!("SoundFont {path}: {error}"));
+            } else {
+                if let Err(error) = daw_plugins::gm_player::validate_soundfont(&resolved) {
+                    missing.push(format!("SoundFont {path}: {error}"));
+                }
+                if base.is_some() && is_rel && first_valid_relative.is_none() {
+                    first_valid_relative = Some(resolved);
+                }
             }
         }
         // A relative SoundFont path was validated against the project
         // directory but the plug-in would resolve it against the process CWD.
         // Hand the player the resolved absolute path inside ODSF; compacting
         // restores the project-relative form on save.
-        if let Some(base) = base
-            && let Some(path) = paths.iter().find(|path| {
-                let relative = std::path::Path::new(path);
-                relative.is_relative() && base.join(relative).is_file()
-            })
-        {
-            let absolute = base.join(path).to_string_lossy().into_owned();
+        if let Some(resolved) = first_valid_relative {
+            let absolute = std::path::absolute(&resolved)
+                .unwrap_or(resolved)
+                .to_string_lossy()
+                .into_owned();
             if let Some(rewritten) =
                 remap_sample_ref_paths(plugin_id, blob, |_| Some(absolute.clone()))
             {
@@ -684,7 +689,7 @@ pub fn expand_for_plugin_in_reporting<'a>(
         let joined;
         let resolved = match base.filter(|_| relative.is_relative()) {
             Some(base) => {
-                joined = base.join(relative);
+                joined = daw_core::file_io::project_media_path(base, path);
                 joined.as_path()
             }
             None => relative,
@@ -891,20 +896,49 @@ pub fn sampler_sample_ref(state: &[u8]) -> Option<SampleRef> {
     parse_sampler_ref(extra).map(|(sample, _)| sample)
 }
 
+/// A single, unsliced sampler source. Sliced samples can map many keys
+/// to different material and must not be inferred as a fixed drum voice.
+#[must_use]
+pub fn sampler_unsliced_ref(state: &[u8]) -> Option<SampleRef> {
+    let (_, Some(extra)) = split_state(state)? else {
+        return None;
+    };
+    let (reference, trailing) = parse_sampler_ref(extra)?;
+    trailing.is_empty().then_some(reference)
+}
+
 /// Drum rack pad metadata with referenced pads' frame counts filled in
 /// (the reference form stores no PCM, so the rack alone reports 0).
 #[must_use]
 pub fn pad_metas(state: &[u8]) -> [daw_plugins::DrumPadMeta; daw_plugins::PAD_COUNT] {
-    let (rack, refs) = split_pad_refs(state);
-    let mut metas = daw_plugins::parse_pad_metas(&rack);
+    pad_metas_with_references(state).0
+}
+
+/// Inspect source presence and headers together without decoding audio or
+/// cloning a potentially large inline rack. A legacy whole-file reference
+/// is still a possible sample source when its stored frame count is zero.
+#[must_use]
+pub fn pad_metas_with_references(
+    state: &[u8],
+) -> (
+    [daw_plugins::DrumPadMeta; daw_plugins::PAD_COUNT],
+    [bool; daw_plugins::PAD_COUNT],
+) {
+    let (rack, refs) = split_state(state)
+        .and_then(|(_, extra)| extra.and_then(parse_pad_refs))
+        .unwrap_or((state, Vec::new()));
+    // The rack parser accepts both its raw payload and a full state blob.
+    let mut metas = daw_plugins::parse_pad_metas(rack);
+    let mut referenced = [false; daw_plugins::PAD_COUNT];
     for (pad, sample) in refs {
+        referenced[pad] = true;
         // `frames: 0` means "to the end of the file"; the rack metadata is
         // the only available length hint, so do not overwrite it with zero.
         if sample.frames > 0 {
             metas[pad].frame_count = sample.frames;
         }
     }
-    metas
+    (metas, referenced)
 }
 
 /// Min/max peaks of a referenced sample window from already-decoded audio.
@@ -1162,6 +1196,32 @@ mod tests {
         assert_eq!(metas[0].sample_rate, 44_100);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn windows_authored_sampler_reads_the_relocated_sample_without_timeline_audio() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("Media");
+        std::fs::create_dir(&media).unwrap();
+        let wav = media.join("reed.wav");
+        crate::audio_input::write_recording_wav(&wav, 48_000, &[0.2; 960]).unwrap();
+        let expand = |path: String| {
+            let state = pack_sampler_ref_state(&[], &SampleRef::whole(path), None);
+            expand_for_plugin_in(
+                daw_plugins::SAMPLER_ID,
+                &state,
+                &mut crate::AudioBufferCache::default(),
+                Some(dir.path()),
+            )
+            .unwrap()
+            .into_owned()
+        };
+        let portable = expand(r"Media\reed.wav".into());
+        assert_eq!(portable, expand(wav.to_string_lossy().into_owned()));
+        let literal = dir.path().join(r"Media\reed.wav");
+        crate::audio_input::write_recording_wav(&literal, 48_000, &[0.6; 960]).unwrap();
+        assert_ne!(portable, expand(r"Media\reed.wav".into()));
+    }
+
     #[test]
     fn relative_gm_soundfont_is_resolved_against_the_project_directory() {
         // Audit #3: the path was validated against the project dir but the
@@ -1185,6 +1245,34 @@ mod tests {
         let path = std::path::Path::new(&path);
         assert!(path.is_absolute(), "{path:?}");
         assert_eq!(path, dir.path().join("gm.sf2"));
+    }
+
+    #[test]
+    fn relative_base_gm_soundfont_is_absolutized() {
+        let cwd = std::env::current_dir().unwrap();
+        let dir = tempfile::tempdir_in(&cwd).unwrap();
+        std::fs::write(dir.path().join("gm.sf2"), b"not a real font").unwrap();
+        let rel_base = dir.path().strip_prefix(&cwd).unwrap();
+        assert!(rel_base.is_relative(), "{rel_base:?}");
+        let state = daw_plugins::pack_gm_state("gm.sf2", 0, false, 0, 0.0, 0.0, 0.0);
+        let mut cache = crate::AudioBufferCache::default();
+        let (expanded, _) = expand_for_plugin_in_reporting(
+            daw_plugins::GM_PLAYER_ID,
+            &state,
+            &mut cache,
+            Some(rel_base),
+        )
+        .unwrap();
+        let std::borrow::Cow::Owned(bytes) = expanded else {
+            panic!("relative SoundFont with relative base must be rewritten");
+        };
+        let path = daw_plugins::gm_soundfont_path(&bytes).unwrap();
+        let path = std::path::Path::new(&path);
+        assert!(path.is_absolute(), "expected absolute path, got {path:?}");
+        assert_eq!(
+            std::fs::canonicalize(path).unwrap(),
+            std::fs::canonicalize(dir.path().join("gm.sf2")).unwrap()
+        );
     }
 
     #[test]

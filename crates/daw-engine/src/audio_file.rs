@@ -1362,20 +1362,11 @@ impl AudioBufferCache {
         start_tick: u64,
         end_tick: u64,
     ) -> (AudioClipSchedule, Vec<MissingMedia>) {
-        let master_ids = crate::export::master_dependencies(project);
-        let any_solo = project
-            .tracks
-            .iter()
-            .take(MAX_TRACKS)
-            .any(|track| track.solo && !track.is_return());
+        let master_ids = crate::export::master_render_dependency_ids(project);
         self.build_schedule_for(
             project,
             |track, clip| {
-                !track.muted
-                    && master_ids.contains(&track.id)
-                    && (!any_solo
-                        || track.is_return()
-                        || daw_core::Track::solo_audible(track, &project.tracks))
+                master_ids.contains(&track.id)
                     && clip.gain > 0.0
                     && clip.start_tick < end_tick
                     && clip.start_tick.saturating_add(clip.length_ticks) > start_tick

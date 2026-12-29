@@ -1228,6 +1228,7 @@ version = "1.2.1"
 dependencies = [
  "daw-core",
  "daw-mcp",
+ "daw-save",
  "serde",
  "serde_json",
  "tempfile",

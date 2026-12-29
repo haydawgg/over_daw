@@ -78,15 +78,18 @@ impl AutomationLane {
 
     /// Whether removing, shifting or copying `[start, end)` can change what the
     /// lane plays outside that span: a point lies inside it or a sloped segment
-    /// crosses it. A lane holding one value everywhere is never reshaped. For an
-    /// insertion pass `start == end`.
+    /// crosses it. A lane holding one value everywhere is reshaped only if
+    /// every breakpoint would be removed. For an insertion pass `start == end`.
     #[must_use]
     pub fn reshaped_by_span(&self, start: u64, end: u64) -> bool {
         let Some(first) = self.points.first() else {
             return false;
         };
         if self.points.iter().all(|p| p.value == first.value) {
-            return false;
+            // A lone (or repeated equal) value holds across the entire song.
+            // Losing its last point disables playback of that lane and falls
+            // back to the static fader/knob. Anchor a survivor in that case.
+            return self.points.iter().all(|p| (start..end).contains(&p.tick));
         }
         let inside = self.points.iter().any(|p| (start..end).contains(&p.tick));
         let before = first.tick < start;
@@ -118,9 +121,15 @@ impl AutomationLane {
             {
                 continue;
             }
-            let mut stack = vec![(tick, self.points[i].tick, 0)];
-            while let Some((a, b, depth)) = stack.pop() {
-                if b - a <= 1 || depth >= 10 {
+            // A fixed recursion depth leaves very long, steep ramps with
+            // sizable errors near a cut even when most of the tail needs
+            // little refinement. Stop at actual tick resolution instead;
+            // bound generated points per cut to keep even extreme spans safe.
+            const MAX_REFINEMENTS_PER_CUT: usize = 4096;
+            let mut refinements = 0;
+            let mut queue = std::collections::VecDeque::from([(tick, self.points[i].tick)]);
+            while let Some((a, b)) = queue.pop_front() {
+                if b - a <= 1 || refinements >= MAX_REFINEMENTS_PER_CUT {
                     continue;
                 }
                 let mid = a + (b - a) / 2;
@@ -131,7 +140,9 @@ impl AutomationLane {
                     > 1e-5 * (vb - va).abs().max(1.)
                 {
                     cuts.push(mid);
-                    stack.extend([(a, mid, depth + 1), (mid, b, depth + 1)]);
+                    refinements += 1;
+                    queue.push_back((a, mid));
+                    queue.push_back((mid, b));
                 }
             }
         }
@@ -141,15 +152,26 @@ impl AutomationLane {
             .iter()
             .filter_map(|&tick| Some((tick, self.value_at(tick)?)))
             .collect();
+        if anchors.is_empty() {
+            return;
+        }
+        let mut merged = Vec::with_capacity(self.points.len() + anchors.len());
+        let mut existing = self.points.drain(..).peekable();
         for (tick, value) in anchors {
-            let index = self.points.partition_point(|p| p.tick < tick);
-            if self.points.get(index).is_some_and(|p| p.tick == tick) {
+            while let Some(point) = existing.next_if(|p| p.tick < tick) {
+                merged.push(point);
+            }
+            if existing.peek().is_some_and(|p| p.tick == tick) {
                 continue;
             }
-            let curve = 0.;
-            self.points
-                .insert(index, AutomationPoint { tick, value, curve });
+            merged.push(AutomationPoint {
+                tick,
+                value,
+                curve: 0.,
+            });
         }
+        merged.extend(existing);
+        self.points = merged;
     }
 
     /// The bend a breakpoint added at `tick` needs so the rest of the

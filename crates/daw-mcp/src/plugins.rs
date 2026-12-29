@@ -333,6 +333,93 @@ const GM_PERCUSSION_CHANNEL: u8 = 9;
 /// The GM Player's "Drum Kit" switch.
 const GM_DRUM_KIT_PARAM: u32 = 1;
 
+/// A conservative metadata-based role for a real single-source one-shot
+/// sampler. A root key is a trigger address, not a GM drum number. Do not
+/// infer percussion from "Sampler", a bare filename, pitched/sliced
+/// material, a disabled plug-in, or a drum-like track name alone.
+pub(crate) fn sampled_drum_class(track: &daw_core::Track) -> Option<&'static str> {
+    let cfg = track.clap_instrument.as_ref().filter(|cfg| {
+        cfg.plugin_id == daw_plugins::SAMPLER_ID
+            && !cfg.bypassed
+            && daw_engine::clap_host::is_builtin_bundle(std::path::Path::new(&cfg.bundle_path))
+    })?;
+    if track.is_frozen()
+        || !track.note_fx.is_empty()
+        || !track.modulators.is_empty()
+        || !track.param_automation.is_empty()
+    {
+        return None;
+    }
+    let source = daw_engine::sample_refs::sampler_unsliced_ref(&cfg.state_blob)?;
+    if source.path.is_empty() {
+        return None;
+    }
+    let params = inspect_builtin_params(&cfg.plugin_id, &cfg.state_blob)?;
+    let value = |id| params.iter().find(|p| p.id == id).map(|p| p.value);
+    if value(5)? < 0.5 || value(4)? >= 0.5 {
+        return None;
+    }
+    let root_value = value(0)?;
+    if !(0.0..=127.0).contains(&root_value) {
+        return None;
+    }
+    let root = root_value.round() as u8;
+    let mut notes = track
+        .clips
+        .iter()
+        .filter(|c| !c.muted)
+        .flat_map(|c| &c.notes);
+    let mut counted = 0;
+    for note in notes.by_ref().take(4097) {
+        if note.pitch != root {
+            return None;
+        }
+        counted += 1;
+    }
+    if counted == 0 || counted > 4096 {
+        return None;
+    }
+    fn class(text: &str, explicit_role: bool) -> Option<&'static str> {
+        let words = text.to_ascii_lowercase();
+        let mut found = None;
+        let mut generic = false;
+        for word in words.split(|c: char| !c.is_alphanumeric()) {
+            let lane = match word {
+                "kick" | "kicks" => "kick",
+                "snare" | "snares" | "rim" => "snare",
+                "clap" | "claps" => "clap",
+                "hat" | "hats" | "hihat" | "hihats" => "hats",
+                "cymbal" | "cymbals" | "crash" | "ride" => "cymbals",
+                "tom" | "toms" => "toms",
+                "shaker" | "wood" | "perc" | "percussion" | "bongo" | "conga" => {
+                    generic = true;
+                    continue;
+                }
+                "open" if explicit_role => {
+                    generic = true;
+                    continue;
+                }
+                _ => continue,
+            };
+            if found.is_some_and(|old| old != lane) {
+                return None;
+            }
+            found = Some(lane);
+        }
+        found.or(generic.then_some("percussion"))
+    }
+    let role = track.folder.split('/').any(|p| {
+        matches!(
+            p.trim().to_ascii_lowercase().as_str(),
+            "drums" | "percussion" | "drum kit"
+        )
+    });
+    let file = source.path.rsplit(['/', '\\']).next()?;
+    let lane = class(file, role)?;
+    let name_lane = class(&track.name, role);
+    (role && name_lane.is_none_or(|name| name == lane) || name_lane == Some(lane)).then_some(lane)
+}
+
 /// Whether `track`'s instrument plays drums, so its note numbers name drum
 /// sounds rather than pitches: OverDAW Drums, Drum Rack, the GM Player in
 /// drum-kit mode, or a track that sends on GM percussion channel 10.
@@ -345,6 +432,7 @@ pub fn is_drum_track(track: &daw_core::Track) -> bool {
         return false;
     };
     match cfg.plugin_id.as_str() {
+        daw_plugins::SAMPLER_ID => sampled_drum_class(track).is_some(),
         daw_plugins::DRUMS_ID | daw_plugins::DRUM_RACK_ID => true,
         GM_PLAYER_ID => inspect_builtin_params(&cfg.plugin_id, &cfg.state_blob)
             .and_then(|params| params.into_iter().find(|p| p.id == GM_DRUM_KIT_PARAM))
@@ -365,6 +453,7 @@ pub fn resolve_param_updates(
     updates: &Map<String, Value>,
 ) -> Result<Vec<(u32, f64)>, String> {
     let mut resolved = Vec::with_capacity(updates.len());
+    let mut selectors = std::collections::HashMap::with_capacity(updates.len());
     for (key, val) in updates {
         let num = val
             .as_f64()
@@ -427,6 +516,12 @@ pub fn resolve_param_updates(
             return Err(format!(
                 "parameter {:?} expects {}..={} (got {num}{hint})",
                 spec.name, spec.min, spec.max
+            ));
+        }
+        if let Some(previous) = selectors.insert(spec.id, key) {
+            return Err(format!(
+                "Selectors {previous:?} and {key:?} resolve to the same parameter {:?} (ID {}); use just one",
+                spec.name, spec.id
             ));
         }
         let final_val = if spec.stepped { num.round() } else { num };
@@ -626,6 +721,26 @@ mod tests {
         let after = inspect_builtin_params(&cfg.plugin_id, &updated_blob).unwrap();
         assert!((after.iter().find(|p| p.name == "Kick Tune").unwrap().value - 48.0).abs() < 1e-6);
         assert!((after.iter().find(|p| p.name == "Drive").unwrap().value - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn conflicting_param_aliases_cannot_resolve_the_same_id_twice() {
+        let cfg = resolve_plugin_config("reverb", &[], Some(false)).unwrap();
+        let params = inspect_builtin_params(&cfg.plugin_id, &cfg.state_blob).unwrap();
+        let mix = params.iter().find(|p| p.name == "Mix").unwrap();
+        let mut updates = Map::new();
+        updates.insert(mix.id.to_string(), Value::from(0.14));
+        updates.insert("Mix".into(), Value::from(0.82));
+        let err = resolve_param_updates(&params, &updates).unwrap_err();
+        assert!(
+            err.contains("same parameter") || err.contains("duplicate"),
+            "{err}"
+        );
+        updates.remove("Mix");
+        assert_eq!(
+            resolve_param_updates(&params, &updates).unwrap(),
+            vec![(mix.id, 0.14)]
+        );
     }
 
     #[test]

@@ -310,7 +310,8 @@ impl AudioEngine {
             let out_slice =
                 &mut output[frame_offset * channels..(frame_offset + chunk_frames) * channels];
 
-            let direct_active = !self.mixer.stem_taps_active()
+            let direct_active = self.include_hardware_monitor
+                && !self.mixer.stem_taps_active()
                 && self
                     .mixer
                     .channels
@@ -319,12 +320,18 @@ impl AudioEngine {
             let direct_l = &self.mixer.direct_l;
             let direct_r = &self.mixer.direct_r;
             // Output-pair test tone: never during stem/offline taps.
-            let mut test_tone = self.output_test.filter(|_| !self.mixer.stem_taps_active());
+            let mut test_tone = self
+                .output_test
+                .filter(|_| self.include_hardware_monitor && !self.mixer.stem_taps_active());
             let tone_pair = test_tone.map_or(usize::MAX, |tone| tone.pair);
             for i in 0..chunk_frames {
                 let tone = test_tone.as_mut().map_or(0.0, |tone| tone.next_sample());
                 let (master_l, master_r) = (self.scratch_left[i], self.scratch_right[i]);
-                let (d0_l, d0_r) = (direct_l[0][i], direct_r[0][i]);
+                let (d0_l, d0_r) = if direct_active {
+                    (direct_l[0][i], direct_r[0][i])
+                } else {
+                    (0.0, 0.0)
+                };
                 let (d0_l, d0_r) = if tone_pair == 0 {
                     (d0_l + tone, d0_r + tone)
                 } else {

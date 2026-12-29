@@ -272,8 +272,7 @@ fn insert_part(project: &mut Project, track: u64, mut p: Part) -> u64 {
         v.id = project.allocate_id();
         v.tick -= start;
     }
-    p.controls
-        .sort_by_key(|v| (v.tick, v.kind.dispatch_order(), v.channel));
+    p.controls.sort_by_key(|v| v.dispatch_key());
     let clip = project.clip_mut(track, id).unwrap();
     clip.notes = p.notes;
     clip.control_events = p.controls;

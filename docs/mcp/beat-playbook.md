@@ -18,7 +18,7 @@ point**: the user's ears and requests outrank it.
    (trap, drill, boom bap) or fill the gaps between kicks (house offbeat bass).
    Only one low-end sound should own each moment.
 4. **Harmony and melody in the key.** Chords first, then a sparse melody that
-   leaves room for a vocal. Call `analyze_harmony` to confirm the key.
+   leaves room for a vocal. Call `analyze_harmony` for a MIDI-based key estimate. It considers possible mixer routes during written MIDI note gates, including coinciding enabled fader, VCA, send and master gain automation. Dense routing can return partial evidence; this is neither rendered loudness nor an exact listening analysis (fractional tick and effect/instrument tails are not measured). Inferred scale tones and phrase sketches use the same evidence. Supply the intended key explicitly when the arrangement or effect tails make the evidence ambiguous. Confirmed empty Drum Rack pads and MIDI keys outside its 36–51 addresses are not counted as sounding notes. `beat_report` can include an informational `inactive_rack_hits` finding: load the intended sample or remap the trigger if it should make sound, but keep deliberate placeholder MIDI. An old whole-file sample reference with unmeasured length is still treated as a possible source; the normal bounce checks real media availability.
 5. **Arrange in three or more sections.** Plan which tracks play in each
    section before writing clips (see "Three sections, not two" below). An
    intro followed by everything to the end is only two. Drop the kick for a

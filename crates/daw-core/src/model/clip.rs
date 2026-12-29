@@ -49,23 +49,48 @@ impl MidiControlKind {
             Self::PitchBend => 120,
             Self::ChannelPressure => 121,
             Self::PolyPressure(pitch) => 122 + u16::from(pitch.min(127)),
-            // Bank-select CCs must be applied before a same-tick program.
+            // Program is a distinct state key from both bank selectors.
             Self::ProgramChange => 250,
         }
     }
 
-    /// Stable same-tick MIDI dispatch order. RPN/NRPN selection and Data
-    /// Entry are a protocol: preserve the original order *within* that
-    /// family, including multiple selections or deselection at one tick.
-    /// Bank select and program still precede a note's per-key pressure.
+    /// Stable same-tick MIDI dispatch order. Bank selects and program
+    /// changes are an ordered protocol: a program latches the bank before
+    /// it, while a later same-tick selector is pending for the NEXT program.
+    /// RPN/NRPN selection and Data Entry are similarly ordered. Keep the
+    /// original order within each family and before note pressure.
     #[must_use]
     pub fn dispatch_order(self) -> u16 {
         match self {
+            Self::ControlChange(0 | 32) | Self::ProgramChange => 0,
             Self::ControlChange(6 | 38 | 96..=101) => 6,
-            Self::ProgramChange => 122,
             Self::PolyPressure(pitch) => 123 + u16::from(pitch.min(127)),
             _ => self.order_key(),
         }
+    }
+
+    /// The selectors and latch of the MIDI bank/program protocol.
+    #[must_use]
+    pub const fn is_bank_program(self) -> bool {
+        matches!(self, Self::ControlChange(0 | 32) | Self::ProgramChange)
+    }
+
+    /// Whether same-tick ordering between commands matters on one effective channel.
+    #[must_use]
+    pub const fn is_ordered_setup(self) -> bool {
+        matches!(
+            self,
+            Self::ControlChange(0 | 6 | 32 | 38 | 96..=101) | Self::ProgramChange
+        )
+    }
+
+    /// A track-following channel and an explicit channel can resolve to the
+    /// same receiver. Do not reorder bank/program or RPN/NRPN commands even
+    /// across their raw channel spellings; independent receivers do not need
+    /// a tie-breaker.
+    #[must_use]
+    pub const fn dispatch_channel(self, raw: Option<u8>) -> Option<u8> {
+        if self.is_ordered_setup() { None } else { raw }
     }
 
     /// Clamps `value` into this kind's valid range (CC, program and pressure
@@ -105,6 +130,18 @@ pub struct MidiControlPoint {
     /// `None` to follow the track's configured MIDI channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<u8>,
+}
+
+impl MidiControlPoint {
+    /// Shared stable ordering for persisted/editable controller points.
+    #[must_use]
+    pub fn dispatch_key(&self) -> (u64, u16, Option<u8>) {
+        (
+            self.tick,
+            self.kind.dispatch_order(),
+            self.kind.dispatch_channel(self.channel),
+        )
+    }
 }
 
 /// One alternate recorded pass of a MIDI clip (comping lane).
@@ -573,6 +610,17 @@ impl Clip {
     /// Left-trims the clip, allocating materialised loop repeat IDs from
     /// `allocate` so they can never collide with IDs elsewhere in a project.
     pub fn trim_left_with(&mut self, next: u64, allocate: &mut impl FnMut() -> u64) -> bool {
+        self.trim_left_with_channel(next, 0, allocate)
+    }
+
+    /// Project callers provide the track's actual channel so inherited and
+    /// explicitly recorded controller messages on that channel chase once.
+    pub(super) fn trim_left_with_channel(
+        &mut self,
+        next: u64,
+        track_channel: u8,
+        allocate: &mut impl FnMut() -> u64,
+    ) -> bool {
         if self.looped && !self.materialize_loop(allocate) {
             return false;
         }
@@ -597,6 +645,7 @@ impl Clip {
             &mut self.trimmed_control_events,
             &old_chase,
             &mut self.trim_chase_ids,
+            track_channel,
             allocate,
         );
         self.trimmed_takes
@@ -617,6 +666,7 @@ impl Clip {
                     &mut prefix.control_events,
                     &old_chase,
                     &mut self.trim_chase_ids,
+                    track_channel,
                     allocate,
                 );
             }
@@ -1019,46 +1069,86 @@ impl AudioClip {
     /// Map source-file gaps through trims, take offsets, warp and loop repeats.
     /// Limit the number emitted for extremely short loops in long arrangements.
     pub fn gap_ticks(&self, tempo: &TempoMap, from: u64, until: u64) -> Vec<(u64, u64)> {
+        const LIMIT: usize = 4096;
         let mut result = Vec::new();
+        let end = self.end_tick().min(until);
+        if from >= end || end <= self.start_tick {
+            return result;
+        }
         let cycle = if self.looped {
             self.loop_cycle_ticks()
         } else {
             self.length_ticks
         }
         .max(1);
-        let source = |i| self.source_secs_at_cycle_offset(i, tempo);
-        let inverse = |s: f64| {
-            let (mut lo, mut hi) = (0, cycle);
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                if source(mid) + 1e-10 < s {
-                    lo = mid + 1;
+        // Source diagnostics are file-relative. Sort once so each cycle
+        // can stop when a later gap begins beyond its actual source window.
+        // Skip gaps wholly before the shared source offset up front.
+        let mut gaps: Vec<_> = self
+            .recording_gaps
+            .iter()
+            .take(LIMIT)
+            .copied()
+            .filter(|&(a, b)| a.is_finite() && b.is_finite() && b > a && b > self.offset_secs)
+            .collect();
+        gaps.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        if gaps.is_empty() {
+            return result;
+        }
+        let first = from.saturating_sub(self.start_tick) / cycle;
+        let mut base = self.start_tick.saturating_add(first.saturating_mul(cycle));
+        // Natural-speed unwarped loop iterations use their own elapsed
+        // tempo, not the first cycle's tick/source conversion. Other loop
+        // modes repeat the authored source mapping in musical time.
+        let natural = self.looped && !self.follow_tempo && self.warp_markers.is_empty();
+        for _ in 0..MAX_LOOP_ITERATIONS_PER_CLIP {
+            if base >= end {
+                break;
+            }
+            let span = cycle.min(self.end_tick().saturating_sub(base));
+            if span == 0 {
+                break;
+            }
+            let base_secs = tempo.tick_to_seconds(base);
+            let source = |i: u64| {
+                if natural {
+                    self.offset_secs + (tempo.tick_to_seconds(base.saturating_add(i)) - base_secs)
+                } else if self.looped {
+                    self.source_secs_at_cycle_offset(i, tempo)
                 } else {
-                    hi = mid;
+                    self.source_secs_at_tick(self.start_tick.saturating_add(i), tempo)
                 }
-            }
-            lo
-        };
-        let end = self.end_tick().min(until);
-        for &(a, b) in self.recording_gaps.iter().take(4096) {
-            if b <= source(0) || a >= source(cycle) || b <= a {
-                continue;
-            }
-            let left = inverse(a).min(cycle - 1);
-            let right = inverse(b).max(left + 1);
-            let first = from.saturating_sub(self.start_tick) / cycle;
-            let mut base = self.start_tick.saturating_add(first * cycle);
-            while base < end && result.len() < 4096 {
+            };
+            let source_end = source(span);
+            let inverse = |s: f64| {
+                let (mut lo, mut hi) = (0, span);
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2;
+                    if source(mid) + 1e-10 < s {
+                        lo = mid + 1;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                lo
+            };
+            for &(a, b) in &gaps {
+                if a >= source_end {
+                    break;
+                }
+                let left = inverse(a).min(span - 1);
+                let right = inverse(b).max(left + 1).min(span);
                 let start = base.saturating_add(left);
                 let stop = base.saturating_add(right).min(end);
                 if stop > from && start < stop {
                     result.push((start, stop));
+                    if result.len() >= LIMIT {
+                        result.sort_unstable();
+                        return result;
+                    }
                 }
-                base = base.saturating_add(cycle);
             }
-            if result.len() >= 4096 {
-                break;
-            }
+            base = base.saturating_add(cycle);
         }
         result.sort_unstable();
         result
@@ -1086,6 +1176,25 @@ impl AudioClip {
         };
         self.length_ticks = length;
         self.clamp_fades();
+    }
+
+    /// Once a slice has no interior warp pins, the two implicit endpoints
+    /// still define a linear source-to-tick map. Explicitly keep that map
+    /// when it differs from natural speed; leave natural-speed clips with
+    /// `follow_tempo` off.
+    pub(super) fn preserve_linear_warp_after_slice(&mut self, was_warped: bool, tempo: &TempoMap) {
+        if was_warped && self.warp_markers.is_empty() {
+            if !self.follow_tempo {
+                let natural =
+                    tempo.tick_to_seconds(self.end_tick()) - tempo.tick_to_seconds(self.start_tick);
+                let retained = self.source_window_secs.unwrap_or(natural);
+                if (retained - natural).abs() <= 1e-6 * natural.max(1.0) {
+                    self.source_window_secs = None;
+                    return;
+                }
+            }
+            self.follow_tempo = true;
+        }
     }
 
     /// Keeps warp markers strictly increasing in both axes after a rescale
@@ -1215,14 +1324,22 @@ impl AudioClip {
         let vis_out = self
             .fade_out_ticks
             .saturating_sub(self.fade_out_offset_ticks);
+        // A sliced fade can begin before song zero when its clip is moved
+        // to the start. The renderer extrapolates that invisible part using
+        // the initial tempo; preserve the same time here instead of losing
+        // it to saturating tick subtraction on a tempo change.
+        let before_zero =
+            |ticks: u64| ticks as f64 * 60.0 / (before.bpm_at_tick(0) * f64::from(PPQ));
         let fade_in = before.tick_to_seconds(self.start_tick.saturating_add(vis_in)) - start;
         let fade_in_off = if self.fade_in_offset_ticks > 0 {
             start
                 - before.tick_to_seconds(self.start_tick.saturating_sub(self.fade_in_offset_ticks))
+                + before_zero(self.fade_in_offset_ticks.saturating_sub(self.start_tick))
         } else {
             0.0
         };
-        let fade_out = end - before.tick_to_seconds(self.end_tick().saturating_sub(vis_out));
+        let fade_out = end - before.tick_to_seconds(self.end_tick().saturating_sub(vis_out))
+            + before_zero(vis_out.saturating_sub(self.end_tick()));
         let fade_out_off = if self.fade_out_offset_ticks > 0 {
             before.tick_to_seconds(self.end_tick().saturating_add(self.fade_out_offset_ticks)) - end
         } else {
@@ -1254,13 +1371,21 @@ impl AudioClip {
         let new_vis_in = after
             .seconds_to_tick(new_start + fade_in)
             .saturating_sub(start_tick);
+        let backwards_ticks = |anchor: u64, target_secs: f64| {
+            if target_secs < 0.0 {
+                let missing =
+                    (-target_secs * after.bpm_at_tick(0) * f64::from(PPQ) / 60.0).round() as u64;
+                anchor.saturating_add(missing)
+            } else {
+                anchor.saturating_sub(after.seconds_to_tick(target_secs))
+            }
+        };
         let new_in_off = if self.fade_in_offset_ticks > 0 {
-            start_tick.saturating_sub(after.seconds_to_tick((new_start - fade_in_off).max(0.0)))
+            backwards_ticks(start_tick, new_start - fade_in_off)
         } else {
             0
         };
-        let new_vis_out =
-            new_end.saturating_sub(after.seconds_to_tick(new_start + duration - fade_out));
+        let new_vis_out = backwards_ticks(new_end, new_start + duration - fade_out);
         let new_out_off = if self.fade_out_offset_ticks > 0 {
             after
                 .seconds_to_tick(new_start + duration + fade_out_off)
@@ -1279,14 +1404,17 @@ impl AudioClip {
     /// onto a slice `[from, to)` without altering the underlying gain curve.
     pub fn project_fades_to(&mut self, orig_start: u64, orig_end: u64, from: u64, to: u64) {
         let len = to.saturating_sub(from);
+        // Inward edges advance a retained fade; extending an edge back
+        // restores the removed portion. Clamping the signed difference to
+        // zero *before* adding it would leave a stale offset on extension,
+        // so a trim followed by the inverse trim audibly moved the fade.
         let new_in_off = self
             .fade_in_offset_ticks
-            .saturating_add(from.saturating_sub(orig_start));
+            .saturating_add(from.saturating_sub(orig_start))
+            .saturating_sub(orig_start.saturating_sub(from));
         if new_in_off < self.fade_in_ticks {
             self.fade_in_offset_ticks = new_in_off;
-            if new_in_off > 0 || self.fade_in_ticks > len {
-                self.fade_in_sliced = true;
-            }
+            self.fade_in_sliced = new_in_off > 0 || self.fade_in_ticks > len;
         } else {
             self.fade_in_ticks = 0;
             self.fade_in_offset_ticks = 0;
@@ -1294,12 +1422,11 @@ impl AudioClip {
         }
         let new_out_off = self
             .fade_out_offset_ticks
-            .saturating_add(orig_end.saturating_sub(to));
+            .saturating_add(orig_end.saturating_sub(to))
+            .saturating_sub(to.saturating_sub(orig_end));
         if new_out_off < self.fade_out_ticks {
             self.fade_out_offset_ticks = new_out_off;
-            if new_out_off > 0 || self.fade_out_ticks > len {
-                self.fade_out_sliced = true;
-            }
+            self.fade_out_sliced = new_out_off > 0 || self.fade_out_ticks > len;
         } else {
             self.fade_out_ticks = 0;
             self.fade_out_offset_ticks = 0;
@@ -1344,6 +1471,68 @@ pub struct WarpMarker {
     /// converted on load.
     #[serde(alias = "clip_tick")]
     pub offset_ticks: u64,
+}
+
+/// Recover the last latched program's selectors AND the subsequent
+/// pending selectors. The two snapshots differ whenever a musician
+/// preloads the next patch without sending its Program Change yet.
+/// Only reconstruct observed selectors; an implicit initial bank remains
+/// the receiver's own configured setting.
+pub(super) fn bank_prefix(
+    hidden: &[MidiControlPoint],
+    boundary: &[MidiControlPoint],
+    track_channel: u8,
+) -> Vec<MidiControlPoint> {
+    #[derive(Default)]
+    struct Bank {
+        selected: [Option<MidiControlPoint>; 2],
+        pending: [Option<MidiControlPoint>; 2],
+        program: Option<MidiControlPoint>,
+    }
+    let mut states = std::collections::BTreeMap::<u8, Bank>::new();
+    for &point in hidden.iter().filter(|p| p.kind.is_bank_program()) {
+        let state = states
+            .entry(point.channel.unwrap_or(track_channel))
+            .or_default();
+        match point.kind {
+            MidiControlKind::ControlChange(0) => state.pending[0] = Some(point),
+            MidiControlKind::ControlChange(32) => state.pending[1] = Some(point),
+            MidiControlKind::ProgramChange => {
+                state.selected = state.pending;
+                state.program = Some(point);
+            }
+            _ => unreachable!("bank family"),
+        }
+    }
+    let programs_at_edge: std::collections::BTreeSet<_> = boundary
+        .iter()
+        .filter(|p| p.tick == 0 && p.kind == MidiControlKind::ProgramChange)
+        .map(|p| p.channel.unwrap_or(track_channel))
+        .collect();
+    let mut out = Vec::new();
+    for (channel, state) in states {
+        if let Some(program) = state
+            .program
+            .filter(|_| !programs_at_edge.contains(&channel))
+        {
+            out.extend(state.selected.into_iter().flatten());
+            out.push(program);
+            // Pending selectors MUST follow the reconstructed program,
+            // even at the same tick. Skip unchanged values.
+            for (selected, pending) in state.selected.into_iter().zip(state.pending) {
+                if let Some(pending) =
+                    pending.filter(|p| selected.is_none_or(|s| s.value != p.value))
+                {
+                    out.push(pending);
+                }
+            }
+        } else {
+            // No older program, or an authored program at the cut will
+            // naturally latch the pending bank. Do not replay an old PC.
+            out.extend(state.pending.into_iter().flatten());
+        }
+    }
+    out
 }
 
 /// One edge move, applied independently to the active and alternate takes.
@@ -1415,18 +1604,31 @@ impl MidiTrim {
         hidden: &mut Vec<MidiControlPoint>,
         old_chase: &std::collections::HashSet<u64>,
         chase: &mut Vec<u64>,
+        track_channel: u8,
         allocate: &mut impl FnMut() -> u64,
     ) {
-        // Remove a previously chased boundary value when revealing its source.
+        let effective =
+            |p: &MidiControlPoint| (p.channel.unwrap_or(track_channel), p.kind.order_key());
+        hidden.sort_by_key(|p| p.dispatch_key());
+        // Remove unchanged chased values, including both sides of a bank
+        // latch. An explicitly edited value still survives extension.
         if self.old_offset > 0 {
+            let old_bank = bank_prefix(hidden, &[], track_channel);
             visible.retain(|p| {
-                p.tick != 0
-                    || !old_chase.contains(&p.id)
-                    || !hidden
+                if p.tick != 0 || !old_chase.contains(&p.id) {
+                    return true;
+                }
+                if p.kind.is_bank_program() {
+                    !old_bank
+                        .iter()
+                        .any(|q| effective(q) == effective(p) && q.value == p.value)
+                } else {
+                    !hidden
                         .iter()
                         .rev()
-                        .find(|q| q.kind == p.kind && q.channel == p.channel)
+                        .find(|q| effective(q) == effective(p))
                         .is_some_and(|q| q.value == p.value)
+                }
             });
         }
         let mut source = std::mem::take(hidden);
@@ -1446,17 +1648,28 @@ impl MidiTrim {
         let mut seen = visible
             .iter()
             .filter(|p| p.tick == 0)
-            .map(|p| (p.channel, p.kind.order_key()))
+            .map(effective)
             .collect::<std::collections::BTreeSet<_>>();
-        hidden.sort_by_key(|p| p.tick);
+        hidden.sort_by_key(|p| p.dispatch_key());
+        // The complete bank prefix must run before authored commands at the
+        // new edge. Emit the originally latched bank, PC, then pending bank.
+        let mut bank = bank_prefix(hidden, visible, track_channel);
+        for point in &mut bank {
+            point.id = allocate();
+            point.tick = 0;
+            chase.push(point.id);
+        }
+        if !bank.is_empty() {
+            bank.append(visible);
+            *visible = bank;
+        }
         for &point in hidden.iter().rev() {
             if matches!(
                 point.kind,
                 MidiControlKind::PitchBend
                     | MidiControlKind::ChannelPressure
-                    | MidiControlKind::ProgramChange
-                    | MidiControlKind::ControlChange(0 | 1 | 7 | 10 | 11 | 32 | 64 | 66 | 67 | 74)
-            ) && seen.insert((point.channel, point.kind.order_key()))
+                    | MidiControlKind::ControlChange(1 | 7 | 10 | 11 | 64 | 66 | 67 | 74)
+            ) && seen.insert(effective(&point))
             {
                 let id = allocate();
                 chase.push(id);
@@ -1467,7 +1680,7 @@ impl MidiTrim {
                 });
             }
         }
-        visible.sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
+        visible.sort_by_key(|p| p.dispatch_key());
     }
 }
 

@@ -13,20 +13,7 @@ use daw_core::file_io::paths_refer_to_same_file;
 use daw_engine::clap_host::is_builtin_bundle;
 use daw_engine::sample_refs::{project_sample_paths, remap_project_sample_paths};
 
-/// Whether `reference` is an absolute path written on another operating
-/// system: rooted (`/Users/…`, `\\server\share`) or with a drive letter
-/// (`C:\…`, `C:/…`). `Path::is_relative` calls these relative on the
-/// other OS, and joining them onto the project folder would corrupt them.
-/// They stay as written, for Missing Media to relink.
-#[must_use]
-pub fn is_foreign_absolute(reference: &str) -> bool {
-    let bytes = reference.as_bytes();
-    let drive = bytes.len() >= 2
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && bytes.get(2).is_none_or(|&b| b == b'/' || b == b'\\');
-    drive || reference.starts_with('/') || reference.starts_with('\\')
-}
+pub use daw_core::file_io::is_foreign_absolute;
 
 /// The copy of `project` written to `destination`: every path under the
 /// destination's folder made relative. Tracks without such a path stay
@@ -77,18 +64,7 @@ pub fn resolve_paths(project: &mut Project, project_file: &Path) {
             return None;
         }
         // Never adopt an unrelated same-name file from the launch folder.
-        let mut source = folder.join(relative);
-        if !cfg!(windows)
-            && reference.contains('\\')
-            && !reference.starts_with('\\')
-            && reference.as_bytes().get(1) != Some(&b':')
-            && !source.exists()
-        {
-            let legacy = folder.join(reference.replace('\\', "/"));
-            if legacy.is_file() {
-                source = legacy;
-            }
-        }
+        let source = daw_core::file_io::project_media_path(folder, reference);
         std::path::absolute(source)
             .ok()
             .map(|absolute| absolute.to_string_lossy().into_owned())

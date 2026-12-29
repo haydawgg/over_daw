@@ -223,9 +223,16 @@ fn role_of(t: &Track, events: &[Ev], pitched_rack: bool) -> Role {
 }
 
 #[derive(Default)]
+struct UnplayableRackHits {
+    empty: usize,
+    out_of_range: usize,
+}
+
+#[derive(Default)]
 struct EventBudget {
     used: usize,
     truncated: bool,
+    unplayable_rack_hits: BTreeMap<u64, UnplayableRackHits>,
 }
 
 /// Reads a track's notes and audio placements inside the window.
@@ -236,7 +243,10 @@ fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut EventBudget) -> Vec<Part<
         open_hats,
         classes,
         muted,
+        empty,
+        is_rack,
     } = rack_pitches(t);
+    let sampled_drum = crate::plugins::sampled_drum_class(t);
     let mut pitched = Vec::new();
     let (ws, we) = (grid.begin(), grid.end());
     let mut events = Vec::new();
@@ -264,6 +274,21 @@ fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut EventBudget) -> Vec<Part<
             if pad.is_some_and(|i| muted[i]) {
                 continue;
             }
+            // The actual 16-pad Drum Rack never starts a voice for a
+            // different key or a pad without a source. Keep the written
+            // MIDI intact, but don't let these silent triggers masquerade
+            // as instrument attacks, drum lanes or pitched evidence.
+            if is_rack && (pad.is_none() || pad.is_some_and(|i| empty[i])) {
+                if start >= ws {
+                    let hits = budget.unplayable_rack_hits.entry(t.id).or_default();
+                    if pad.is_none() {
+                        hits.out_of_range += 1;
+                    } else {
+                        hits.empty += 1;
+                    }
+                }
+                continue;
+            }
             let note = pad.and_then(|i| mapped[i]);
             let dest = if note.is_some() {
                 &mut pitched
@@ -274,7 +299,7 @@ fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut EventBudget) -> Vec<Part<
                 attack: start >= ws,
                 choke: pad.map_or(0, |i| chokes[i]),
                 open_hat: pad.is_some_and(|i| open_hats[i]),
-                rack_drum: pad.and_then(|i| classes[i]),
+                rack_drum: sampled_drum.or_else(|| pad.and_then(|i| classes[i])),
                 pitch: note.unwrap_or(n.pitch),
                 velocity: n.velocity,
                 start,
@@ -316,7 +341,10 @@ fn make_part<'a>(t: &'a Track, grid: &Grid, mut events: Vec<Ev>, pitched_rack: b
     for c in t
         .playback_audio_clips()
         .iter()
-        .filter(|c| !c.muted && !pitched_rack)
+        // Like the audio renderer, an exactly zero-gain clip contributes
+        // nothing, even when its media remains on the timeline. MIDI on the
+        // same track is still handled independently above.
+        .filter(|c| !c.muted && c.gain > 0.0 && !pitched_rack)
     {
         let (s, e) = (c.start_tick, c.start_tick.saturating_add(c.length_ticks));
         if s >= we || e <= ws {
@@ -336,13 +364,37 @@ fn make_part<'a>(t: &'a Track, grid: &Grid, mut events: Vec<Ev>, pitched_rack: b
             } else {
                 into
             };
-            // The same file at the same source position sounds the same,
-            // whichever clip copy carries it.
+            // A file and source position alone do not identify the audio
+            // edit in this bar. Clip gain, audible extent and active fade
+            // geometry can differentiate an otherwise repeated placement.
+            // Encode fades relative to the occupied window, but ignore a
+            // fade already finished outside it (IDs/names are irrelevant).
+            // This is edit metadata, not a waveform or perceptual claim.
+            let first = s.max(bs);
+            let last = e.min(be);
+            let in_elapsed = c.fade_in_offset_ticks.saturating_add(first - s);
+            let out_elapsed = c.fade_out_offset_ticks.saturating_add(e - last);
+            let fade_in = (in_elapsed < c.fade_in_ticks).then_some((
+                c.fade_in_ticks,
+                in_elapsed,
+                c.fade_in_curve.label(),
+            ));
+            let fade_out = (out_elapsed < c.fade_out_ticks).then_some((
+                c.fade_out_ticks,
+                out_elapsed,
+                c.fade_out_curve.label(),
+            ));
+            let norm = |v: f64| if v == 0.0 { 0.0 } else { v };
+            let norm_f32 = |v: f32| if v == 0.0 { 0.0 } else { v };
             audio[bar].push((
                 c.file_path.as_str(),
                 source,
-                s.saturating_sub(bs),
-                c.offset_secs.to_bits(),
+                first - bs,
+                last - bs,
+                norm(c.offset_secs).to_bits(),
+                norm_f32(c.gain).to_bits(),
+                fade_in,
+                fade_out,
             ));
         }
     }
@@ -429,6 +481,44 @@ fn limit_bars(f: &mut Value) {
     }
 }
 
+fn has_reachable_downstream_processing(p: &Project) -> bool {
+    if p.master_effects.iter().any(|c| !c.bypassed) {
+        return true;
+    }
+    let reachable = daw_engine::export::master_render_dependency_ids(p);
+    p.tracks.iter().any(|tr| {
+        (tr.is_group() || tr.is_return())
+            && reachable.contains(&tr.id)
+            && tr.clap_effects.iter().any(|c| !c.bypassed)
+    })
+}
+
+fn report_track_audible(p: &Project, t: &Track, grid: &Grid, solo: bool) -> bool {
+    if !has_reachable_downstream_processing(p) {
+        let (routes, partial) = crate::tools::master_route_spans(p, grid.begin(), grid.end());
+        if !partial {
+            return routes.get(&t.id).is_some_and(|spans| !spans.is_empty())
+                && (!solo || Track::solo_audible(t, &p.tracks));
+        }
+    }
+    crate::tools::master_path_during(p, t, [grid.begin(), grid.end()])
+        && (!solo || Track::solo_audible(t, &p.tracks))
+}
+
+fn report_track_audible_with_routes(
+    p: &Project,
+    t: &Track,
+    grid: &Grid,
+    solo: bool,
+    routes: Option<&crate::tools::RouteSpans>,
+) -> bool {
+    let open = match routes {
+        Some(map) => map.get(&t.id).is_some_and(|spans| !spans.is_empty()),
+        None => crate::tools::master_path_during(p, t, [grid.begin(), grid.end()]),
+    };
+    open && (!solo || Track::solo_audible(t, &p.tracks))
+}
+
 // Apply display limits only after counting and comparing findings.
 pub(super) fn full_report(p: &Project, a: &Map<String, Value>) -> Result<Value, String> {
     let only = a
@@ -440,9 +530,20 @@ pub(super) fn full_report(p: &Project, a: &Map<String, Value>) -> Result<Value, 
     let mut budget = EventBudget::default();
     let mut parts = Vec::new();
     if grid.count() > 0 {
+        let solo = p.tracks.iter().any(|t| t.solo && !t.is_return());
+        let route_map = if !has_reachable_downstream_processing(p) {
+            let (map, partial) = crate::tools::master_route_spans(p, grid.begin(), grid.end());
+            (!partial).then_some(map)
+        } else {
+            None
+        };
         for t in &p.tracks {
             if t.muted {
                 skipped.push(json!({"track_id":t.id,"track":t.name,"reason":"muted"}));
+                continue;
+            }
+            if !report_track_audible_with_routes(p, t, &grid, solo, route_map.as_ref()) {
+                skipped.push(json!({"track_id":t.id,"track":t.name,"reason":"no audible Master route or solo masks track in this window"}));
                 continue;
             }
             parts.extend(
@@ -454,6 +555,17 @@ pub(super) fn full_report(p: &Project, a: &Map<String, Value>) -> Result<Value, 
     }
     let mut r = Report::default();
     let count = grid.count();
+    // Preserve intentionally parked triggers as editable MIDI and surface
+    // why they are not currently musical evidence. Informational only: an
+    // empty palette slot can be a deliberate work in progress.
+    for (&id, hits) in &budget.unplayable_rack_hits {
+        if let Some(t) = p.track(id) {
+            r.add("info", "inactive_rack_hits", Some(t), &[], format!(
+                "{} has {} attack(s) on empty Drum Rack pads and {} outside the rack's playable MIDI keys (36–51). Those triggers cannot start a voice and are not counted in the audible musical evidence.",t.name,hits.empty,hits.out_of_range),
+                "Load the intended sample into the pad or remap the note to the correct rack key. Keep intentional placeholder MIDI if needed.",
+                json!({"empty_pad_hits":hits.empty,"out_of_range_hits":hits.out_of_range}));
+        }
+    }
 
     // Per-part lints.
     for part in &parts {
@@ -584,7 +696,7 @@ pub(super) fn full_report(p: &Project, a: &Map<String, Value>) -> Result<Value, 
         "skipped":skipped,
         "partial":partial,
         "events_truncated":budget.truncated,
-        "basis":"Unmuted MIDI, drum patterns and audio clip placement. No audio is decoded and plug-in sound is unknown. Thresholds are genre-neutral heuristics: fix warnings or say why they stay. See overdaw://guide/beats.",
+        "basis":"MIDI, drum patterns and audio clip placement, gain, occupied span and active fades with a possible audible Master path in this window. Zero-gain audio clips and confirmed empty/unreachable Drum Rack note triggers are excluded; legacy unmeasured sample references remain possible sources. No audio is decoded and plug-in sound is unknown. Thresholds are genre-neutral heuristics: fix warnings or say why they stay. See overdaw://guide/beats.",
     }))
 }
 
@@ -602,6 +714,10 @@ fn part_stats(p: &Part) -> Value {
             json!(ev.iter().map(|e| e.velocity).collect::<HashSet<_>>().len());
     }
     if p.role == Role::Drums && !ev.is_empty() {
+        if let Some(class) = crate::plugins::sampled_drum_class(p.track) {
+            s["role_evidence"] = json!({"kind":"single_root_one_shot_sample_metadata","class":class,
+                "audio_verified":false});
+        }
         let lanes = ev.iter().map(|e| e.drum()).collect::<BTreeSet<_>>();
         let attacks = ev.iter().filter(|e| e.attack).count();
         let off = ev
@@ -1078,9 +1194,39 @@ fn lint_missing_parts(r: &mut Report, parts: &[Part]) {
     }
 }
 
+fn audible_routes_changed(before: &Project, after: &Project) -> bool {
+    if before.tracks.len() == after.tracks.len()
+        && before.master_volume == after.master_volume
+        && before.master_volume_automation == after.master_volume_automation
+        && before.tracks.iter().zip(&after.tracks).all(|(a, b)| {
+            a.id == b.id
+                && a.solo == b.solo
+                && a.routing() == b.routing()
+                && a.vca == b.vca
+                && a.volume == b.volume
+                && a.volume_automation == b.volume_automation
+                && a.send_automation == b.send_automation
+        })
+    {
+        return false;
+    }
+    let mask = |p: &Project| {
+        let Ok((grid, _)) = window(p, &Map::new()) else {
+            return Vec::new();
+        };
+        let solo = p.tracks.iter().any(|t| t.solo && !t.is_return());
+        p.tracks
+            .iter()
+            .map(|t| report_track_audible(p, t, &grid, solo))
+            .collect::<Vec<_>>()
+    };
+    mask(before) != mask(after)
+}
+
 /// Everything `beat_report` reads: the music (see [`music_changed`]), section
-/// markers, and which effects sidechain from where. Volume, pan and plug-in
-/// settings are not among them.
+/// markers, audible routing, and which effects sidechain from where.
+/// Pure level/pan/plug-in tweaks that leave the audible set unchanged
+/// do not require a new score report.
 pub(super) fn beat_inputs_changed(before: &Project, after: &Project) -> bool {
     let sidechains = |t: &Track| {
         t.clap_effects
@@ -1098,25 +1244,30 @@ pub(super) fn beat_inputs_changed(before: &Project, after: &Project) -> bool {
             .any(|(a, b)| sidechains(a) != sidechains(b))
 }
 
-/// The music itself: bar layout, and each track's name, clips, mute and
-/// freeze state and instrument.
+/// The music itself: bar layout, each track's name, clips, mute/freeze
+/// state and instrument, and which parts can reach the Master.
 pub(super) fn music_changed(before: &Project, after: &Project) -> bool {
+    fn plugin_state<'a>(t: &'a Track, id: &str) -> Option<(bool, &'a [u8])> {
+        t.clap_instrument
+            .as_ref()
+            .filter(|i| i.plugin_id == id)
+            .map(|i| (i.bypassed, i.state_blob.as_ref()))
+    }
     before.tracks.len() != after.tracks.len()
         || before.transport.time_signature != after.transport.time_signature
         || before.signature_points != after.signature_points
         || before.tracks.iter().zip(&after.tracks).any(|(a, b)| {
             a.id != b.id
                 || a.name != b.name
+                || a.folder != b.folder
                 || a.muted != b.muted
-                || a.clap_instrument
-                    .as_ref()
-                    .filter(|i| i.plugin_id == DRUM_RACK_ID)
-                    .map(|i| &i.state_blob)
-                    != b.clap_instrument
-                        .as_ref()
-                        .filter(|i| i.plugin_id == DRUM_RACK_ID)
-                        .map(|i| &i.state_blob)
-                || ((a.midi_output_channel != b.midi_output_channel
+                || plugin_state(a, DRUM_RACK_ID) != plugin_state(b, DRUM_RACK_ID)
+                || ((plugin_state(a, daw_plugins::SAMPLER_ID)
+                    != plugin_state(b, daw_plugins::SAMPLER_ID)
+                    || a.note_fx != b.note_fx
+                    || a.modulators != b.modulators
+                    || a.param_automation != b.param_automation
+                    || a.midi_output_channel != b.midi_output_channel
                     || a.clap_instrument
                         .as_ref()
                         .filter(|i| i.plugin_id == daw_plugins::GM_PLAYER_ID)
@@ -1132,6 +1283,7 @@ pub(super) fn music_changed(before: &Project, after: &Project) -> bool {
                 || a.clap_instrument.as_ref().map(|c| &c.plugin_id)
                     != b.clap_instrument.as_ref().map(|c| &c.plugin_id)
         })
+        || audible_routes_changed(before, after)
 }
 
 /// Compact before/after lint delta for a staged preview, so a model sees what
@@ -1228,7 +1380,7 @@ pub(super) struct DrumOnsets {
     pub hits: Vec<(&'static str, usize, u64)>,
 }
 
-/// Drum onsets of unmuted drum parts across the whole song.
+/// Drum onsets of potentially audible drum parts across the whole song.
 pub(super) fn drum_onsets(p: &Project) -> DrumOnsets {
     let (grid, _) = window(p, &Map::new()).unwrap_or((
         Grid {
@@ -1239,7 +1391,12 @@ pub(super) fn drum_onsets(p: &Project) -> DrumOnsets {
     ));
     let mut budget = EventBudget::default();
     let mut hits = Vec::new();
-    for t in p.tracks.iter().filter(|t| !t.muted && !t.is_frozen()) {
+    let solo = p.tracks.iter().any(|t| t.solo && !t.is_return());
+    for t in p
+        .tracks
+        .iter()
+        .filter(|t| !t.is_frozen() && report_track_audible(p, t, &grid, solo))
+    {
         for part in collect(t, &grid, &mut budget) {
             if part.role != Role::Drums {
                 continue;
@@ -1260,7 +1417,7 @@ pub(super) fn drum_onsets(p: &Project) -> DrumOnsets {
     }
 }
 
-/// One unmuted part of the song, for arrangement and melody checks.
+/// One potentially audible part of the song, for arrangement and melody checks.
 pub(super) struct PartShape {
     pub name: String,
     /// "drums", "bass" or "melodic".
@@ -1279,14 +1436,19 @@ pub(super) struct PartShape {
     pub bar_low: Vec<Option<u8>>,
 }
 
-/// Every unmuted, unfrozen part across the whole song.
+/// Every potentially audible, unfrozen part across the whole song.
 pub(super) fn song_shape(p: &Project) -> Vec<PartShape> {
     let Ok((grid, _)) = window(p, &Map::new()) else {
         return Vec::new();
     };
     let mut budget = EventBudget::default();
     let mut shapes = Vec::new();
-    for t in p.tracks.iter().filter(|t| !t.muted && !t.is_frozen()) {
+    let solo = p.tracks.iter().any(|t| t.solo && !t.is_return());
+    for t in p
+        .tracks
+        .iter()
+        .filter(|t| !t.is_frozen() && report_track_audible(p, t, &grid, solo))
+    {
         for part in collect(t, &grid, &mut budget) {
             if part.bars.iter().all(|&b| b == 0) {
                 continue;
@@ -1341,6 +1503,8 @@ pub(super) struct RackPitches {
     pub mapped: [Option<u8>; daw_plugins::PAD_COUNT],
     classes: [Option<&'static str>; daw_plugins::PAD_COUNT],
     pub muted: [bool; daw_plugins::PAD_COUNT],
+    pub empty: [bool; daw_plugins::PAD_COUNT],
+    is_rack: bool,
 }
 pub(super) fn rack_pitches(t: &Track) -> RackPitches {
     // Sampler addresses are not sounding notes. Respect an explicitly named
@@ -1351,12 +1515,19 @@ pub(super) fn rack_pitches(t: &Track) -> RackPitches {
     let mut chokes = [0; daw_plugins::PAD_COUNT];
     let mut open_hats = [false; daw_plugins::PAD_COUNT];
     let mut muted = [false; daw_plugins::PAD_COUNT];
+    let mut empty = [false; daw_plugins::PAD_COUNT];
+    let mut is_rack = false;
     if let Some(cfg) = t
         .clap_instrument
         .as_ref()
         .filter(|c| c.plugin_id == DRUM_RACK_ID)
     {
-        let metas = daw_engine::sample_refs::pad_metas(&cfg.state_blob);
+        let (metas, referenced) =
+            daw_engine::sample_refs::pad_metas_with_references(&cfg.state_blob);
+        is_rack = !cfg.bypassed;
+        // Old whole-file references may have no stored frame count. They
+        // still point to source audio: don't confuse an unmeasured sample
+        // with an explicitly empty/cleared pad (no reference, no PCM).
         let solo = metas.iter().any(|m| m.solo);
         let hat_track = t
             .name
@@ -1370,6 +1541,7 @@ pub(super) fn rack_pitches(t: &Track) -> RackPitches {
                 || ((n.is_empty() || hat_track && !n.contains("closed"))
                     && i + usize::from(daw_plugins::RACK_BASE_KEY) == 46);
             muted[i] = m.muted || solo && !m.solo;
+            empty[i] = is_rack && m.frame_count == 0 && !referenced[i];
             if m.name.is_empty() {
                 continue;
             } // unlabelled pads retain the kit's GM fallback
@@ -1431,5 +1603,7 @@ pub(super) fn rack_pitches(t: &Track) -> RackPitches {
         open_hats,
         classes,
         muted,
+        empty,
+        is_rack,
     }
 }

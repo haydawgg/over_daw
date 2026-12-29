@@ -327,6 +327,15 @@ fn cmd_cases(argv: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn paths_overlap(a: &Path, b: &Path) -> bool {
+    let ca = daw_save::save::canonical_project_path(a);
+    let cb = daw_save::save::canonical_project_path(b);
+    if ca == cb {
+        return true;
+    }
+    daw_core::file_io::paths_refer_to_same_file(a, b).unwrap_or(false)
+}
+
 fn cmd_serve(argv: &[String]) -> Result<(), String> {
     let a = Args::parse(
         argv,
@@ -334,29 +343,66 @@ fn cmd_serve(argv: &[String]) -> Result<(), String> {
         &[],
     )?;
     let path = PathBuf::from(a.get("project").ok_or("serve needs --project FILE")?);
-    let mut lock_name = path.as_os_str().to_owned();
+    let log_path = a.get("log").map(PathBuf::from);
+    let session_path = a.get("session").map(PathBuf::from);
+    for (flag, out) in [("--log", &log_path), ("--session", &session_path)] {
+        if let Some(out) = out
+            && paths_overlap(&path, out)
+        {
+            return Err(format!(
+                "{flag} ({}) must not point to the same file as --project ({})",
+                out.display(),
+                path.display()
+            ));
+        }
+    }
+    if let (Some(log), Some(session)) = (&log_path, &session_path)
+        && paths_overlap(log, session)
+    {
+        return Err("--log and --session must be separate files".into());
+    }
+    let samples = sample_dirs(&a)?;
+    let canonical = daw_save::save::canonical_project_path(&path);
+    let mut lock_name = canonical.as_os_str().to_owned();
     lock_name.push(".serve.lock");
+    let lock_path = PathBuf::from(lock_name);
+    if std::fs::symlink_metadata(&lock_path).is_ok_and(|meta| !meta.is_file()) {
+        return Err("Session lock path is not a regular file".into());
+    }
     let writer = std::fs::OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(false)
-        .open(lock_name)
+        .open(&lock_path)
         .map_err(|e| format!("Cannot open session lock: {e}"))?;
     writer
         .try_lock()
         .map_err(|e| format!("Another session may be editing this project: {e}"))?;
-    let project = open_session(&path, a.get("start"))?;
+    struct ServeLockGuard(std::fs::File);
+    impl Drop for ServeLockGuard {
+        fn drop(&mut self) {
+            let _ = self.0.unlock();
+        }
+    }
+    let _serve_guard = ServeLockGuard(writer);
+    // Take the same lock as native desktop saves before opening the song
+    // and keep it until HeadlessHost records the file it actually loaded.
+    // Otherwise a desktop publication between load and fingerprint can be
+    // mistaken for the starting edit's baseline.
+    let initial_write_guard = daw_save::save::lock_project_write(&canonical)
+        .map_err(|e| format!("Cannot lock project for opening: {e}"))?;
+    let project = open_session(&canonical, a.get("start"))?;
     // Bounces stay in the run folder beside the project, whatever path the
     // model asks for.
-    let bounce_dir = match path.parent() {
+    let bounce_dir = match canonical.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
     };
-    let mut host =
-        HeadlessHost::new(project, Some(path), sample_dirs(&a)?).with_bounce_dir(bounce_dir);
+    let mut host = HeadlessHost::new(project, Some(canonical), samples).with_bounce_dir(bounce_dir);
+    drop(initial_write_guard);
     let outputs = serve::Outputs {
-        log: a.get("log").map(PathBuf::from),
-        session: a.get("session").map(PathBuf::from),
+        log: log_path,
+        session: session_path,
     };
     let stdin = std::io::stdin();
     serve::serve(&mut host, stdin.lock(), std::io::stdout().lock(), &outputs)
@@ -389,17 +435,45 @@ fn open_session(path: &Path, start: Option<&str>) -> Result<Project, String> {
             )),
         };
     }
-    let project = match start.unwrap_or("empty") {
-        "empty" => HeadlessHost::empty_project(),
-        "demo" => Project::demo_4bar(),
-        file => load(Path::new(file), "--start")?,
+    // A new song must not take over an orphaned Creative Journal. The CLI
+    // holds the destination project-write lock through creation, so a
+    // cooperating journal edit cannot appear between this check and save.
+    daw_mcp::journal::refuse_occupied(path)?;
+    let (memory_project, disk_project) = match start.unwrap_or("empty") {
+        "empty" => {
+            let p = HeadlessHost::empty_project();
+            (p.clone(), p)
+        }
+        "demo" => {
+            let p = Project::demo_4bar();
+            (p.clone(), p)
+        }
+        file => {
+            // Save As keeps media attached to the source project, not to an
+            // accidentally same-named file beside the new song. Use the same
+            // path handling as a desktop copy; no external media is moved.
+            let source = Path::new(file);
+            let mut copied = load(source, "--start")?;
+            // Like private-by-default desktop Save As, a newly enabled
+            // variant has an independent empty journal, not the source's
+            // identity. Continuing an existing song returned above instead.
+            if copied.journal_id.is_some() {
+                copied.journal_id =
+                    Some(daw_mcp::generate_session_token().map_err(|e| e.to_string())?);
+            }
+            daw_save::resolve_paths(&mut copied, source);
+            let destination = std::path::absolute(path)
+                .map_err(|e| format!("could not resolve destination {}: {e}", path.display()))?;
+            let saved = daw_save::paths::prepare_for_save(&copied, &destination);
+            (copied, saved)
+        }
     };
     // Claim the name without replacing: a file that appeared since the check
     // above is somebody's song too.
-    project
+    disk_project
         .save_to_file_with_overwrite(path, false)
         .map_err(|e| format!("could not create {}: {e}", path.display()))?;
-    Ok(project)
+    Ok(memory_project)
 }
 
 #[cfg(test)]
@@ -437,6 +511,123 @@ mod tests {
         assert!(Args::parse(&argv(&["--case"]), &["case"], &[]).is_err());
         let zero = Args::parse(&argv(&["--runs", "0"]), &["runs"], &[]).unwrap();
         assert!(zero.number("runs", 1, 1..=100).is_err());
+    }
+
+    #[test]
+    fn serve_copies_relative_media_from_source_folder_not_destination_decoy() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let target = temp.path().join("target");
+        std::fs::create_dir_all(&source).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(source.join("same.wav"), b"source-song").unwrap();
+        std::fs::write(target.join("same.wav"), b"decoy").unwrap();
+        let src = source.join("original.overdaw.json");
+        let dst = target.join("variant.overdaw.json");
+        let mut p = HeadlessHost::empty_project();
+        let tid = p.tracks[0].id;
+        p.add_audio_clip(tid, "Relative", "same.wav", 0, 960)
+            .unwrap();
+        p.save_to_file(&src).unwrap();
+        let original = std::fs::read(&src).unwrap();
+        let copied = open_session(&dst, Some(src.to_str().unwrap())).unwrap();
+        assert_eq!(
+            copied.tracks[0].audio_clips[0].file_path,
+            source.join("same.wav").to_str().unwrap()
+        );
+        let loaded = Project::load_from_file(&dst).unwrap();
+        assert_eq!(
+            loaded.tracks[0].audio_clips[0].file_path,
+            source.join("same.wav").to_str().unwrap()
+        );
+        assert_eq!(std::fs::read(src).unwrap(), original);
+        assert_eq!(std::fs::read(target.join("same.wav")).unwrap(), b"decoy");
+        // In memory the copy keeps its resolved path; on disk a same-directory copy stays portable.
+        let same_folder = source.join("same-folder.overdaw.json");
+        let copied = open_session(
+            &same_folder,
+            Some(source.join("original.overdaw.json").to_str().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(
+            copied.tracks[0].audio_clips[0].file_path,
+            source.join("same.wav").to_str().unwrap()
+        );
+        let reloaded = Project::load_from_file(&same_folder).unwrap();
+        assert_eq!(reloaded.tracks[0].audio_clips[0].file_path, "same.wav");
+    }
+
+    #[test]
+    fn serve_copy_gets_independent_empty_journal_and_continuation_keeps_it() {
+        use daw_mcp::journal::{self, Change};
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("Source.overdaw.json");
+        let dst = dir.path().join("Copy.overdaw.json");
+        let source_id = "0123456789abcdef0123456789abcdef";
+        let mut p = HeadlessHost::empty_project();
+        p.journal_id = Some(source_id.into());
+        p.save_to_file(&src).unwrap();
+        let empty = journal::read(&src, source_id).unwrap();
+        let original =
+            journal::update(&src, &empty, Change::Add("intent", "Original answer"), true).unwrap();
+        let original_song = std::fs::read(&src).unwrap();
+        let copy = open_session(&dst, Some(src.to_str().unwrap())).unwrap();
+        let id = copy
+            .journal_id
+            .as_deref()
+            .expect("copy keeps journal enabled");
+        assert_ne!(id, source_id);
+        assert_eq!(
+            Project::load_from_file(&dst).unwrap().journal_id.as_deref(),
+            Some(id)
+        );
+        let empty = journal::read(&dst, id).unwrap();
+        assert_eq!(empty.revision, 0);
+        assert!(empty.entries.is_empty());
+        let edited = journal::update(
+            &dst,
+            &empty,
+            Change::Add("question", "Only in the copy"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            open_session(&dst, None).unwrap().journal_id.as_deref(),
+            Some(id)
+        );
+        assert_eq!(journal::read(&dst, id).unwrap(), edited);
+        assert_eq!(journal::read(&src, source_id).unwrap(), original);
+        assert_eq!(std::fs::read(&src).unwrap(), original_song);
+    }
+
+    #[test]
+    fn serve_refuses_a_new_song_at_an_orphaned_journal_without_touching_it() {
+        use daw_mcp::journal::{self, Change};
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("Source.overdaw.json");
+        let dst = dir.path().join("Abandoned.overdaw.json");
+        let id = "0123456789abcdef0123456789abcdef";
+        let mut p = HeadlessHost::empty_project();
+        p.journal_id = Some(id.into());
+        p.save_to_file(&src).unwrap();
+        p.save_to_file(&dst).unwrap();
+        let empty = journal::read(&dst, id).unwrap();
+        journal::update(
+            &dst,
+            &empty,
+            Change::Add("locked_part", "Old arrangement"),
+            false,
+        )
+        .unwrap();
+        std::fs::remove_file(&dst).unwrap();
+        let before = std::fs::read(journal::sidecar(&dst)).unwrap();
+        let original = std::fs::read(&src).unwrap();
+        assert!(open_session(&dst, Some(src.to_str().unwrap())).is_err());
+        assert!(!dst.exists());
+        assert!(open_session(&dst, None).is_err());
+        assert!(!dst.exists());
+        assert_eq!(std::fs::read(journal::sidecar(&dst)).unwrap(), before);
+        assert_eq!(std::fs::read(&src).unwrap(), original);
     }
 
     #[test]

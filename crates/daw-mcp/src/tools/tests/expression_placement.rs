@@ -28,6 +28,56 @@ fn request(t: u64, c: u64, edits: Vec<Value>) -> Value {
 }
 
 #[test]
+fn exact_id_bank_edit_preserves_ordered_companion_commands() {
+    let mut h = bare();
+    let t = h.project.add_track("Keys").unwrap();
+    let c = h.project.add_clip(t, "Setup", 0, 3840).unwrap();
+    h.project
+        .add_control_point(t, c, K::ControlChange(0), 0, 0)
+        .unwrap();
+    h.project
+        .add_control_point(t, c, K::ProgramChange, 0, 0)
+        .unwrap();
+    let id = h.project.allocate_id();
+    h.project
+        .clip_mut(t, c)
+        .unwrap()
+        .control_events
+        .push(daw_core::MidiControlPoint {
+            id,
+            kind: K::ControlChange(0),
+            tick: 0,
+            value: 1,
+            channel: None,
+        });
+    let before = text(&h);
+    let preview = call(
+        &mut h,
+        "edit_midi_expression",
+        request(t, c, vec![json!({"op":"update","point_id":id,"value":2})]),
+    )
+    .unwrap();
+    assert_eq!(text(&h), before);
+    apply(&mut h, &preview);
+    assert_eq!(
+        h.project
+            .clip(t, c)
+            .unwrap()
+            .control_events
+            .iter()
+            .map(|p| (p.kind, p.value))
+            .collect::<Vec<_>>(),
+        [
+            (K::ControlChange(0), 0),
+            (K::ProgramChange, 0),
+            (K::ControlChange(0), 2)
+        ]
+    );
+    call(&mut h, "undo", json!({})).unwrap();
+    assert_eq!(text(&h), before);
+}
+
+#[test]
 fn expression_round_trip_has_two_independent_channels_and_the_exact_midi_in_file_order() {
     let mut h = bare();
     let t = h.project.add_track("Viola").unwrap();

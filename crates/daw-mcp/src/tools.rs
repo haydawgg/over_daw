@@ -39,11 +39,15 @@ use crate::plugins::{
 
 mod arrangement;
 pub use arrangement::master_path;
+pub(crate) use arrangement::{
+    fader_may_open_during, master_path_during, pre_fader_master_path_during,
+};
 mod beat_report;
 pub(crate) use beat_report::review::score_cues;
 pub(crate) use beat_report::{WARNING_CODES, for_bounce as beat_report_for_bounce};
 mod clip_placement;
 mod context;
+pub(crate) use context::{RouteSpans, master_route_spans};
 pub mod eval;
 mod expression;
 pub mod headless;
@@ -2382,6 +2386,11 @@ fn action_upsert_drum_pattern(
         .clip(track_id, clip_id)
         .ok_or_else(|| format!("clip {clip_id} not found on track {track_id}"))?;
     let start_tick = clip.start_tick;
+    // A short or non-integer-cycle loop is an arrangement decision, not an
+    // incomplete pattern. Editing a hit must not expand its cropped length.
+    let cycle = clip.loop_cycle_ticks();
+    let keep_cropped_span =
+        existed && clip.looped && (clip.length_ticks < cycle || clip.length_ticks % cycle != 0);
     let modified = !clip.pattern_in_sync() || !clip.trimmed_takes.is_empty();
     if modified && args.get("replace_modified_midi").and_then(Value::as_bool) != Some(true) {
         return Err(
@@ -2568,7 +2577,8 @@ fn action_upsert_drum_pattern(
     if let Some(loop_len) = args.get("clip_length") {
         let len_ticks = parse_duration(loop_len, &meter, start_tick)?;
         project.resize_clip(track_id, clip_id, len_ticks);
-    } else if (changed || modified)
+    } else if !keep_cropped_span
+        && (changed || modified)
         && let Some(clip) = project.clip(track_id, clip_id)
         && clip.looped
         && clip.length_ticks < duration
@@ -3394,6 +3404,16 @@ fn action_quantize_notes(
         .and_then(Value::as_f64)
         .unwrap_or(0.0)
         .clamp(0.0, 1.0) as f32;
+    // Bar and beat quantization must select real meter boundaries, even
+    // when a general-purpose agent supplies a swing preference. Triplets
+    // already have their own subdivisions. Keep the requested swing in the
+    // result, while explicitly reporting when it was not applied.
+    let effective_swing = if matches!(grid, Grid::Musical(d) if matches!(d, GridDivision::Bar | GridDivision::Beat) || d.is_triplet())
+    {
+        0.0
+    } else {
+        swing
+    };
     let note_ids = note_selection(track, clip_id, args)?;
 
     let meter = project.signature_map();
@@ -3414,11 +3434,21 @@ fn action_quantize_notes(
     for (nid, old_start) in &notes_snapshot {
         let abs_tick = clip_start.saturating_add(*old_start);
         let snapped_abs = match grid {
-            Grid::Fixed(step, _) => snap_tick_with_swing(abs_tick, step, swing),
+            Grid::Fixed(step, _) => snap_tick_with_swing(abs_tick, step, effective_swing),
             Grid::Musical(division) => {
-                let step = division.ticks(meter.at(abs_tick));
-                if !division.is_triplet() && swing > 0.0 {
-                    snap_tick_with_swing(abs_tick, step, swing)
+                if effective_swing > 0.0 {
+                    // Like the piano roll, restart the swing pairs at the
+                    // actual bar start. An odd-meter bar or imported partial
+                    // bar must not flip the next bar's downbeat into an offbeat.
+                    let bar = meter.bar_index(abs_tick);
+                    let base = meter.bar_tick(bar);
+                    let step = division.ticks(meter.at(abs_tick));
+                    base.saturating_add(snap_tick_with_swing(
+                        abs_tick - base,
+                        step,
+                        effective_swing,
+                    ))
+                    .min(meter.bar_tick(bar.saturating_add(1)))
                 } else {
                     meter.snap(abs_tick, division)
                 }
@@ -3446,6 +3476,7 @@ fn action_quantize_notes(
         "grid": label,
         "strength": strength,
         "swing": swing,
+        "effective_swing": effective_swing,
         "considered": notes_snapshot.len(),
         "moved": moved,
     }))
@@ -3566,8 +3597,9 @@ fn action_load_drum_rack_pad(
         meta.frame_count = frames as u32;
         apply_pad_meta_overrides(&mut meta, args);
         if let Some(target) = tune_to {
-            let detected = sample_describe::detect_audio_pitch(decoded).ok_or_else(|| {
-                format!("No clear pitch found in {path_str:?}; set pitch_semitones by ear instead")
+            let (start, end) = meta.playback_frame_range(frames);
+            let detected = sample_describe::detect_audio_pitch(decoded, start, end).ok_or_else(|| {
+                format!("No clear pitch found in the selected pad range of {path_str:?}; set pitch_semitones by ear instead")
             })?;
             let shift = sample_describe::tuning_shift(detected, target)?;
             if !(-24.0..=24.0).contains(&shift) {
@@ -3577,7 +3609,7 @@ fn action_load_drum_rack_pad(
             }
             meta.pitch_semitones = ((shift * 100.0).round() / 100.0) as f32;
             tuning = json!({"detected":format_pitch(detected.round().clamp(0.0, 127.0) as u8),
-                "detected_cents":((detected - detected.round()) * 100.0).round(),"target":target,"semitones":meta.pitch_semitones});
+                "detected_cents":((detected - detected.round()) * 100.0).round(),"target":target,"semitones":meta.pitch_semitones,"source_frame_range":[start,end]});
         }
         cfg.state_blob = set_pad_sample_ref(
             &cfg.state_blob,

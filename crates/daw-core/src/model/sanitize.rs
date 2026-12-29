@@ -1168,7 +1168,7 @@ fn repair_control_points(points: &mut Vec<MidiControlPoint>, ids: &mut IdRepaire
         point.value = point.kind.clamp_value(point.value);
         point.channel = point.channel.map(|channel| channel.min(15));
     }
-    points.sort_by_key(|point| (point.tick, point.kind.dispatch_order(), point.channel));
+    points.sort_by_key(|point| point.dispatch_key());
 }
 
 fn repair_notes(visible: &mut [MidiNote], hidden: &mut [MidiNote], ids: &mut IdRepairer) {
@@ -1342,6 +1342,59 @@ fn repair_audio_takes(audio_clip: &mut AudioClip) {
         audio_clip.takes[active]
             .recording_gaps
             .clone_from(&audio_clip.recording_gaps);
+        // Older loop recordings stored file-wide diagnostics only on the
+        // clip, while all passes were offsets into one continuous WAV.
+        // Backfill missing fields from an unambiguous same-file donor.
+        // The current writer also stores these diagnostics on each pass.
+        // Never copy diagnostics from a different recording or overwrite
+        // explicitly nonempty/conflicting metadata.
+        #[derive(Default)]
+        struct Diagnostics {
+            gaps: Option<Vec<(f64, f64)>>,
+            errors: Option<u64>,
+            conflicting_gaps: bool,
+            conflicting_errors: bool,
+        }
+        let mut by_file = std::collections::HashMap::<String, Diagnostics>::new();
+        for take in &audio_clip.takes {
+            let d = by_file.entry(take.file_path.clone()).or_default();
+            if !take.recording_gaps.is_empty() {
+                if let Some(known) = &d.gaps {
+                    d.conflicting_gaps |= known != &take.recording_gaps;
+                } else {
+                    d.gaps = Some(take.recording_gaps.clone());
+                }
+            }
+            if take.recording_errors != 0 {
+                if let Some(known) = d.errors {
+                    d.conflicting_errors |= known != take.recording_errors;
+                } else {
+                    d.errors = Some(take.recording_errors);
+                }
+            }
+        }
+        for take in &mut audio_clip.takes {
+            if let Some(d) = by_file.get(&take.file_path) {
+                if take.recording_gaps.is_empty()
+                    && !d.conflicting_gaps
+                    && let Some(known) = &d.gaps
+                {
+                    take.recording_gaps.clone_from(known);
+                }
+                if take.recording_errors == 0
+                    && !d.conflicting_errors
+                    && let Some(known) = d.errors
+                {
+                    take.recording_errors = known;
+                }
+            }
+        }
+        // An earlier application may already have selected and saved a
+        // pass after losing its metadata; recover that active mirror too.
+        audio_clip
+            .recording_gaps
+            .clone_from(&audio_clip.takes[active].recording_gaps);
+        audio_clip.recording_errors = audio_clip.takes[active].recording_errors;
     }
 }
 

@@ -49,6 +49,18 @@ pub(super) struct Stem {
     frames: usize,
 }
 impl Stem {
+    /// Retain alignment and raw dry measurements; suppress whole listening
+    /// cue blocks that cross or sit outside an open Master gain route.
+    pub(super) fn restrict_to_routes(&mut self, spans: &[(u64, u64)]) {
+        for (i, block) in self.blocks.iter_mut().enumerate() {
+            let from = i * self.block_len;
+            let len = self.block_len.min(self.frames.saturating_sub(from));
+            if !window_inside_route(spans, from, len) {
+                *block = Power::default();
+            }
+        }
+    }
+
     pub(super) fn measure(id: u64, a: &DecodedAudio, frames: usize) -> Self {
         let rate = a.sample_rate;
         let block_len = (rate as usize / 8).max(1);
@@ -270,7 +282,7 @@ pub(super) fn report(
         p.tempo_map().tick_to_seconds(bounds.1) - p.tempo_map().tick_to_seconds(bounds.0);
     json!({"range_ticks":[bounds.0,bounds.1],"cues":cues,"event_coverage_limited":score_partial,
         "audio_coverage":{"eligible_source_tracks":eligible,"measured_stems":stems.len(),"seconds_limit":SECONDS,"truncated":duration>SECONDS as f64,"incomplete_mix":partial},
-        "interpretation":"No audio was sent to a model. Event evidence describes the score; stem measurements describe this render, not subjective quality. Missing cues are not a pass.",
+        "interpretation":"No audio was sent to a model. Event evidence describes the score; isolated dry-stem measurements are not the processed Master mix. The route filter limits cue windows when possible; downstream processing and bounded scans may require conservative evidence. Missing cues are not a pass.",
         "next":["Choose one cue or explicitly keep an intentional choice.","Stage one local edit with batch(dry_run:true); do not edit the source as a listening shortcut.","Prepare audition_preview for the cue, then switch original/proposed at matched level. Reject or discard if the difference is not preferable.","After approval apply_preview, bounce the same range again, and compare. Undo is one step."]})
 }
 

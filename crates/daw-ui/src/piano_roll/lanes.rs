@@ -674,8 +674,7 @@ impl PianoRollView {
                 let inserted = batch.len();
                 if let Some(clip) = project.clip_mut(track_id, clip_id) {
                     clip.control_events.extend(batch);
-                    clip.control_events
-                        .sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
+                    clip.control_events.sort_by_key(|p| p.dispatch_key());
                 }
                 if inserted > 0 || !doomed.is_empty() {
                     out.sequence_dirty = true;

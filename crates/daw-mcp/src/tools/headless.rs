@@ -199,6 +199,10 @@ impl HeadlessHost {
     pub fn save(&mut self) -> std::io::Result<()> {
         match &self.path {
             Some(path) => {
+                // Share the desktop SaveJob's transaction lock. Checking the
+                // old bytes without holding it through replacement and the
+                // new fingerprint would allow two successful, lost edits.
+                let _write_guard = daw_save::save::lock_project_write(path)?;
                 if Some(fingerprint(path)?) != self.persisted {
                     return Err(std::io::Error::other(
                         "Project changed on disk. Refusing to overwrite external edits.",
@@ -322,7 +326,14 @@ impl LiveHostBackend for HeadlessHost {
             TransportCommand::TogglePlay => self.playing = !self.playing,
             TransportCommand::SeekTick(t) => self.playhead_tick = t,
             TransportCommand::SetLoopEnabled(en) => {
-                self.project.transport.loop_region.enabled = en;
+                self.mutate_project(
+                    EditSync::NONE,
+                    "Co-Producer: transport",
+                    Box::new(move |project, _focus| {
+                        project.transport.loop_region.enabled = en;
+                        Ok(Value::Null)
+                    }),
+                )?;
             }
             TransportCommand::SetMetronome { enabled, gain } => {
                 if let Some(e) = enabled {
@@ -374,6 +385,80 @@ impl LiveHostBackend for HeadlessHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_and_headless_saves_serialize_before_check_and_preserve_losing_edit() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Song.overdaw.json");
+        let base = HeadlessHost::empty_project();
+        base.save_to_file(&path).unwrap();
+        let stamp = daw_save::FileStamp::read(&path).unwrap();
+        let mut host = HeadlessHost::new(base.clone(), Some(path.clone()), vec![]);
+        call_tool(&mut host, "create_track", &json!({"name":"Agent edit"})).unwrap();
+        assert!(host.save_pending());
+        let mut desktop = base;
+        desktop.name = "Desktop edit".into();
+        let (entered, entering) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let desktop_job = daw_save::SaveJob::start_with_preparation(
+            desktop,
+            path.clone(),
+            daw_save::Existing::ReplaceKnown(stamp),
+            true,
+            move || {
+                entered.send(()).unwrap();
+                released.recv().unwrap();
+                Ok(|| {})
+            },
+        );
+        entering.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (started, starting) = mpsc::channel();
+        let (done, finished) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            let saved = host.save();
+            done.send((host, saved)).unwrap();
+        });
+        starting.recv_timeout(Duration::from_secs(10)).unwrap();
+        // Always release/join even when the old implementation publishes
+        // prematurely; the assertion must not hang the test's worker.
+        let early = finished.recv_timeout(Duration::from_millis(200));
+        release.send(()).unwrap();
+        let desktop_outcome = desktop_job.finish();
+        let was_early = early.is_ok();
+        let (mut host, saved) =
+            early.unwrap_or_else(|_| finished.recv_timeout(Duration::from_secs(10)).unwrap());
+        worker.join().unwrap();
+        assert!(
+            !was_early,
+            "headless save completed while desktop transaction was in progress"
+        );
+        assert!(desktop_outcome.result.is_ok());
+        assert!(
+            saved.is_err(),
+            "stale session must refuse the desktop's version"
+        );
+        assert!(host.save_pending());
+        assert_eq!(Project::load_from_file(&path).unwrap().name, "Desktop edit");
+        let recovery = host.finish_save().unwrap_err();
+        assert!(recovery.to_string().contains("recovered to"));
+        let recovered = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|x| x.path())
+            .find(|x| {
+                x.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains(".recovery-")
+            })
+            .unwrap();
+        let recovered = Project::load_from_file(&recovered).unwrap();
+        assert!(recovered.tracks.iter().any(|t| t.name == "Agent edit"));
+        assert_eq!(Project::load_from_file(&path).unwrap().name, "Desktop edit");
+    }
 
     fn host_in(dir: &Path) -> HeadlessHost {
         let mut h = HeadlessHost::new(HeadlessHost::empty_project(), None, Vec::new())

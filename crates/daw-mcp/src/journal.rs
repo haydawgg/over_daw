@@ -244,53 +244,63 @@ pub fn update(
     change: Change<'_>,
     desktop: bool,
 ) -> Result<Journal, String> {
+    // Take the project transaction lock first, in the same order as a
+    // Save As that prepares a companion journal. Without it, a journal-free
+    // save could check an empty destination, then orphan a newly written
+    // suggestion by replacing the song. Do not wait on the desktop UI or
+    // an MCP request; the caller can re-read and retry once the save finishes.
+    let _project_guard = daw_save::save::try_lock_project_write(project)
+        .map_err(|e| format!("Project is saving or unavailable. Retry after it finishes: {e}"))?;
     let file = writer_lock(project)?;
-    let result = (|| {
-        let mut j = read(project, &expected.project_id)?;
-        if &j != expected {
-            return Err("Journal changed. Refresh before editing.".into());
+    struct JournalLockGuard(std::fs::File);
+    impl Drop for JournalLockGuard {
+        fn drop(&mut self) {
+            let _ = self.0.unlock();
         }
-        j.revision = j
-            .revision
-            .checked_add(1)
-            .ok_or("Journal revision exhausted")?;
-        match change {
-            Change::Add(category, text) => j.entries.push(Entry {
-                id: j.revision,
-                category: category.into(),
-                text: text.into(),
-                approved: desktop,
-            }),
-            Change::Edit(id, _) | Change::Approve(id) | Change::Remove(id) => {
-                let entry = j
-                    .entries
-                    .iter_mut()
-                    .find(|e| e.id == id)
-                    .ok_or("Unknown entry")?;
-                if !desktop && (entry.approved || matches!(change, Change::Approve(_))) {
-                    return Err("Only the user can change approved decisions on desktop".into());
-                }
-                match change {
-                    Change::Edit(_, text) => entry.text = text.into(),
-                    Change::Approve(_) => entry.approved = true,
-                    Change::Remove(_) => j.entries.retain(|e| e.id != id),
-                    _ => unreachable!(),
-                }
+    }
+    let _journal_guard = JournalLockGuard(file);
+    let mut j = read(project, &expected.project_id)?;
+    if &j != expected {
+        return Err("Journal changed. Refresh before editing.".into());
+    }
+    j.revision = j
+        .revision
+        .checked_add(1)
+        .ok_or("Journal revision exhausted")?;
+    match change {
+        Change::Add(category, text) => j.entries.push(Entry {
+            id: j.revision,
+            category: category.into(),
+            text: text.into(),
+            approved: desktop,
+        }),
+        Change::Edit(id, _) | Change::Approve(id) | Change::Remove(id) => {
+            let entry = j
+                .entries
+                .iter_mut()
+                .find(|e| e.id == id)
+                .ok_or("Unknown entry")?;
+            if !desktop && (entry.approved || matches!(change, Change::Approve(_))) {
+                return Err("Only the user can change approved decisions on desktop".into());
+            }
+            match change {
+                Change::Edit(_, text) => entry.text = text.into(),
+                Change::Approve(_) => entry.approved = true,
+                Change::Remove(_) => j.entries.retain(|e| e.id != id),
+                _ => unreachable!(),
             }
         }
-        validate(&j, &expected.project_id)?;
-        let bytes = serde_json::to_vec_pretty(&j).map_err(|e| e.to_string())?;
-        if bytes.len() as u64 > LIMIT {
-            return Err("Journal would exceed 64 KiB".into());
-        }
-        // Replace the sidecar if one exists (a portable copy can carry an
-        // empty revision-0 journal); create it without clobbering otherwise.
-        let exists = sidecar(project).symlink_metadata().is_ok();
-        write_atomically(&sidecar(project), &bytes, exists).map_err(|e| e.to_string())?;
-        Ok(j)
-    })();
-    let _ = file.unlock();
-    result
+    }
+    validate(&j, &expected.project_id)?;
+    let bytes = serde_json::to_vec_pretty(&j).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > LIMIT {
+        return Err("Journal would exceed 64 KiB".into());
+    }
+    // Replace the sidecar if one exists (a portable copy can carry an
+    // empty revision-0 journal); create it without clobbering otherwise.
+    let exists = sidecar(project).symlink_metadata().is_ok();
+    write_atomically(&sidecar(project), &bytes, exists).map_err(|e| e.to_string())?;
+    Ok(j)
 }
 
 /// The identity a readable journal next to `project` already belongs to,
@@ -451,6 +461,57 @@ mod recovery_tests {
         .save_to_file(&p)
         .unwrap();
         (temp, p)
+    }
+
+    #[test]
+    fn journal_update_cannot_orphan_a_suggestion_during_journal_free_save_as() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let (_dir, target) = song(Some(ID));
+        let empty = read(&target, ID).unwrap();
+        assert!(!sidecar(&target).exists());
+        let replacement = daw_core::Project {
+            name: "Different song".into(),
+            ..Default::default()
+        };
+        let (checked, checking) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let dst = target.clone();
+        let job = daw_save::SaveJob::start_with_preparation(
+            replacement,
+            target.clone(),
+            daw_save::Existing::Replace,
+            true,
+            move || {
+                // This is the desktop Save As branch for a journal-free
+                // project: check that the destination has no journal.
+                refuse_occupied(&dst).map_err(std::io::Error::other)?;
+                checked.send(()).unwrap();
+                released.recv().unwrap();
+                Ok(|| {})
+            },
+        );
+        checking.recv_timeout(Duration::from_secs(10)).unwrap();
+        let update_result = update(
+            &target,
+            &empty,
+            Change::Add("direction", "Keep this reply"),
+            false,
+        );
+        // Always release/join the writer before asserting the expected result.
+        release.send(()).unwrap();
+        let saved = job.finish();
+        assert!(saved.result.is_ok());
+        assert!(
+            update_result.is_err(),
+            "a stale journal write falsely succeeded: {update_result:?}"
+        );
+        assert!(!sidecar(&target).exists());
+        assert_eq!(
+            daw_core::Project::load_from_file(&target).unwrap().name,
+            "Different song"
+        );
+        assert!(read(&target, ID).is_err());
     }
 
     #[test]

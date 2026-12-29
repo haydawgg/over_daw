@@ -55,17 +55,89 @@ impl FileStamp {
     /// not count as a change, and neither does a file that is gone.
     #[must_use]
     pub fn still_matches(&self, path: &Path) -> bool {
-        let Ok(metadata) = std::fs::metadata(path) else {
+        // Equal size and timestamp are not proof of equal contents: a
+        // sync client can preserve both and coarse filesystems can give
+        // two successive saves the same timestamp. Compare the bytes'
+        // stamp while the cooperating writer lock is held.
+        if std::fs::metadata(path).is_err() {
             return !path.exists();
-        };
-        if metadata.len() == self.len
-            && self.modified.is_some()
-            && self.modified == file_modified_nanos(path)
-        {
-            return true;
         }
         Self::read(path).is_some_and(|now| (now.len, now.contents) == (self.len, self.contents))
     }
+}
+
+/// A scoped cooperating write transaction. Explicitly unlock even on early
+/// return or unwind: merely closing one Unix descriptor can leave its flock
+/// held by a retained duplicate (for example a concurrent fork before exec).
+#[derive(Debug)]
+pub struct ProjectWriteGuard(std::fs::File);
+
+impl Drop for ProjectWriteGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Lock all cooperating OverDAW writers for this destination through the
+/// conflict check, companion preparation, atomic publication and new stamp.
+/// Lock a stable sidecar, not the song inode that atomic replacement changes.
+/// Its empty file is intentionally retained; unlinking it could let two
+/// processes lock different inodes. The OS releases the lock on close/crash.
+/// External applications that do not take this lock are not serialized.
+pub fn lock_project_write(path: &Path) -> std::io::Result<ProjectWriteGuard> {
+    let file = project_write_lock_file(path)?;
+    file.lock()?;
+    Ok(ProjectWriteGuard(file))
+}
+
+/// Same cooperating write lock, without waiting on an in-flight save. Use
+/// for UI/MCP journal editing: the musician can retry after Save As finishes.
+pub fn try_lock_project_write(path: &Path) -> std::io::Result<ProjectWriteGuard> {
+    let file = project_write_lock_file(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(ProjectWriteGuard(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "project write lock is held by another transaction",
+        )),
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
+/// Resolve symlinks on an existing project file (or its parent directory for
+/// a new file) so cooperating lock sidecars identify the same target song.
+#[must_use]
+pub fn canonical_project_path(path: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(real_dir) = std::fs::canonicalize(dir) {
+            return real_dir.join(name);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn project_write_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    let canonical = canonical_project_path(path);
+    let mut lock_name = canonical.as_os_str().to_owned();
+    lock_name.push(".write.lock");
+    let lock_path = PathBuf::from(lock_name);
+    if std::fs::symlink_metadata(&lock_path).is_ok_and(|meta| !meta.is_file()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "project write lock path is not a regular file",
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    opts.open(&lock_path)
 }
 
 /// What a save does with a file that is already at the destination.
@@ -245,6 +317,10 @@ impl SaveJob {
         let checked = project.clone();
         let destination = path.clone();
         let write = move || {
+            check_destination(&checked, &destination, None)?;
+            let _write_guard = lock_project_write(&destination)?;
+            // A cooperating writer may have changed the destination while
+            // we waited. Validate again before any companion or song write.
             check_destination(&checked, &destination, None)?;
             let commit_companions = prepare()?;
             let written = write_project(&saved, &destination, existing)?;

@@ -392,6 +392,20 @@ fn exports_protect_project_relative_sampler_media_and_its_aliases() {
         validate_export_destination(&project, relative, None),
         Err(ExportError::ProtectedDestination)
     ));
+    // Moving a Windows-authored sampler project must not make its actual
+    // recording (or another link to it) available as an export destination.
+    let legacy = crate::sample_refs::SampleRef::whole(r"Samples\kick.wav");
+    project.tracks[0]
+        .clap_instrument
+        .as_mut()
+        .unwrap()
+        .state_blob = crate::sample_refs::pack_sampler_ref_state(&[], &legacy, None).into();
+    for destination in [&source, &alias] {
+        assert!(matches!(
+            validate_export_destination(&project, destination, Some(&project_path)),
+            Err(ExportError::ProtectedDestination)
+        ));
+    }
 }
 
 #[test]
@@ -528,6 +542,162 @@ fn masked_missing_clip_only_blocks_export_when_a_send_reaches_master() {
     let ret = p.add_return_track("Wet").unwrap();
     assert!(p.set_send_level(t, ret, 0.5));
     assert_eq!(cache.build_export_schedule(&p, 0, 960).1.len(), 1);
+}
+
+#[test]
+fn reversing_pedal_at_clip_end_does_not_hold_the_next_clip_notes() {
+    use daw_core::MidiControlKind as K;
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = Project::default();
+    p.tracks.clear();
+    p.transport.bpm = 120.;
+    let t = p.add_track("Keys").unwrap();
+    let a = p.add_clip(t, "Opening", 0, 3840).unwrap();
+    let b = p.add_clip(t, "Answer", 3840, 3840).unwrap();
+    for (tick, pitch, dur) in [
+        (0, 60, 960),
+        (1120, 67, 800),
+        (1920, 64, 750),
+        (3000, 69, 840),
+    ] {
+        p.add_note(t, a, pitch, 100, tick, dur).unwrap();
+    }
+    for tick in [140, 1090, 2130, 3160] {
+        p.add_note(t, b, 72, 90, tick, 315).unwrap();
+    }
+    p.add_control_point(t, a, K::ControlChange(64), 0, 127)
+        .unwrap();
+    p.add_control_point(t, a, K::ControlChange(64), 1920, 0)
+        .unwrap();
+    let mut reference = p.clone();
+    for n in &mut reference.clip_mut(t, a).unwrap().notes {
+        n.start_tick = 3840 - n.end_tick();
+    }
+    reference.clip_mut(t, a).unwrap().control_events.clear();
+    for (tick, value) in [(0, 0), (1920, 127), (3839, 0)] {
+        reference
+            .add_control_point(t, a, K::ControlChange(64), tick, value)
+            .unwrap();
+    }
+    p.reverse_notes(t, a, &[]);
+    let render = |q: &Project, name: &str| {
+        let path = dir.path().join(name);
+        let cfg = ExportConfig {
+            sample_rate: 48000,
+            format: WavFormat::Pcm16,
+            tail_secs: 0.,
+            dither: false,
+            ..ExportConfig::default()
+        };
+        export_project_to_wav(q, &path, cfg).unwrap();
+        std::fs::read(path).unwrap()
+    };
+    assert!(
+        render(&p, "reverse.wav") == render(&reference, "reference.wav"),
+        "reversing the opening leaked sustain into its independent answer"
+    );
+}
+
+#[test]
+fn trimming_silent_gm_setup_keeps_both_audible_banks_sample_exact() {
+    use daw_core::{ClapPluginConfig, MidiControlKind as K};
+    let dir = tempfile::tempdir().unwrap();
+    let sf = dir.path().join("two-banks.sf2");
+    std::fs::write(&sf, include_bytes!("../../tests/fixtures/two-banks.sf2")).unwrap();
+    let mut p = Project::default();
+    p.tracks.clear();
+    p.transport.bpm = 120.;
+    let t = p.add_track("Keys").unwrap();
+    let c = p.add_clip(t, "Banked", 0, 1600).unwrap();
+    p.track_mut(t).unwrap().clap_instrument = Some(ClapPluginConfig {
+        bundle_path: daw_core::BUILTIN_CLAP_BUNDLE.into(),
+        plugin_id: daw_plugins::GM_PLAYER_ID.into(),
+        plugin_name: "GM Player".into(),
+        state_blob: daw_plugins::pack_gm_state(&sf.to_string_lossy(), 0, false, 0, 0., 0., 0.)
+            .into(),
+        ..Default::default()
+    });
+    for (tick, kind, value, channel) in [
+        (0, K::ControlChange(0), 0, Some(0)),
+        (0, K::ProgramChange, 0, Some(0)),
+        (96, K::ControlChange(0), 1, None),
+        (960, K::ProgramChange, 0, Some(0)),
+    ] {
+        p.add_control_point_with_channel(t, c, kind, tick, value, channel)
+            .unwrap();
+    }
+    for tick in [480, 1100] {
+        p.add_note(t, c, 60, 100, tick, 240).unwrap();
+    }
+    let render = |p: &Project, name: &str| {
+        let path = dir.path().join(name);
+        let cfg = ExportConfig {
+            sample_rate: 48000,
+            format: WavFormat::Pcm16,
+            tail_secs: 0.,
+            dither: false,
+            ..ExportConfig::default()
+        };
+        let summary = export_project_to_wav(p, &path, cfg).unwrap();
+        assert!(summary.peak_amplitude > 0.001);
+        std::fs::read(path).unwrap()
+    };
+    let before = render(&p, "before.wav");
+    assert!(p.trim_clip_left(t, c, 400));
+    let after = render(&p, "trimmed.wav");
+    assert!(
+        before == after,
+        "trimming the silent setup changed the sounding patch"
+    );
+}
+
+#[test]
+fn vca_muted_missing_media_does_not_block_master_or_return_bounce() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = Project::demo_4bar();
+    let t = p.add_track("Parked source").unwrap();
+    let vca = p.add_vca_track("Parked VCA").unwrap();
+    let ret = p.add_return_track("Wet bus").unwrap();
+    p.add_audio_clip(
+        t,
+        "Absent",
+        dir.path().join("absent.wav").to_string_lossy(),
+        0,
+        960,
+    )
+    .unwrap();
+    assert!(p.set_track_vca(t, Some(vca)));
+    assert!(p.set_send_level(t, ret, 0.5));
+    p.track_mut(t).unwrap().sends[0].pre_fader = true;
+    p.track_mut(vca).unwrap().muted = true;
+    let cfg = ExportConfig {
+        sample_rate: 8000,
+        tail_secs: 0.,
+        ..ExportConfig::default()
+    };
+    let mix = dir.path().join("mix.wav");
+    let wet = dir.path().join("wet.wav");
+    export_project_to_wav(&p, &mix, cfg).expect("VCA mute gates dry and pre-fader sends");
+    export_tracks_to_wav(&p, &wet, cfg, ExportOptions::default(), &[ret])
+        .expect("muted feeder is not necessary for a return stem");
+    let direct = dir.path().join("direct.wav");
+    p.track_mut(vca).unwrap().muted = false;
+    p.track_mut(t).unwrap().muted = true;
+    export_project_to_wav(&p, &direct, cfg).unwrap();
+    assert_eq!(std::fs::read(&mix).unwrap(), std::fs::read(direct).unwrap());
+    p.track_mut(t).unwrap().muted = false;
+    let rejected = dir.path().join("rejected.wav");
+    assert!(matches!(
+        export_project_to_wav(&p, &rejected, cfg),
+        Err(ExportError::MissingMedia(_))
+    ));
+    assert!(!rejected.exists());
+    // A VCA set to zero is NOT a mute: pre-fader sends remain audible.
+    p.track_mut(vca).unwrap().volume = 0.;
+    assert!(matches!(
+        export_project_to_wav(&p, &rejected, cfg),
+        Err(ExportError::MissingMedia(_))
+    ));
 }
 
 #[test]
@@ -987,11 +1157,10 @@ fn master_limiter_bounds_full_mix_peak_and_stems_bypass_it() {
     let _ = std::fs::remove_file(&stem_path);
 }
 
-#[test]
-fn hardware_direct_tracks_are_excluded_from_main_mix_but_render_as_tracks() {
+fn check_hardware_direct_export(pair: u8) {
     let mut project = Project::demo_4bar();
     let track = project.tracks[0].id;
-    assert!(project.set_hardware_output(track, Some(1)));
+    assert!(project.set_hardware_output(track, Some(pair)));
     project.transport.loop_region =
         daw_core::LoopRegion::bars(0, 1, project.transport.time_signature, true);
     let config = ExportConfig {
@@ -1026,6 +1195,39 @@ fn hardware_direct_tracks_are_excluded_from_main_mix_but_render_as_tracks() {
         stem.peak_amplitude
     );
     let _ = std::fs::remove_file(&track_path);
+
+    // The monitor track remains a valid source for its return. Keep the
+    // send but ensure the chosen hardware pair cannot add a second dry copy.
+    let ret = project.add_return_track("Reflection").unwrap();
+    assert!(project.set_send_level(track, ret, 0.5));
+    let wet_path = temp_wav_path("hardware_return");
+    let wet = export_project_to_wav_with_options(&project, &wet_path, config, options).unwrap();
+    assert!(wet.peak_amplitude > 0.001);
+    if pair != 1 {
+        assert!(project.set_hardware_output(track, Some(1)));
+    }
+    let control_path = temp_wav_path("hardware_return_control");
+    export_project_to_wav_with_options(&project, &control_path, config, options).unwrap();
+    let samples = |path: &Path| {
+        hound::WavReader::open(path)
+            .unwrap()
+            .samples::<f32>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(samples(&wet_path), samples(&control_path));
+    let _ = std::fs::remove_file(&wet_path);
+    let _ = std::fs::remove_file(&control_path);
+}
+
+#[test]
+fn hardware_direct_tracks_are_excluded_from_main_mix_but_render_as_tracks() {
+    check_hardware_direct_export(1);
+}
+
+#[test]
+fn first_hardware_pair_is_monitor_only_in_master_export() {
+    check_hardware_direct_export(0);
 }
 
 #[test]

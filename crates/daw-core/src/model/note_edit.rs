@@ -2,19 +2,21 @@
 
 use super::*;
 
-fn move_with_pressure(clip: &mut Clip, id: u64, start: u64, pitch: u8) {
+fn move_with_pressure(clip: &mut Clip, id: u64, start: u64, pitch: u8, track_channel: u8) {
     let Some(index) = clip.notes.iter().position(|n| n.id == id) else {
         return;
     };
     let original = clip.notes[index];
+    let effective_channel = original.channel.unwrap_or(track_channel);
     for p in &mut clip.control_events {
-        if p.kind != MidiControlKind::PolyPressure(original.pitch) || p.channel != original.channel
+        if p.kind != MidiControlKind::PolyPressure(original.pitch)
+            || p.channel.unwrap_or(track_channel) != effective_channel
         {
             continue;
         }
         let owns = |n: &MidiNote| {
             n.pitch == original.pitch
-                && n.channel == original.channel
+                && n.channel.unwrap_or(track_channel) == effective_channel
                 && p.tick >= n.start_tick
                 && p.tick - n.start_tick < n.duration_ticks
         };
@@ -23,11 +25,27 @@ fn move_with_pressure(clip: &mut Clip, id: u64, start: u64, pitch: u8) {
             p.kind = MidiControlKind::PolyPressure(pitch);
         }
     }
-    clip.control_events
-        .sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
+    clip.control_events.sort_by_key(|p| p.dispatch_key());
     let n = &mut clip.notes[index];
     n.start_tick = start;
     n.pitch = pitch;
+}
+
+/// Whether an implicit timing correction keeps all currently audible note
+/// gates and does not reveal previously hidden attacks in a cropped repeat.
+fn quantize_preserves_occurrences(note: &MidiNote, target: u64, end: u64, tail: u64) -> bool {
+    if note.start_tick == target || note.start_tick >= end || target >= end {
+        return false;
+    }
+    if tail > 0 && tail < end && note.start_tick >= tail && target < tail {
+        return false;
+    }
+    [end, tail].into_iter().all(|boundary| {
+        let audible = boundary
+            .saturating_sub(note.start_tick)
+            .min(note.duration_ticks.max(1));
+        boundary.saturating_sub(target) >= audible
+    })
 }
 
 impl Project {
@@ -203,6 +221,9 @@ impl Project {
             return Ok(0);
         }
         let meter = self.signature_map();
+        let Some(track_channel) = self.track(track_id).map(|t| t.midi_output_channel) else {
+            return Ok(0);
+        };
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
             return Ok(0);
         };
@@ -269,7 +290,9 @@ impl Project {
             note.start_tick = position(note.start_tick);
             note.duration_ticks = scale(note.duration_ticks, num, den).max(1);
         }
-        control_time::scale(clip, &moved, anchor, |offset| scale(offset, num, den));
+        control_time::scale(clip, &moved, anchor, track_channel, |offset| {
+            scale(offset, num, den)
+        });
         if !clip.looped
             && let Some(max_end) = targeted
                 .iter()
@@ -292,6 +315,9 @@ impl Project {
     /// included when every note is targeted. Returns notes moved.
     pub fn reverse_notes(&mut self, track_id: u64, clip_id: u64, note_ids: &[u64]) -> usize {
         let mut next_id = self.next_id;
+        let Some(track_channel) = self.track(track_id).map(|t| t.midi_output_channel) else {
+            return 0;
+        };
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
             return 0;
         };
@@ -307,11 +333,17 @@ impl Project {
             let note = &mut clip.notes[idx];
             note.start_tick = span_start + (span_end - note.end_tick());
         }
-        control_time::reverse(clip, &moved, span_start..span_end, &mut || {
-            let id = next_id.max(1);
-            next_id = id.saturating_add(1);
-            id
-        });
+        control_time::reverse(
+            clip,
+            &moved,
+            span_start..span_end,
+            track_channel,
+            &mut || {
+                let id = next_id.max(1);
+                next_id = id.saturating_add(1);
+                id
+            },
+        );
         self.next_id = next_id;
         targeted.len()
     }
@@ -319,7 +351,11 @@ impl Project {
     /// Mirror targeted pitches about the selection's midpoint pitch.
     /// Returns notes inverted.
     pub fn invert_notes(&mut self, track_id: u64, clip_id: u64, note_ids: &[u64]) -> usize {
-        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+        let Some(track) = self.track_mut(track_id).filter(|t| !t.is_frozen()) else {
+            return 0;
+        };
+        let channel = track.midi_output_channel;
+        let Some(clip) = track.clips.iter_mut().find(|c| c.id == clip_id) else {
             return 0;
         };
         let targeted = Self::targeted_indices(clip, note_ids);
@@ -329,10 +365,13 @@ impl Project {
         ) else {
             return 0;
         };
-        for &idx in &targeted {
-            let note = &mut clip.notes[idx];
-            note.pitch =
-                (i16::from(lo) + i16::from(hi) - i16::from(note.pitch)).clamp(0, 127) as u8;
+        let mirror = |key: u8| (i16::from(lo) + i16::from(hi) - i16::from(key)) as u8;
+        // Remap key pressure against the original voicing, before any notes swap keys.
+        if lo != hi {
+            pitch_inversion::remap_pressure(clip, &targeted, channel, mirror);
+            for &idx in &targeted {
+                clip.notes[idx].pitch = mirror(clip.notes[idx].pitch);
+            }
         }
         targeted.len()
     }
@@ -403,6 +442,9 @@ impl Project {
         pitch: u8,
     ) -> bool {
         let pitch = pitch.min(127);
+        let Some(track_channel) = self.track(track_id).map(|t| t.midi_output_channel) else {
+            return false;
+        };
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
             return false;
         };
@@ -412,7 +454,7 @@ impl Project {
         if note.start_tick == start_tick && note.pitch == pitch {
             return false;
         }
-        move_with_pressure(clip, note_id, start_tick, pitch);
+        move_with_pressure(clip, note_id, start_tick, pitch, track_channel);
         true
     }
 
@@ -425,6 +467,9 @@ impl Project {
         note_id: u64,
         target: u64,
     ) -> bool {
+        let Some(track_channel) = self.track(track_id).map(|t| t.midi_output_channel) else {
+            return false;
+        };
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
             return false;
         };
@@ -437,23 +482,59 @@ impl Project {
         let Some(note) = clip.notes.iter_mut().find(|n| n.id == note_id) else {
             return false;
         };
-        if note.start_tick == target || note.start_tick >= end || target >= end {
+        if !quantize_preserves_occurrences(note, target, end, tail) {
             return false;
-        };
-        if tail > 0 && tail < end && note.start_tick >= tail && target < tail {
-            return false;
-        }
-        for boundary in [end, tail] {
-            let audible = boundary
-                .saturating_sub(note.start_tick)
-                .min(note.duration_ticks.max(1));
-            if boundary.saturating_sub(target) < audible {
-                return false;
-            }
         }
         let pitch = note.pitch;
-        move_with_pressure(clip, note_id, target, pitch);
+        move_with_pressure(clip, note_id, target, pitch, track_channel);
         true
+    }
+
+    /// Apply a set of implicit timing corrections, each note ID at most once,
+    /// with the same gate protection and key-pressure ownership as a single
+    /// quantize operation. Plain MIDI clips take a single linear pass rather
+    /// than repeatedly searching the entire note list.
+    pub fn quantize_notes_to(
+        &mut self,
+        track_id: u64,
+        clip_id: u64,
+        targets: &[(u64, u64)],
+    ) -> usize {
+        if targets.is_empty() {
+            return 0;
+        }
+        let Some(track_channel) = self.track(track_id).map(|t| t.midi_output_channel) else {
+            return 0;
+        };
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return 0;
+        };
+        let end = clip.editable_midi_ticks();
+        let tail = if clip.looped {
+            clip.length_ticks % clip.loop_cycle_ticks()
+        } else {
+            0
+        };
+        let targets: std::collections::HashMap<_, _> = targets.iter().copied().collect();
+        let has_pressure = clip
+            .control_events
+            .iter()
+            .any(|point| matches!(point.kind, MidiControlKind::PolyPressure(_)));
+        let mut accepted = Vec::new();
+        for (index, note) in clip.notes.iter().enumerate() {
+            if let Some(&target) = targets.get(&note.id)
+                && quantize_preserves_occurrences(note, target, end, tail)
+            {
+                accepted.push((index, target));
+            }
+        }
+        if has_pressure && !accepted.is_empty() {
+            control_time::move_quantized_pressure(clip, &accepted, track_channel);
+        }
+        for &(index, target) in &accepted {
+            clip.notes[index].start_tick = target;
+        }
+        accepted.len()
     }
 
     /// Resizes a note's `duration_ticks` (clamped `>= 1`). Returns `true` if changed.
@@ -553,8 +634,12 @@ impl Project {
                 .iter_mut()
                 .find(|p| p.kind == kind && p.tick == tick && p.channel == channel)
             {
-                point.value = value;
-                return Some(point.id);
+                let id = point.id;
+                if point.value != value {
+                    point.value = value;
+                    clip.trim_chase_ids.retain(|&chased| chased != id);
+                }
+                return Some(id);
             }
         }
         let id = self.allocate_id();
@@ -566,14 +651,14 @@ impl Project {
             value,
             channel,
         });
-        clip.control_events
-            .sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
+        clip.control_events.sort_by_key(|p| p.dispatch_key());
         Some(id)
     }
 
     /// Moves a controller point to `(tick, value)`. If another point of the same
     /// kind and channel occupies `tick`, that point is replaced (the moved point keeps
-    /// its ID). Returns `true` if changed.
+    /// its ID). A value-only edit of an ordered bank message preserves its companions.
+    /// Returns `true` if changed.
     pub fn move_control_point(
         &mut self,
         track_id: u64,
@@ -594,9 +679,14 @@ impl Project {
         if clip.control_events[index].tick == tick && clip.control_events[index].value == value {
             return false;
         }
-        if let Some(other) = clip.control_events.iter().position(|p| {
-            p.id != point_id && p.kind == kind && p.tick == tick && p.channel == channel
-        }) {
+        // Exact value edits to an ordered bank message must not erase its
+        // same-tick companion. A genuine reposition keeps the old collision
+        // policy; the MCP rejects an ambiguous move before reaching here.
+        if !(kind.is_bank_program() && clip.control_events[index].tick == tick)
+            && let Some(other) = clip.control_events.iter().position(|p| {
+                p.id != point_id && p.kind == kind && p.tick == tick && p.channel == channel
+            })
+        {
             clip.control_events.remove(other);
         }
         let index = clip
@@ -606,8 +696,8 @@ impl Project {
             .unwrap_or(0);
         clip.control_events[index].tick = tick;
         clip.control_events[index].value = value;
-        clip.control_events
-            .sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
+        clip.trim_chase_ids.retain(|&chased| chased != point_id);
+        clip.control_events.sort_by_key(|p| p.dispatch_key());
         true
     }
 
@@ -667,41 +757,25 @@ impl Project {
         if semitones == 0 || note_ids.is_empty() {
             return false;
         }
-        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+        let Some(track) = self.track_mut(track_id).filter(|t| !t.is_frozen()) else {
             return false;
         };
-        let shift = i16::from(semitones);
+        let channel = track.midi_output_channel;
+        let Some(clip) = track.clips.iter_mut().find(|c| c.id == clip_id) else {
+            return false;
+        };
+        let selected = Self::targeted_indices(clip, note_ids);
+        let transpose = |key: u8| (i16::from(key) + i16::from(semitones)).clamp(0, 127) as u8;
+        // Like inversion, this is a simultaneous voicing change. Resolve
+        // the effective channel and protect both the stationary source key
+        // and an occupied destination key before moving any notes.
+        pitch_inversion::remap_pressure(clip, &selected, channel, transpose);
         let mut changed = false;
-        // Poly pressure inside a moved note's span (same key and channel)
-        // follows that note; pressure belonging to unselected notes stays.
-        let moved: Vec<MidiNote> = clip
-            .notes
-            .iter()
-            .filter(|note| note_ids.contains(&note.id))
-            .copied()
-            .collect();
-        for point in &mut clip.control_events {
-            if let MidiControlKind::PolyPressure(pitch) = point.kind
-                && let Some(note) = moved.iter().find(|note| {
-                    note.pitch == pitch
-                        && note.channel == point.channel
-                        && (note.start_tick..note.end_tick().max(note.start_tick + 1))
-                            .contains(&point.tick)
-                })
-            {
-                let next_pitch = (i16::from(note.pitch) + shift).clamp(0, 127) as u8;
-                point.kind = MidiControlKind::PolyPressure(next_pitch);
-            }
-        }
-        for note in &mut clip.notes {
-            if !note_ids.contains(&note.id) {
-                continue;
-            }
-            let next_pitch = (i16::from(note.pitch) + shift).clamp(0, 127) as u8;
-            if next_pitch != note.pitch {
-                note.pitch = next_pitch;
-                changed = true;
-            }
+        for i in selected {
+            let note = &mut clip.notes[i];
+            let next = transpose(note.pitch);
+            changed |= next != note.pitch;
+            note.pitch = next;
         }
         changed
     }
@@ -867,6 +941,12 @@ impl Project {
                 // clamped or altered by humanize.
                 continue;
             }
+            // Stored durations can run past the arrangement boundary. Keep
+            // the portion of a final pickup that was actually audible.
+            let last_keeping_gate = |end: u64| {
+                let audible = note.duration_ticks.max(1).min(end - note.start_tick);
+                end - audible
+            };
             let mut first_start = 0u64;
             let mut last_start = if clip.looped {
                 let remaining = source_end - note.start_tick;
@@ -881,18 +961,13 @@ impl Project {
                     source_end.saturating_sub(timing_ticks).max(note.start_tick)
                 }
             } else {
-                source_end.saturating_sub(1)
+                last_keeping_gate(source_end)
             };
             if tail > 0 && tail < source_end {
                 if note.start_tick < tail {
-                    // Keep hits audible in the cropped last repeat from dropping out.
-                    let remaining = tail - note.start_tick;
-                    let tail_cap = if note.duration_ticks.max(1) < remaining {
-                        tail - note.duration_ticks.max(1)
-                    } else {
-                        tail.saturating_sub(1)
-                    };
-                    last_start = last_start.min(tail_cap);
+                    // Merely retaining the attack can leave just a one-tick
+                    // click. Preserve the audible gate of the cropped copy.
+                    last_start = last_start.min(last_keeping_gate(tail));
                 } else {
                     // Keep hits after the cropped repeat from sneaking into it.
                     first_start = tail;

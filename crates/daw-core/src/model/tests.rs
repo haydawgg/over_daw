@@ -1,6 +1,84 @@
 use super::*;
 
 #[test]
+fn exact_bank_value_edit_keeps_other_same_tick_commands() {
+    use MidiControlKind::{ControlChange as Cc, ProgramChange as Pc};
+    let mut p = Project::demo_4bar();
+    let t = p.tracks[0].id;
+    let c = p.add_clip(t, "Banked commands", 0, 3840).unwrap();
+    p.add_control_point(t, c, Cc(0), 0, 0).unwrap();
+    p.add_control_point(t, c, Pc, 0, 0).unwrap();
+    let id = p.allocate_id();
+    p.clip_mut(t, c)
+        .unwrap()
+        .control_events
+        .push(MidiControlPoint {
+            id,
+            tick: 0,
+            kind: Cc(0),
+            value: 1,
+            channel: None,
+        });
+    assert!(p.move_control_point(t, c, id, 0, 2));
+    assert_eq!(
+        p.clip(t, c)
+            .unwrap()
+            .control_events
+            .iter()
+            .map(|p| (p.kind, p.value))
+            .collect::<Vec<_>>(),
+        [(Cc(0), 0), (Pc, 0), (Cc(0), 2)]
+    );
+}
+
+#[test]
+fn trim_preserves_latched_bank_pending_selectors_and_exact_extension() {
+    use MidiControlKind::{ControlChange as Cc, ProgramChange as Pc};
+    let mut p = Project::demo_4bar();
+    let t = p.tracks[0].id;
+    let c = p.add_clip(t, "Banked phrase", 0, 3840).unwrap();
+    for (tick, kind, value, channel) in [
+        (0, Cc(0), 0, Some(0)),
+        (0, Cc(32), 2, None),
+        (0, Pc, 0, Some(0)),
+        (240, Cc(0), 1, None),
+        (360, Cc(32), 3, Some(0)),
+        (960, Pc, 0, Some(0)),
+    ] {
+        p.add_control_point_with_channel(t, c, kind, tick, value, channel)
+            .unwrap();
+    }
+    p.add_note(t, c, 60, 90, 600, 240).unwrap();
+    let original = p.clip(t, c).unwrap().control_events.clone();
+    assert!(p.trim_clip_left(t, c, 480));
+    let boundary = |p: &Project, tick| {
+        p.compile_sequence()
+            .control_events
+            .iter()
+            .filter(|x| x.track_id == t && x.tick == tick)
+            .map(|x| (x.kind, x.value))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        boundary(&p, 480),
+        [(Cc(0), 0), (Cc(32), 2), (Pc, 0), (Cc(0), 1), (Cc(32), 3)]
+    );
+    let mut p = Project::from_json(&p.to_json_pretty().unwrap()).unwrap();
+    assert_eq!(
+        boundary(&p, 480),
+        [(Cc(0), 0), (Cc(32), 2), (Pc, 0), (Cc(0), 1), (Cc(32), 3)]
+    );
+    assert!(p.trim_clip_left(t, c, 0));
+    assert_eq!(p.clip(t, c).unwrap().control_events, original);
+    assert!(p.clip(t, c).unwrap().trim_chase_ids.is_empty());
+    assert!(p.trim_clip_left(t, c, 960));
+    // An authored program at the cut latches the pending bank, not the older one.
+    assert_eq!(boundary(&p, 960), [(Cc(0), 1), (Cc(32), 3), (Pc, 0)]);
+    assert!(p.trim_clip_left(t, c, 0));
+    assert_eq!(p.clip(t, c).unwrap().control_events, original);
+}
+
+#[test]
 fn extending_a_trim_keeps_an_authored_repeated_value_after_reload() {
     let mut p = Project::demo_4bar();
     let t = p.tracks[0].id;
@@ -4554,13 +4632,14 @@ fn trim_warped_non_follow_clip_past_last_marker_keeps_duration_twice() {
         Some(0.25),
         "first trim past the last marker keeps the warped duration"
     );
-    // A second left-trim on the resulting tail keeps it again
-    // (240 ticks into the tail: source 1.875, remaining 0.125s).
+    // A second left-trim on the resulting tail preserves its original
+    // source-to-tick slope: 240 of 960 ticks into a 0.25 s source window
+    // consumes 0.0625 s, not 0.125 s of natural-speed audio.
     assert_eq!(project.trim_audio_clip_start(track, id, 3_120), Some(id));
     let clip = project.audio_clip(track, id).unwrap();
     assert_eq!(
         clip.source_window_secs,
-        Some(0.125),
+        Some(0.1875),
         "second trim keeps the warped duration"
     );
 }
@@ -6972,4 +7051,1075 @@ fn duplicating_a_span_leaves_the_lane_around_the_copy_alone() {
             );
         }
     }
+}
+
+#[test]
+fn left_trim_extension_restores_the_original_sliced_fade() {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    let clip = project
+        .add_audio_clip(track, "Drone", "drone.wav", 3840, 5760)
+        .unwrap();
+    let c = project.audio_clip_mut(track, clip).unwrap();
+    c.fade_in_ticks = 1920;
+    c.fade_out_ticks = 960;
+    let original = c.clone();
+    assert_eq!(project.trim_audio_clip_start(track, clip, 4608), Some(clip));
+    let c = project.audio_clip(track, clip).unwrap();
+    assert_eq!(c.fade_in_offset_ticks, 768);
+    assert!(c.fade_in_sliced);
+    assert_eq!(project.trim_audio_clip_start(track, clip, 4224), Some(clip));
+    let c = project.audio_clip(track, clip).unwrap();
+    assert_eq!(c.fade_in_offset_ticks, 384);
+    assert_eq!(c.fade_in_ticks, 1920);
+    assert!(c.fade_in_sliced);
+    assert_eq!(project.trim_audio_clip_start(track, clip, 3840), Some(clip));
+    assert_eq!(project.audio_clip(track, clip).unwrap(), &original);
+    let reloaded = Project::from_json(&project.to_json_pretty().unwrap()).unwrap();
+    assert_eq!(reloaded.audio_clip(track, clip).unwrap(), &original);
+}
+
+#[test]
+fn retiming_sliced_fade_in_at_song_origin_preserves_its_preroll() {
+    let mut p = Project::demo_4bar();
+    p.transport.bpm = 120.0;
+    let t = p.tracks[0].id;
+    let c = p
+        .add_audio_clip(t, "Entrance", "entrance.wav", 3840, 5760)
+        .unwrap();
+    p.audio_clip_mut(t, c).unwrap().fade_in_ticks = 1920;
+    assert_eq!(p.trim_audio_clip_start(t, c, 4608), Some(c));
+    assert!(p.move_audio_clip(t, c, 0));
+    let original = p.audio_clip(t, c).unwrap().clone();
+    assert_eq!(original.fade_in_offset_ticks, 768);
+    let initial = p.tempo_map();
+    p.transport.bpm = 60.0;
+    p.retime_audio_for_tempo(&initial);
+    let slow = p.audio_clip(t, c).unwrap();
+    assert_eq!((slow.fade_in_ticks, slow.fade_in_offset_ticks), (960, 384));
+    assert_eq!(slow.length_ticks, 2496);
+    let slower = p.tempo_map();
+    p.transport.bpm = 120.0;
+    p.retime_audio_for_tempo(&slower);
+    let restored = p.audio_clip(t, c).unwrap();
+    assert_eq!(
+        (restored.fade_in_ticks, restored.fade_in_offset_ticks),
+        (1920, 768)
+    );
+    assert_eq!(restored.length_ticks, original.length_ticks);
+    assert!((restored.offset_secs - original.offset_secs).abs() < 1e-12);
+}
+
+#[test]
+fn retiming_sliced_fade_out_at_song_origin_preserves_its_preroll() {
+    let mut p = Project::demo_4bar();
+    p.transport.bpm = 120.0;
+    let t = p.tracks[0].id;
+    let c = p
+        .add_audio_clip(t, "Release", "release.wav", 3840, 5760)
+        .unwrap();
+    p.audio_clip_mut(t, c).unwrap().fade_out_ticks = 1920;
+    assert_eq!(p.trim_audio_clip_start(t, c, 8832), Some(c));
+    assert!(p.move_audio_clip(t, c, 0));
+    let original = p.audio_clip(t, c).unwrap().clone();
+    assert!(original.fade_out_sliced);
+    assert_eq!(original.length_ticks, 768);
+    let initial = p.tempo_map();
+    p.transport.bpm = 60.0;
+    p.retime_audio_for_tempo(&initial);
+    let slow = p.audio_clip(t, c).unwrap();
+    assert_eq!((slow.fade_out_ticks, slow.fade_out_offset_ticks), (960, 0));
+    assert_eq!(slow.length_ticks, 384);
+    let slower = p.tempo_map();
+    p.transport.bpm = 120.0;
+    p.retime_audio_for_tempo(&slower);
+    let restored = p.audio_clip(t, c).unwrap();
+    assert_eq!(
+        (restored.fade_out_ticks, restored.fade_out_offset_ticks),
+        (1920, 0)
+    );
+    assert_eq!(restored.length_ticks, original.length_ticks);
+    assert!((restored.offset_secs - original.offset_secs).abs() < 1e-12);
+}
+
+fn explicit_bank_take(p: &mut Project, bank: i16, pending: i16) -> MidiTake {
+    let mut controls = Vec::new();
+    for (tick, kind, value, channel) in [
+        (0, MidiControlKind::ControlChange(0), bank, Some(0)),
+        (1, MidiControlKind::ControlChange(32), 0, Some(0)),
+        (2, MidiControlKind::ProgramChange, 0, Some(0)),
+        (100, MidiControlKind::ControlChange(0), pending, None),
+        (11_620, MidiControlKind::ProgramChange, 0, Some(0)),
+    ] {
+        controls.push(MidiControlPoint {
+            id: p.allocate_id(),
+            tick,
+            kind,
+            value,
+            channel,
+        });
+    }
+    MidiTake {
+        name: format!("Bank {bank}"),
+        notes: [240, 4_080, 7_920, 11_760]
+            .into_iter()
+            .map(|tick| MidiNote {
+                id: p.allocate_id(),
+                start_tick: tick,
+                pitch: 60 + bank as u8,
+                duration_ticks: 480,
+                velocity: 90,
+                channel: None,
+            })
+            .collect(),
+        control_events: controls,
+    }
+}
+#[test]
+fn comped_take_splices_explicit_selected_and_pending_bank_state() {
+    let mut p = Project::demo_4bar();
+    let t = p.tracks[0].id;
+    p.track_mut(t).unwrap().clips.clear();
+    let c = p
+        .add_clip(t, "Two explicit performances", 0, 15_360)
+        .unwrap();
+    let a = explicit_bank_take(&mut p, 0, 1);
+    let b = explicit_bank_take(&mut p, 1, 0);
+    let clip = p.clip_mut(t, c).unwrap();
+    clip.notes = a.notes.clone();
+    clip.control_events = a.control_events.clone();
+    clip.takes = vec![a, b];
+    assert!(p.comp_midi_take_range(t, c, 1, 3_840, 11_520));
+    let row = p.track(t).unwrap();
+    assert_eq!(row.clips.len(), 3);
+    let prefix = |clip: &Clip| {
+        clip.control_events
+            .iter()
+            .filter(|v| v.tick == 0)
+            .map(|v| (v.kind, v.value))
+            .collect::<Vec<_>>()
+    };
+    let expected = |selected, pending| {
+        vec![
+            (MidiControlKind::ControlChange(0), selected),
+            (MidiControlKind::ControlChange(32), 0),
+            (MidiControlKind::ProgramChange, 0),
+            (MidiControlKind::ControlChange(0), pending),
+        ]
+    };
+    assert_eq!(prefix(&row.clips[1]), expected(1, 0));
+    assert_eq!(prefix(&row.clips[2]), expected(0, 1));
+    assert!(
+        row.clips[2]
+            .control_events
+            .iter()
+            .any(|v| v.tick == 100 && v.kind == MidiControlKind::ProgramChange)
+    );
+    let middle = row.clips[1].id;
+    assert!(p.set_midi_clip_take(t, middle, 0));
+    assert_eq!(prefix(p.clip(t, middle).unwrap()), expected(0, 1));
+    assert!(p.set_midi_clip_take(t, middle, 1));
+    assert_eq!(prefix(p.clip(t, middle).unwrap()), expected(1, 0));
+    let reloaded = Project::from_json(&p.to_json_pretty().unwrap()).unwrap();
+    assert_eq!(prefix(reloaded.clip(t, middle).unwrap()), expected(1, 0));
+}
+
+#[test]
+fn comped_take_only_pending_bank_change_does_not_retrigger_same_program() {
+    let mut p = Project::demo_4bar();
+    let t = p.tracks[0].id;
+    p.track_mut(t).unwrap().clips.clear();
+    let c = p.add_clip(t, "Pending setup", 0, 15_360).unwrap();
+    let a = explicit_bank_take(&mut p, 0, 1);
+    let b = explicit_bank_take(&mut p, 0, 0);
+    let clip = p.clip_mut(t, c).unwrap();
+    clip.notes = a.notes.clone();
+    clip.control_events = a.control_events.clone();
+    clip.takes = vec![a, b];
+    assert!(p.comp_midi_take_range(t, c, 1, 3_840, 11_520));
+    let row = p.track(t).unwrap();
+    let edge = |c: &Clip| {
+        c.control_events
+            .iter()
+            .filter(|p| p.tick == 0)
+            .map(|p| (p.kind, p.value))
+            .collect::<Vec<_>>()
+    };
+    // Restore the pending bank without replaying a program whose selected
+    // patch is identical in both takes. Both selectors are explicit.
+    assert_eq!(
+        edge(&row.clips[1]),
+        vec![
+            (MidiControlKind::ControlChange(0), 0),
+            (MidiControlKind::ControlChange(32), 0)
+        ]
+    );
+    assert_eq!(
+        edge(&row.clips[2]),
+        vec![
+            (MidiControlKind::ControlChange(0), 1),
+            (MidiControlKind::ControlChange(32), 0)
+        ]
+    );
+}
+
+#[test]
+fn comped_take_does_not_guess_unobserved_or_competing_bank_state() {
+    for competing in [0, 1, 2] {
+        let mut p = Project::demo_4bar();
+        let t = p.tracks[0].id;
+        p.track_mut(t).unwrap().clips.clear();
+        let c = p.add_clip(t, "Known and unknown", 0, 15_360).unwrap();
+        let a = explicit_bank_take(&mut p, 0, 1);
+        let mut b = explicit_bank_take(&mut p, 1, 0);
+        if competing == 1 {
+            let other = p.add_clip(t, "Shared receiver", 1_920, 1_920).unwrap();
+            let id = p.allocate_id();
+            p.clip_mut(t, other)
+                .unwrap()
+                .control_events
+                .push(MidiControlPoint {
+                    id,
+                    tick: 0,
+                    kind: MidiControlKind::ProgramChange,
+                    value: 3,
+                    channel: None,
+                });
+        } else if competing == 2 {
+            let other = p
+                .add_clip(t, "Shared sounding phrase", 5_000, 1_920)
+                .unwrap();
+            p.add_note_with_channel(t, other, 65, 80, 60, 480, None)
+                .unwrap();
+        } else {
+            // One take never established the LSB at all. Its initial
+            // bank cannot be reconstructed safely merely from the other.
+            b.control_events
+                .retain(|v| v.kind != MidiControlKind::ControlChange(32));
+        }
+        let clip = p.clip_mut(t, c).unwrap();
+        clip.notes = a.notes.clone();
+        clip.control_events = a.control_events.clone();
+        clip.takes = vec![a, b];
+        assert!(p.comp_midi_take_range(t, c, 1, 3_840, 11_520));
+        let mid = p
+            .track(t)
+            .unwrap()
+            .clips
+            .iter()
+            .find(|c| c.start_tick == 3_840)
+            .unwrap();
+        assert!(
+            !mid.control_events
+                .iter()
+                .any(|p| p.tick == 0 && p.kind.is_bank_program())
+        );
+    }
+}
+
+#[test]
+fn legacy_same_file_takes_keep_file_wide_recording_diagnostics() {
+    let mut p = Project::demo_4bar();
+    p.transport.bpm = 120.0;
+    let t = p.tracks[0].id;
+    let c = p
+        .add_audio_clip(t, "Legacy recording", "passes.wav", 0, 3840)
+        .unwrap();
+    let clip = p.audio_clip_mut(t, c).unwrap();
+    let gaps = vec![(0.32, 0.47), (2.65, 2.88)];
+    clip.recording_gaps = gaps.clone();
+    clip.recording_errors = 2;
+    clip.source_window_secs = Some(2.0);
+    clip.takes = [("passes.wav", 0.0), ("passes.wav", 2.0), ("clean.wav", 0.0)]
+        .into_iter()
+        .map(|(file, offset)| AudioTake {
+            name: file.into(),
+            file_path: file.into(),
+            offset_secs: offset,
+            recording_gaps: vec![],
+            recording_errors: 0,
+        })
+        .collect();
+    let mut j = serde_json::to_value(&p).unwrap();
+    j["format_version"] = serde_json::json!(5);
+    for take in j["tracks"][0]["audio_clips"][0]["takes"]
+        .as_array_mut()
+        .unwrap()
+    {
+        take.as_object_mut().unwrap().remove("recording_gaps");
+        take.as_object_mut().unwrap().remove("recording_errors");
+    }
+    let mut loaded = Project::from_json(&j.to_string()).unwrap();
+    assert!(loaded.set_audio_clip_take(t, c, 1));
+    let ac = loaded.audio_clip(t, c).unwrap();
+    assert_eq!(ac.recording_gaps, gaps);
+    assert_eq!(ac.recording_errors, 2);
+    assert_eq!(
+        ac.gap_ticks(&loaded.tempo_map(), 0, u64::MAX),
+        [(1248, 1690)]
+    );
+    let mut reopened = Project::from_json(&loaded.to_json_pretty().unwrap()).unwrap();
+    assert_eq!(reopened.audio_clip(t, c).unwrap().recording_gaps, gaps);
+    assert!(reopened.set_audio_clip_take(t, c, 2));
+    let clean = reopened.audio_clip(t, c).unwrap();
+    assert!(clean.recording_gaps.is_empty());
+    assert_eq!(clean.recording_errors, 0);
+    // An old build may already have switched to the later pass and saved
+    // empty active metadata, while another same-file pass still has it.
+    let mut stale = loaded;
+    let active = stale.audio_clip_mut(t, c).unwrap();
+    active.recording_gaps.clear();
+    active.recording_errors = 0;
+    active.takes[1].recording_gaps.clear();
+    active.takes[1].recording_errors = 0;
+    let recovered = Project::from_json(&stale.to_json_pretty().unwrap()).unwrap();
+    assert_eq!(recovered.audio_clip(t, c).unwrap().recording_gaps, gaps);
+    assert_eq!(recovered.audio_clip(t, c).unwrap().recording_errors, 2);
+}
+
+#[test]
+fn recording_gap_ticks_follow_each_natural_speed_loop_tempo() {
+    let mut p = Project::demo_4bar();
+    p.transport.bpm = 120.0;
+    p.tempo_points.push(TempoPoint {
+        tick: 1920,
+        bpm: 60.0,
+    });
+    let t = p.tracks[0].id;
+    let c = p
+        .add_audio_clip(t, "Loop recording", "loop.wav", 0, 3840)
+        .unwrap();
+    let clip = p.audio_clip_mut(t, c).unwrap();
+    clip.looped = true;
+    clip.loop_length_ticks = Some(960);
+    clip.source_window_secs = Some(0.5);
+    clip.recording_gaps = vec![(0.3, 0.45), (0.8, 0.95)];
+    let tempo = p.tempo_map();
+    let clip = p.audio_clip(t, c).unwrap();
+    assert_eq!(
+        clip.gap_ticks(&tempo, 0, u64::MAX),
+        [
+            (576, 864),
+            (1536, 1824),
+            (2208, 2352),
+            (2688, 2832),
+            (3168, 3312),
+            (3648, 3792)
+        ]
+    );
+    assert_eq!(
+        clip.gap_ticks(&tempo, 2300, 3000),
+        [(2208, 2352), (2688, 2832)]
+    );
+    let mut partial = clip.clone();
+    partial.length_ticks = 2800;
+    assert_eq!(
+        partial.gap_ticks(&tempo, 1920, u64::MAX),
+        [(2208, 2352), (2688, 2800)]
+    );
+}
+
+#[test]
+fn ambiguous_same_file_recording_diagnostics_are_not_invented() {
+    let mut p = Project::demo_4bar();
+    let t = p.tracks[0].id;
+    let id = p
+        .add_audio_clip(t, "Ambiguous", "same.wav", 0, 1920)
+        .unwrap();
+    let c = p.audio_clip_mut(t, id).unwrap();
+    c.recording_gaps = vec![(0.1, 0.2)];
+    c.recording_errors = 1;
+    c.takes = [(vec![(0.1, 0.2)], 1), (vec![(1.1, 1.2)], 2), (vec![], 0)]
+        .into_iter()
+        .enumerate()
+        .map(|(i, (recording_gaps, recording_errors))| AudioTake {
+            name: format!("Pass {i}"),
+            file_path: "same.wav".into(),
+            offset_secs: i as f64,
+            recording_gaps,
+            recording_errors,
+        })
+        .collect();
+    let p = Project::from_json(&p.to_json_pretty().unwrap()).unwrap();
+    let c = p.audio_clip(t, id).unwrap();
+    assert_eq!(c.takes[1].recording_gaps, vec![(1.1, 1.2)]);
+    assert_eq!(c.takes[1].recording_errors, 2);
+    assert!(c.takes[2].recording_gaps.is_empty());
+    assert_eq!(c.takes[2].recording_errors, 0);
+}
+
+#[test]
+fn ripple_delete_carries_selected_program_and_pending_bank_into_surviving_music() {
+    use MidiControlKind::{ControlChange as C, ProgramChange as P};
+    let mut p = Project::demo_4bar();
+    let track = p.tracks[0].id;
+    p.track_mut(track).unwrap().clips.clear();
+    p.track_mut(track).unwrap().midi_output_channel = 2;
+    let clip = p.add_clip(track, "Whole phrase", 0, 4 * 960).unwrap();
+    for tick in [120, 1080, 2040, 3000] {
+        p.add_note(track, clip, 60, 85, tick, 300).unwrap();
+    }
+    for (tick, kind, value, channel) in [
+        (0, C(0), 0, None),
+        (0, P, 0, Some(2)),
+        (1080, C(0), 1, Some(2)),
+        (1080, P, 0, None),
+        (1440, C(0), 0, Some(2)),
+        (2880, P, 0, None),
+    ] {
+        p.add_control_point_with_channel(track, clip, kind, tick, value, channel)
+            .unwrap();
+    }
+    assert!(p.delete_time(960, 1920));
+    let seq = p.compile_sequence();
+    let restored: Vec<_> = seq
+        .control_events
+        .iter()
+        .filter(|e| e.track_id == track && e.tick == 960)
+        .map(|e| (e.kind, e.value, e.channel.unwrap_or(2)))
+        .collect();
+    assert_eq!(restored, vec![(C(0), 1, 2), (P, 0, 2), (C(0), 0, 2)]);
+    assert!(
+        seq.control_events
+            .iter()
+            .any(|e| e.track_id == track && e.tick == 1920 && e.kind == P)
+    );
+    assert_eq!(
+        p.track(track)
+            .unwrap()
+            .clips
+            .iter()
+            .flat_map(|c| &c.notes)
+            .count(),
+        3
+    );
+    let reloaded = Project::from_json(&p.to_json_pretty().unwrap()).unwrap();
+    assert_eq!(
+        reloaded.compile_sequence().control_events,
+        seq.control_events
+    );
+}
+
+#[test]
+fn ripple_delete_restores_neutral_from_a_wholly_removed_clip_without_replaying_triggers() {
+    use MidiControlKind::{ControlChange as C, PitchBend as B};
+    let mut p = Project::demo_4bar();
+    let track = p.tracks[0].id;
+    p.track_mut(track).unwrap().clips.clear();
+    p.track_mut(track).unwrap().midi_output_channel = 3;
+    let left = p.add_clip(track, "Bent", 0, 960).unwrap();
+    let removed = p.add_clip(track, "Reset bridge", 960, 960).unwrap();
+    let right = p.add_clip(track, "Centred", 1920, 960).unwrap();
+    for clip in [left, removed, right] {
+        p.add_note(track, clip, 69, 80, 120, 300).unwrap();
+    }
+    p.add_control_point(track, left, B, 0, 4096).unwrap();
+    p.add_control_point_with_channel(track, removed, B, 480, 0, Some(3))
+        .unwrap();
+    p.add_control_point(track, removed, C(1), 480, 42).unwrap();
+    p.add_control_point(track, removed, C(96), 481, 127)
+        .unwrap();
+    // The survivor's authored boundary overrides the removed modulation.
+    p.add_control_point_with_channel(track, right, C(1), 0, 17, Some(3))
+        .unwrap();
+    assert!(p.delete_time(960, 1920));
+    let seq = p.compile_sequence();
+    let at: Vec<_> = seq
+        .control_events
+        .iter()
+        .filter(|e| e.track_id == track && e.tick == 960)
+        .map(|e| (e.kind, e.value, e.channel.unwrap_or(3)))
+        .collect();
+    assert_eq!(at, vec![(C(1), 17, 3), (B, 0, 3)]);
+    assert!(p.clip(track, removed).is_none());
+    assert!(seq.control_events.iter().all(|e| e.kind != C(96)));
+    assert_eq!(
+        p.track(track)
+            .unwrap()
+            .clips
+            .iter()
+            .flat_map(|c| &c.notes)
+            .count(),
+        2
+    );
+    let reloaded = Project::from_json(&p.to_json_pretty().unwrap()).unwrap();
+    assert_eq!(
+        reloaded.compile_sequence().control_events,
+        seq.control_events
+    );
+}
+
+#[test]
+fn ripple_delete_pending_only_bank_change_precedes_authored_boundary_program() {
+    use MidiControlKind::{ControlChange as C, ProgramChange as P};
+    let mut p = Project::demo_4bar();
+    let t = p.tracks[0].id;
+    p.track_mut(t).unwrap().clips.clear();
+    let left = p.add_clip(t, "Old patch", 0, 960).unwrap();
+    let cut = p.add_clip(t, "Prepare", 960, 960).unwrap();
+    let right = p.add_clip(t, "Next patch", 1920, 960).unwrap();
+    p.add_note(t, left, 60, 80, 120, 300).unwrap();
+    p.add_note(t, right, 64, 80, 120, 300).unwrap();
+    p.add_control_point(t, left, C(0), 0, 0).unwrap();
+    p.add_control_point(t, left, P, 0, 7).unwrap();
+    p.add_control_point(t, cut, C(0), 480, 1).unwrap();
+    p.add_control_point(t, right, P, 0, 8).unwrap();
+    assert!(p.delete_time(960, 1920));
+    let at: Vec<_> = p
+        .compile_sequence()
+        .control_events
+        .iter()
+        .filter(|e| e.track_id == t && e.tick == 960)
+        .map(|e| (e.kind, e.value))
+        .collect();
+    assert_eq!(at, vec![(C(0), 1), (P, 8)]);
+}
+
+#[test]
+fn deleting_section_keeps_held_track_mixer_automation_when_all_points_are_cut() {
+    let (mut project, track) = ramp_project();
+    let ret = project.add_return_track("Room").unwrap();
+    assert!(project.set_send_level(track, ret, 0.6));
+    let view = project.track_mut(track).unwrap();
+    view.volume = 0.75;
+    view.pan = -0.68;
+    view.volume_automation = active_lane(vec![point(1_100, 0.18)]);
+    view.pan_automation = active_lane(vec![point(1_100, 0.81), point(1_700, 0.81)]);
+    view.send_automation = vec![SendLane {
+        return_id: ret,
+        lane: active_lane(vec![point(1_400, 0.0)]),
+    }];
+    assert!(project.delete_time(960, 1920));
+    let actual = project.track(track).unwrap();
+    for (lane, expected) in [
+        (&actual.volume_automation, 0.18),
+        (&actual.pan_automation, 0.81),
+        (&actual.send_automation[0].lane, 0.0),
+    ] {
+        assert!(lane.is_active());
+        for tick in [0, 959, 960, 3840, 100_000] {
+            assert_eq!(lane.value_at(tick), Some(expected));
+        }
+    }
+}
+
+#[test]
+fn deleting_section_keeps_held_effect_and_master_automation_including_at_song_start() {
+    let (mut project, track) = ramp_project();
+    project.master_volume_automation = active_lane(vec![point(400, 0.4)]);
+    let lane = ParamLane {
+        lane: active_lane(vec![point(100, 0.06), point(800, 0.06)]),
+        ..Default::default()
+    };
+    project.master_param_automation.push(lane.clone());
+    project
+        .track_mut(track)
+        .unwrap()
+        .param_automation
+        .push(lane);
+    assert!(project.delete_time(0, 960));
+    let effect = &project.track(track).unwrap().param_automation[0].lane;
+    for (lane, expected) in [
+        (&project.master_volume_automation, 0.4),
+        (&project.master_param_automation[0].lane, 0.06),
+        (effect, 0.06),
+    ] {
+        assert!(lane.is_active());
+        assert_eq!(lane.points[0].tick, 0);
+        for tick in [0, 960, 3840, 100_000] {
+            assert_eq!(lane.value_at(tick), Some(expected));
+        }
+    }
+}
+
+#[test]
+fn constant_lane_anchors_only_when_the_cut_would_remove_every_point() {
+    let (mut project, track) = ramp_project();
+    let view = project.track_mut(track).unwrap();
+    view.volume_automation = active_lane(vec![point(100, 0.5), point(1_200, 0.5)]);
+    view.pan_automation = AutomationLane {
+        enabled: false,
+        points: vec![point(1_200, -0.4)],
+    };
+    assert!(project.delete_time(960, 1920));
+    let view = project.track(track).unwrap();
+    assert_eq!(view.volume_automation.points, vec![point(100, 0.5)]);
+    assert!(!view.pan_automation.enabled);
+    assert_eq!(view.pan_automation.value_at(0), Some(-0.4));
+    assert_eq!(view.pan_automation.value_at(3840), Some(-0.4));
+}
+
+#[test]
+fn copying_section_to_song_start_preserves_its_explicit_tempo_meter_and_audio_window() {
+    let mut p = Project::demo_4bar();
+    p.transport.bpm = 120.;
+    let four = TimeSignature {
+        numerator: 4,
+        denominator: 4,
+    };
+    let three = TimeSignature {
+        numerator: 3,
+        denominator: 4,
+    };
+    p.transport.time_signature = four;
+    p.tempo_points = vec![
+        TempoPoint {
+            tick: 3840,
+            bpm: 90.,
+        },
+        TempoPoint {
+            tick: 6720,
+            bpm: 150.,
+        },
+    ];
+    p.signature_points = vec![
+        crate::SignaturePoint {
+            tick: 3840,
+            signature: three,
+        },
+        crate::SignaturePoint {
+            tick: 6720,
+            signature: four,
+        },
+    ];
+    p.markers.clear();
+    p.add_section(0, "Opening");
+    let bridge = p.add_section(3840, "Bridge");
+    p.add_section(6720, "Return");
+    let track = p.tracks[0].id;
+    let audio = p
+        .add_audio_clip(track, "Printed phrase", "original.wav", 3840, 2304)
+        .unwrap();
+    p.audio_clip_mut(track, audio).unwrap().source_window_secs = Some(1.6);
+    let before = p.clone();
+    let copy_id = p.copy_section_to(bridge, 0).unwrap();
+    assert_ne!(copy_id, bridge);
+    assert_eq!(p.transport.bpm, 90.);
+    assert_eq!(p.transport.time_signature, three);
+    let tempo = p.tempo_map();
+    let meter = p.signature_map();
+    assert_eq!(meter.bar_tick(1), 2880);
+    let clip = p
+        .track(track)
+        .unwrap()
+        .audio_clips
+        .iter()
+        .find(|c| c.start_tick == 0)
+        .unwrap();
+    assert!((tempo.tick_to_seconds(clip.end_tick()) - 1.6).abs() < 1e-9);
+    assert!((clip.source_duration_secs(&tempo) - 1.6).abs() < 1e-9);
+    for tick in [0, 959, 2880, 3839, 3840, 6719, 6720, 10000] {
+        assert_eq!(
+            tempo.bpm_at_tick(tick + 2880),
+            before.tempo_map().bpm_at_tick(tick)
+        );
+        assert_eq!(meter.at(tick + 2880), before.signature_map().at(tick));
+    }
+    assert_eq!(p.section(copy_id).unwrap().end_tick, 2880);
+    assert_eq!(p.section(bridge).unwrap().start_tick, 6720);
+}
+
+#[test]
+fn copying_section_to_song_start_preserves_inherited_tempo_meter_and_internal_changes() {
+    let mut p = Project::demo_4bar();
+    let three = TimeSignature {
+        numerator: 3,
+        denominator: 4,
+    };
+    let four = TimeSignature {
+        numerator: 4,
+        denominator: 4,
+    };
+    p.transport.bpm = 100.;
+    p.transport.time_signature = three;
+    p.tempo_points = vec![
+        TempoPoint {
+            tick: 2880,
+            bpm: 150.,
+        },
+        TempoPoint {
+            tick: 8640,
+            bpm: 120.,
+        },
+    ];
+    p.signature_points = vec![crate::SignaturePoint {
+        tick: 2880,
+        signature: four,
+    }];
+    p.markers.clear();
+    p.add_section(0, "Opening");
+    let bridge = p.add_section(6720, "Bridge");
+    p.add_section(10560, "Return");
+    let track = p.tracks[0].id;
+    let audio = p
+        .add_audio_clip(track, "Printed phrase", "original.wav", 6720, 3072)
+        .unwrap();
+    p.audio_clip_mut(track, audio).unwrap().source_window_secs = Some(1.4);
+    let before = p.clone();
+    p.copy_section_to(bridge, 0).unwrap();
+    assert_eq!(p.transport.bpm, 150.);
+    assert_eq!(p.transport.time_signature, four);
+    let tempo = p.tempo_map();
+    let meter = p.signature_map();
+    assert_eq!(tempo.bpm_at_tick(1919), 150.);
+    assert_eq!(tempo.bpm_at_tick(1920), 120.);
+    assert_eq!(meter.bar_tick(1), 3840);
+    assert!((tempo.tick_to_seconds(3072) - 1.4).abs() < 1e-9);
+    for tick in [0, 2879, 2880, 6719, 6720, 8639, 8640, 10560] {
+        assert_eq!(
+            tempo.bpm_at_tick(tick + 3840),
+            before.tempo_map().bpm_at_tick(tick)
+        );
+        assert_eq!(meter.at(tick + 3840), before.signature_map().at(tick));
+    }
+}
+
+#[test]
+fn batched_implicit_timing_uses_the_same_note_and_repeat_protection_as_single_moves() {
+    for expressive in [false, true] {
+        let mut p = Project::demo_4bar();
+        let t = p.add_track("Performed repeat").unwrap();
+        let c = p.add_clip(t, "Loop", 0, 3840).unwrap();
+        let a = p.add_note(t, c, 73, 89, 420, 240).unwrap();
+        let b = p.add_note(t, c, 76, 104, 1800, 120).unwrap();
+        let hidden = p.add_note(t, c, 69, 107, 2000, 90).unwrap();
+        let earlier = p.add_note(t, c, 62, 80, 960, 120).unwrap();
+        if expressive {
+            p.add_control_point(t, c, MidiControlKind::PolyPressure(73), 480, 96)
+                .unwrap();
+        } else {
+            p.add_control_point(t, c, MidiControlKind::ControlChange(1), 480, 96)
+                .unwrap();
+        }
+        p.set_clip_looped(t, c, true);
+        p.resize_clip(t, c, 5730);
+        let targets = [(a, 480), (b, 1880), (hidden, 1880), (earlier, 900)];
+        let mut single = p.clone();
+        let moved = targets
+            .iter()
+            .filter(|&&(id, tick)| single.quantize_note_to(t, c, id, tick))
+            .count();
+        assert_eq!(moved, 2);
+        assert_eq!(p.quantize_notes_to(t, c, &targets), moved);
+        assert_eq!(p, single);
+    }
+}
+
+#[test]
+fn right_resizing_warped_audio_keeps_the_retained_source_curve_and_pins() {
+    for follow in [false, true] {
+        let mut p = Project::demo_4bar();
+        p.transport.bpm = 120.;
+        p.tempo_points = vec![TempoPoint {
+            tick: 1440,
+            bpm: 96.,
+        }];
+        let t = p.add_track("Warped sound").unwrap();
+        let c = p
+            .add_audio_clip(t, "Printed opening", "original.wav", 0, 3840)
+            .unwrap();
+        let x = p.audio_clip_mut(t, c).unwrap();
+        x.source_window_secs = Some(2.);
+        x.follow_tempo = follow;
+        x.warp_markers = vec![
+            WarpMarker {
+                offset_ticks: 960,
+                source_secs: 0.25,
+            },
+            WarpMarker {
+                offset_ticks: 2880,
+                source_secs: 1.75,
+            },
+        ];
+        let original = p.clone();
+        let expected = (0..=2400)
+            .step_by(48)
+            .map(|tick| {
+                (
+                    tick,
+                    original
+                        .audio_clip(t, c)
+                        .unwrap()
+                        .source_secs_at_tick(tick, &original.tempo_map()),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(p.resize_audio_clip(t, c, 2400));
+        let x = p.audio_clip(t, c).unwrap();
+        assert_eq!(x.source_window_secs, Some(1.375));
+        assert_eq!(
+            x.warp_markers,
+            [WarpMarker {
+                offset_ticks: 960,
+                source_secs: 0.25
+            }]
+        );
+        for (tick, secs) in expected {
+            assert!(
+                (x.source_secs_at_tick(tick, &p.tempo_map()) - secs).abs() < 1e-10,
+                "tick {tick}"
+            );
+        }
+        let mut split = original.clone();
+        let ids = split.split_audio_clip(t, c, 2400).unwrap();
+        assert_eq!(ids.len(), 2);
+        assert!(split.delete_audio_clip(t, ids[1]));
+        assert_eq!(p.audio_clip(t, c), split.audio_clip(t, c));
+    }
+}
+
+#[test]
+fn trimming_after_the_final_warp_pin_preserves_the_stretched_linear_source_mapping() {
+    let mut p = Project::demo_4bar();
+    p.transport.bpm = 120.;
+    let t = p.add_track("Warped sound").unwrap();
+    let c = p
+        .add_audio_clip(t, "Printed opening", "original.wav", 0, 3840)
+        .unwrap();
+    let clip = p.audio_clip_mut(t, c).unwrap();
+    clip.follow_tempo = false;
+    clip.source_window_secs = Some(2.);
+    clip.warp_markers = vec![
+        WarpMarker {
+            offset_ticks: 960,
+            source_secs: 0.2,
+        },
+        WarpMarker {
+            offset_ticks: 2880,
+            source_secs: 1.0,
+        },
+    ];
+    let original = p.clone();
+    assert_eq!(p.trim_audio_clip_start(t, c, 2880), Some(c));
+    let clip = p.audio_clip(t, c).unwrap();
+    assert_eq!(clip.offset_secs, 1.0);
+    assert_eq!(clip.source_window_secs, Some(1.0));
+    assert!(clip.warp_markers.is_empty());
+    assert!(
+        clip.follow_tempo,
+        "the remaining pinned linear segment still requires source-to-tick mapping"
+    );
+    for tick in (2880..=3840).step_by(48) {
+        assert!(
+            (clip.source_secs_at_tick(tick, &p.tempo_map())
+                - original
+                    .audio_clip(t, c)
+                    .unwrap()
+                    .source_secs_at_tick(tick, &original.tempo_map()))
+            .abs()
+                < 1e-10
+        );
+    }
+    assert_eq!(p.trim_audio_clip_start(t, c, 3360), Some(c));
+    assert_eq!(p.audio_clip(t, c).unwrap().offset_secs, 1.5);
+    assert_eq!(p.audio_clip(t, c).unwrap().source_window_secs, Some(0.5));
+}
+
+#[test]
+fn a_warp_slice_without_interior_pins_retains_the_linear_stretch() {
+    let mut p = Project::demo_4bar();
+    p.transport.bpm = 120.;
+    let t = p.add_track("Warped audio").unwrap();
+    let c = p
+        .add_audio_clip(t, "Print", "original.wav", 0, 3840)
+        .unwrap();
+    let x = p.audio_clip_mut(t, c).unwrap();
+    x.follow_tempo = false;
+    x.source_window_secs = Some(2.);
+    x.warp_markers = vec![WarpMarker {
+        offset_ticks: 1920,
+        source_secs: 1.4,
+    }];
+    let original = p.clone();
+    let ids = p.split_audio_clip(t, c, 1920).unwrap();
+    assert_eq!(ids.len(), 2);
+    for id in ids {
+        let clip = p.audio_clip(t, id).unwrap();
+        assert!(clip.warp_markers.is_empty() && clip.follow_tempo);
+        for tick in (clip.start_tick..=clip.end_tick()).step_by(96) {
+            assert!(
+                (clip.source_secs_at_tick(tick, &p.tempo_map())
+                    - original
+                        .audio_clip(t, c)
+                        .unwrap()
+                        .source_secs_at_tick(tick, &original.tempo_map()))
+                .abs()
+                    < 1e-10
+            );
+        }
+    }
+    let mut right_trim = original.clone();
+    assert!(right_trim.resize_audio_clip(t, c, 960));
+    let clip = right_trim.audio_clip(t, c).unwrap();
+    assert!(clip.warp_markers.is_empty() && clip.follow_tempo);
+    assert!((clip.source_window_secs.unwrap() - 0.7).abs() < 1e-10);
+    // A right extension extrapolates the retained last segment; Undo may
+    // restore the original authored pins, but extending does not invent them.
+    assert!(right_trim.resize_audio_clip(t, c, 1440));
+    assert!(
+        (right_trim
+            .audio_clip(t, c)
+            .unwrap()
+            .source_window_secs
+            .unwrap()
+            - 1.05)
+            .abs()
+            < 1e-10
+    );
+}
+
+#[test]
+fn copied_section_carries_known_selected_pending_bank_and_restores_destination_patch() {
+    use MidiControlKind::{ControlChange as C, ProgramChange as P};
+    let mut p = Project::demo_4bar();
+    let t = p.tracks[0].id;
+    p.track_mut(t).unwrap().clips.clear();
+    p.track_mut(t).unwrap().midi_output_channel = 2;
+    let clips: Vec<_> = (0..5)
+        .map(|i| {
+            let c = p.add_clip(t, "Independent phrase", i * 960, 960).unwrap();
+            p.add_note(t, c, 60 + i as u8, 80, 120, 300).unwrap();
+            c
+        })
+        .collect();
+    for (c, tick, kind, value, ch) in [
+        (clips[0], 0, C(0), 0, None),
+        (clips[0], 0, P, 0, Some(2)),
+        (clips[1], 0, C(0), 1, Some(2)),
+        (clips[1], 0, P, 0, None),
+        (clips[1], 70, C(0), 0, Some(2)),
+        (clips[3], 0, P, 0, None),
+    ] {
+        p.add_control_point_with_channel(t, c, kind, tick, value, ch)
+            .unwrap();
+    }
+    assert!(p.copy_time_to(1920, 2880, 3840));
+    let seq = p.compile_sequence();
+    let at = |tick| {
+        seq.control_events
+            .iter()
+            .filter(|e| e.track_id == t && e.tick == tick)
+            .map(|e| (e.kind, e.value, e.channel.unwrap_or(2)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(at(3840), [(C(0), 1, 2), (P, 0, 2), (C(0), 0, 2)]);
+    assert_eq!(at(4800), [(C(0), 0, 2), (P, 0, 2)]);
+    assert_eq!(
+        p.track(t)
+            .unwrap()
+            .clips
+            .iter()
+            .map(|c| c.notes.len())
+            .sum::<usize>(),
+        6
+    );
+    let reload = Project::from_json(&p.to_json_pretty().unwrap()).unwrap();
+    assert_eq!(reload.compile_sequence().control_events, seq.control_events);
+}
+
+#[test]
+fn copied_section_preserves_inherited_bend_and_restores_destination_neutral() {
+    use MidiControlKind::{ControlChange as C, PitchBend as B};
+    let mut p = Project::demo_4bar();
+    let t = p.tracks[0].id;
+    p.track_mut(t).unwrap().clips.clear();
+    p.track_mut(t).unwrap().midi_output_channel = 3;
+    let clips: Vec<_> = (0..4)
+        .map(|i| {
+            let c = p.add_clip(t, "Independent phrase", i * 960, 960).unwrap();
+            p.add_note(t, c, 69, 80, 120, 300).unwrap();
+            c
+        })
+        .collect();
+    p.add_control_point(t, clips[0], B, 0, 4096).unwrap();
+    p.add_control_point(t, clips[0], C(96), 1, 127).unwrap();
+    p.add_control_point(t, clips[0], C(1), 20, 12).unwrap();
+    p.add_control_point_with_channel(t, clips[2], B, 0, 0, Some(3))
+        .unwrap();
+    p.add_control_point(t, clips[2], C(1), 20, 55).unwrap();
+    p.add_control_point(t, clips[3], C(1), 0, 33).unwrap();
+    assert!(p.copy_time_to(960, 1920, 2880));
+    let seq = p.compile_sequence();
+    let at = |tick| {
+        seq.control_events
+            .iter()
+            .filter(|e| e.track_id == t && e.tick == tick)
+            .map(|e| (e.kind, e.value))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(at(2880), [(C(1), 12), (B, 4096)]);
+    assert_eq!(at(3840), [(C(1), 33), (B, 0)]);
+    assert_eq!(
+        seq.control_events
+            .iter()
+            .filter(|e| e.track_id == t && e.kind == C(96))
+            .count(),
+        1
+    );
+    assert_eq!(
+        p.track(t)
+            .unwrap()
+            .clips
+            .iter()
+            .map(|c| c.notes.len())
+            .sum::<usize>(),
+        5
+    );
+}
+
+#[test]
+fn copying_midi_context_does_not_invent_unknown_resume_or_replay_pending_only_programs() {
+    use MidiControlKind::{ControlChange as C, PitchBend as B, ProgramChange as P};
+    let mut p = Project::demo_4bar();
+    let t = p.tracks[0].id;
+    p.track_mut(t).unwrap().clips.clear();
+    let clips: Vec<_> = (0..4)
+        .map(|i| {
+            let c = p.add_clip(t, "Phrase", i * 960, 960).unwrap();
+            p.add_note(t, c, 60, 80, 120, 300).unwrap();
+            c
+        })
+        .collect();
+    p.add_control_point(t, clips[1], B, 0, 4096).unwrap();
+    p.add_control_point(t, clips[1], C(0), 0, 1).unwrap();
+    p.add_control_point(t, clips[1], P, 0, 7).unwrap();
+    // The original first clip's initial receiver state has not been authored.
+    // Do not add a new bend or bank latch at song zero that cannot be undone
+    // when that first clip is displaced by the copied phrase.
+    assert!(p.copy_time_to(1920, 2880, 0));
+    let seq = p.compile_sequence();
+    assert!(
+        seq.control_events
+            .iter()
+            .all(|e| e.track_id != t || e.tick >= 1920)
+    );
+
+    let mut p = Project::demo_4bar();
+    let t = p.tracks[0].id;
+    p.track_mut(t).unwrap().clips.clear();
+    let clips: Vec<_> = (0..5)
+        .map(|i| {
+            let c = p.add_clip(t, "Phrase", i * 960, 960).unwrap();
+            p.add_note(t, c, 60, 80, 120, 300).unwrap();
+            c
+        })
+        .collect();
+    p.add_control_point(t, clips[0], C(0), 0, 0).unwrap();
+    p.add_control_point(t, clips[0], P, 0, 7).unwrap();
+    p.add_control_point(t, clips[1], C(0), 0, 1).unwrap();
+    p.add_control_point(t, clips[3], C(0), 0, 0).unwrap();
+    // Same selected patch, only a different pending bank. The copied note
+    // must retain its program and the following authored PC must latch 0.
+    p.add_control_point(t, clips[4], P, 0, 8).unwrap();
+    assert!(p.copy_time_to(1920, 2880, 3840));
+    let seq = p.compile_sequence();
+    let at = |tick| {
+        seq.control_events
+            .iter()
+            .filter(|e| e.track_id == t && e.tick == tick)
+            .map(|e| (e.kind, e.value))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(at(3840), [(C(0), 1)]);
+    assert_eq!(at(4800), [(C(0), 0), (P, 8)]);
 }

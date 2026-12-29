@@ -39,7 +39,15 @@ can't see what an agent is doing outside the app.
    use `batch` with `dry_run: true` and a short description. Offer the proposed
    changes or `audition_preview`; in Edit mode after approval use `apply_preview` with its
    ID (one Undo step), or `discard_preview`. Preview again if the ID is stale.
-   Access to editing tools is not approval to change the song.
+   A staged local edit binds referenced audio on the changed tracks and their
+   upstream render dependencies (group members, return feeders and sidechain
+   sources, including sample references). Source substitution requires a fresh
+   dry run; unrelated mix tracks are not part of that local receipt. An actual
+   master fader, mono, effect or automation change instead binds the sources
+   and active devices needed by the native Master render, including detector
+   feeds. Muted, non-solo and unrelated hardware-monitor sources are excluded
+   under the same render rules. Recheck full-mix auditions separately. Access to editing tools is not approval to
+   change the song.
 
 **Check access first.** Read `access.mode` from `get_overdaw_context` along
 with the current write blocker. In `read_only`, inspect the song. In
@@ -333,6 +341,32 @@ that the music builds, and an intentional repeated chorus is not a defect.
    Listen across the transition, verify the locked idea, and get fresh approval.
    A finished song and a simpler two-section form can both be good outcomes.
 
+If `edit_arrangement` deletes a section with MIDI setup or expression changes,
+OverDAW may place a one-tick **MIDI state at section cut** clip at the surviving
+join. It explicitly restores known changed bank/program, pending bank or
+channel-wide expression state so the retained performance does not change
+patch or stay bent just because its setup/release was removed. Inspect it with
+`list_midi_expression`; do not delete it as leftover musical material unless
+the musician wants to change that state. This is active-playback state for the
+track, not a replay of arbitrary MIDI messages or a guarantee about alternate
+takes, third-party effect tails, or shared external MIDI receivers.
+
+Copying or duplicating a section may likewise create one-tick **MIDI state
+at section copy** and **MIDI state at section copy resume** clips. These
+carry the source's explicitly known receiver setup into its new reprise,
+and reinstate the original destination's observed setup after the inserted
+music. The following authored boundary commands still win. Pending-only
+bank changes do not unnecessarily retrigger the program; an unknown
+receiver/bank state is not guessed. Respect these controller-only clips
+when editing the resulting arrangement. This is not a guarantee that
+arbitrary ringing notes, effects or hardware state can be reconstructed.
+
+A ripple deletion also retains the held value of a mixer or plug-in automation
+lane when all its equal-valued breakpoints would otherwise disappear with the
+section. Removing a verse should not silently reset the surviving mix to its
+static faders, pans, sends or plug-in knobs. A deliberately disabled lane stays
+disabled. Use an explicit automation edit to change that mix.
+
 **Musical goals.** On desktop, translate essential requests into the optional
 `intent` array on each dry-run batch. For a sparser hook on track 1 and a new
 drum rhythm on track 86, include
@@ -448,19 +482,74 @@ When `partial` is true, follow the verdict to check the next range or shorten
 the window. A bounce checks the live song after approval. `search_samples` describes the first
 results' sound (length, attack, tone, detected pitch, filename BPM/key), and
 `load_drum_rack_pad` accepts `tune_to` to put a pitched sample in key.
+It measures the pad's selected source-frame interval (including previously
+set trim bounds), not an excluded hit elsewhere in the source. The returned
+tuning includes the measured frame range. Sample search measures full-source
+stereo energy and reports mono fold-down cancellation separately; a side-only
+sound is not silent stereo audio. Pitch detection remains tonal evidence,
+not transcription of glides or chords. In a severely cancelling signal,
+both channels must agree on a pitch; otherwise set the tuning by ear.
 
 For drum patterns, `upsert_drum_pattern` takes ASCII grids (e.g. `x...x...`).
+A looped pattern can intentionally expose only part of its source cycle (for a
+pickup, withheld drum tail or short fill). Updating its grid, hit timing or
+hidden variation preserves that cropped arrangement span. Use an explicit
+`clip_length` or timeline resize to reveal more of the pattern.
 Set `grid` per lane (`"1/16t"`, `"1/32"`, `"1/8t"`) for triplet hats and
 written-out rolls; that lane's grid string then has 24, 32 or 12 characters
 per bar, and `edit_drum_hits` steps count on the lane's own grid.
 For a sixteenth position with a tick remainder, use `+0t` through `+239t`.
 An eighth-note triplet on beat 3 starts at `1.3.1`, `1.3.2+80t` and `1.3.3+160t`.
-For individual notes use `edit_midi_notes` or `quantize_notes`.
+For individual notes use `edit_midi_notes` or `quantize_notes`. Quantizing to
+`bar` or `beat` follows actual meter boundaries, even when `swing` is supplied.
+Swing on `1/8`, `1/16` and `1/32` subdivisions restarts at each barline (including
+odd or shortened bars); triplets stay straight. The explicit fixed `1/1` and
+`1/4` grids retain their absolute note-value behavior. The result reports
+`effective_swing` so an agent can tell whether the supplied swing was applied.
+`apply_groove` aligns selected notes to a source performance's nearest attacks,
+carrying exclusive note-owned key pressure with each note. A move that clips an
+audible gate or exposes a hidden attack in a cropped repeat stays put and is
+counted in `held_at_clip_end`; valid earlier notes can still align.
+For `edit_audio_clips`, resize or trim on a warped clip keeps the remaining
+source-to-tick mapping rather than re-stretching its retained performance.
+Pins outside the new window are removed (Undo restores them); when no interior
+pins remain, the resulting linear stretch is represented by Follow Tempo.
+Use the explicit `stretch` operation for intentional new stretch on unwarped clips.
 `bounce_and_analyze` writes a new audio file and measures it. It isn't needed
 to inspect the song or list its devices, but run it on every finished beat:
 it carries the `beat_report` of the version it rendered, and its `loudness`
 verdict says whether the mix is too quiet or too loud, and how to fix it (see
 the beat playbook).
+
+**Large sessions: bus-first, then drill down.** A bounce always measures the
+actual Master. The optional stem analysis is a bounded diagnostic page, not an
+all-track verdict. Auto scope uses top-level group/return taps when a project
+has more than 16 sources and suitable buses. These are isolated bus taps
+including their own processing, not separate contributions to the processed
+Master; never add their peaks or infer masking between a bus and its member.
+`bus_routes` gives possible render dependencies (including detector-only
+sources) for selecting the next page. `stem_scope:"tracks"` requests source
+pages; `stem_track_ids:[id,...]` requests exact source/group/return IDs in
+order. Set `stem_limit:1..16` and, for a stable unedited session, `stem_offset`.
+Read `stem_coverage` for the selected, measured, failed and pending IDs,
+`next_offset`, total eligible sources and unmeasured source IDs. After edits
+prefer explicit IDs and fresh bounces; do not combine stale measurements.
+When the 45-second optional-analysis deadline is reached after a verified
+Master, the complete Master WAV is still published and coverage says
+`budget_exhausted`. Request a smaller page of pending IDs. `partial` continues
+to mean omitted media in the Master, not unmeasured stems. `stem_render_mode:
+"full_graph"` requests the conservative full graph for comparison. Auto
+can prune independent, irrelevant instrument rows in isolated diagnostic
+renders; it still renders the song prefix to preserve DSP history, and falls
+back for complex plug-ins, automation dependencies, VCA, solo and auto tails.
+Nothing is cached across edited projects.
+
+A loaded unsliced Sampler one-shot triggered only on its root key may be
+recognized as drums from matching percussion sample/track metadata (or an
+explicit drum folder). The lane comes from the sample role, not a General MIDI
+drum number assigned to the root key. Ambiguous, sliced, gated or repitched
+samples remain pitched/unknown. This is metadata evidence, not listening or
+audio classification.
 
 The reported maxima use complete windows: 400 ms for momentary loudness
 and 3 s for short-term loudness. Each is `null` when the render is too
@@ -556,6 +645,6 @@ including when used together in a dry-run batch for one review and Undo.
 ### Critique a render, revise one thing, and A/B it
 
 1. Call `bounce_and_analyze` with `{"range":"loop","musical_review":true,"analyze_tracks":true}` (or use `"song"`). The original stays untouched. A loop's listening cues refer to that loop; its legacy beat-report MIDI checklist is labeled whole-project.
-2. Read `musical_review.cues`. A cue identifies tracks, absolute song times and ticks, a measured observation, and a question. Kick/bass alignment, actual rack choke groups and shared phrase onsets/pitches describe the **score**, not sound quality. Rendered stems can show simultaneous low-frequency energy, or level balance that changes under a mono 180 Hz–7 kHz monitor filter. Neither proves masking or simulates a specific speaker. Check coverage: at most 16 source stems, first three minutes of audio, bounded event/section scan; no audio claim on an unmeasured stem. Nothing is uploaded or sent to an audio model.
+2. Read `musical_review.cues`. A cue identifies tracks, absolute song times and ticks, a measured observation, and a question. Kick/bass alignment, actual rack choke groups and shared phrase onsets/pitches describe the **score**, not sound quality. Isolated dry stems can show simultaneous low-frequency energy, or level balance that changes under a mono 180 Hz–7 kHz monitor filter. With simple gain routes, cue windows must fit simultaneous possible Master paths; a block crossing a closed gain boundary is skipped. The raw stem peak/RMS still measures the isolated stem. Check `route_filter_mode`: active downstream bus/master processing or a dense route scan retains conservative whole-window evidence because effects may preserve signal over a gain boundary. Neither the filtered nor conservative cues prove masking, reconstruct the processed Master, or simulate a specific speaker. Check coverage: at most 16 diagnostic stems per page, first three minutes of listening-cue audio, bounded event/section scan; use explicit source pages for large mixes; no audio claim on an unmeasured stem. Nothing is uploaded or sent to an audio model.
 3. Preserve intentional pocket and familiar hooks. Pick **one** listening question; stage the smallest edit with `batch(dry_run:true)`. Take the cue's `audition` arguments, add that batch's `preview_id`, and call `audition_preview`. For a previously locked combination, omit start and bars to keep its protected range. The desktop offers the equivalent **Listening notes → Prepare A/B here** inside Co-Producer when a proposal is staged.
 4. Once status is ready, switch `original` / `proposed` at matched level in the same phrase. Ask the listener which works, including “no preference.” Discard an unconvincing idea. Only apply an approved, current preview; re-bounce the same settings to see what changed. Applying is one Undo step. A measurement is not a substitute for listening.

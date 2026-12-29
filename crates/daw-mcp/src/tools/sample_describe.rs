@@ -75,16 +75,59 @@ fn db(amp: f32) -> f64 {
     }
 }
 
-fn mono(audio: &DecodedAudio) -> Vec<f32> {
-    let (l, r) = (audio.left_slice(), audio.right_slice());
-    l.iter().zip(r).map(|(a, b)| 0.5 * (a + b)).collect()
+/// Keep stereo energy separate from the mono fold-down used for normal
+/// pitch analysis. Opposite-phase channels are not silent stereo audio.
+struct StereoProbe {
+    mid: Vec<f32>,
+    rms: f32,
+    mid_rms: f32,
+}
+
+impl StereoProbe {
+    fn new(left: &[f32], right: &[f32]) -> Self {
+        let frames = left.len().min(right.len());
+        let mut mid = Vec::with_capacity(frames);
+        let (mut energy, mut mid_energy) = (0., 0.);
+        for (&l, &r) in left.iter().zip(right) {
+            let m = 0.5 * (l + r);
+            mid.push(m);
+            energy += 0.5 * (f64::from(l).powi(2) + f64::from(r).powi(2));
+            mid_energy += f64::from(m).powi(2);
+        }
+        let n = frames.max(1) as f64;
+        Self {
+            mid,
+            rms: (energy / n).sqrt() as f32,
+            mid_rms: (mid_energy / n).sqrt() as f32,
+        }
+    }
+
+    fn mono_cancellation(&self) -> bool {
+        self.rms > 1e-6 && self.mid_rms < self.rms * 0.1
+    }
+
+    fn pitch(&self, left: &[f32], right: &[f32], sr: u32, near_peak: bool) -> Option<f64> {
+        if self.mono_cancellation() {
+            // A near-vanishing fold-down can contain an unrelated residual.
+            // Require independent tonal evidence on both channels instead
+            // of guessing a pitch from whichever channel is louder.
+            let a = pitch_after_peak(left, sr, near_peak)?;
+            let b = pitch_after_peak(right, sr, near_peak)?;
+            ((a - b).abs() <= 0.25).then_some((a + b) * 0.5)
+        } else {
+            pitch_after_peak(&self.mid, sr, near_peak)
+        }
+    }
 }
 
 /// Descriptors of decoded audio. `name` supplies filename BPM/key hints.
 pub(super) fn analyze(audio: &DecodedAudio, name: &str) -> Value {
     let sr = audio.sample_rate.max(1);
-    let x = mono(audio);
-    let duration = x.len() as f64 / f64::from(sr);
+    let (left, right) = (audio.left_slice(), audio.right_slice());
+    let frames = left.len().min(right.len());
+    let (left, right) = (&left[..frames], &right[..frames]);
+    let probe = StereoProbe::new(left, right);
+    let duration = frames as f64 / f64::from(sr);
     let (bpm, key) = name_hints(name);
     let lower = name.to_ascii_lowercase();
     let kind = if lower.contains("loop") || bpm.is_some() {
@@ -102,20 +145,27 @@ pub(super) fn analyze(audio: &DecodedAudio, name: &str) -> Value {
     if let Some(key) = key {
         v["name_key"] = json!(key);
     }
-    if x.is_empty() {
+    if frames == 0 {
         return v;
     }
     // One-millisecond peak envelope.
     let hop = (sr as usize / 1000).max(1);
-    let env = x
+    let env = left
         .chunks(hop)
-        .map(|c| c.iter().fold(0f32, |m, s| m.max(s.abs())))
+        .zip(right.chunks(hop))
+        .map(|(l, r)| l.iter().chain(r).fold(0f32, |m, s| m.max(s.abs())))
         .collect::<Vec<_>>();
+    let has_non_finite = left.iter().chain(right).any(|s| !s.is_finite());
+    if has_non_finite {
+        v["non_finite"] = json!(true);
+        v["silent"] = json!(false);
+        return v;
+    }
     let peak = env.iter().copied().fold(0f32, f32::max);
-    let rms = (x.iter().map(|s| f64::from(*s) * f64::from(*s)).sum::<f64>() / x.len() as f64).sqrt()
-        as f32;
     v["peak_dbfs"] = json!(db(peak));
-    v["rms_dbfs"] = json!(db(rms));
+    v["rms_dbfs"] = json!(db(probe.rms));
+    v["mono_fold_down_rms_dbfs"] = json!(db(probe.mid_rms));
+    v["mono_cancellation"] = json!(probe.mono_cancellation());
     if peak <= 1e-6 {
         v["silent"] = json!(true);
         return v;
@@ -149,7 +199,7 @@ pub(super) fn analyze(audio: &DecodedAudio, name: &str) -> Value {
     });
     v["bands_pct"] = json!({"sub":bands.sub_20_60_hz_pct,"bass":bands.bass_60_250_hz_pct,"low_mid":bands.low_mid_250_500_hz_pct,
         "mid":bands.mid_500_2k_hz_pct,"presence":bands.presence_2k_6k_hz_pct,"air":bands.air_6k_20k_hz_pct});
-    if let Some(midi) = detect_pitch(&x, sr, top * hop) {
+    if let Some(midi) = probe.pitch(left, right, sr, true) {
         v["pitch"] = pitch_json(midi);
     }
     v
@@ -161,20 +211,33 @@ fn pitch_json(midi: f64) -> Value {
     json!({"note":format_pitch(nearest as u8),"midi":nearest as u8,"cents":cents})
 }
 
-/// Fractional MIDI pitch of a decoded one-shot's sustained part, if tonal.
-pub(super) fn detect_audio_pitch(audio: &DecodedAudio) -> Option<f64> {
+/// Fractional MIDI pitch of the selected source interval's sustained part,
+/// if tonal. The caller supplies the same frame bounds as pad playback.
+pub(super) fn detect_audio_pitch(audio: &DecodedAudio, start: usize, end: usize) -> Option<f64> {
     let sr = audio.sample_rate.max(1);
-    let x = mono(audio);
+    let left = audio.left_slice().get(start..end)?;
+    let right = audio.right_slice().get(start..end)?;
+    StereoProbe::new(left, right).pitch(left, right, sr, false)
+}
+
+fn pitch_after_peak(x: &[f32], sr: u32, near_peak: bool) -> Option<f64> {
     let hop = (sr as usize / 1000).max(1);
-    let peak_at = x
-        .iter()
-        .enumerate()
-        .fold(
+    let (peak_at, peak) =
+        x.iter().enumerate().fold(
             (0, 0f32),
             |(i, m), (j, s)| if s.abs() > m { (j, s.abs()) } else { (i, m) },
-        )
-        .0;
-    detect_pitch(&x, sr, peak_at - peak_at % hop)
+        );
+    if peak <= 1e-6 {
+        return None;
+    }
+    let peak_at = if near_peak {
+        x.iter()
+            .position(|s| s.abs() >= peak * 0.99)
+            .unwrap_or(peak_at)
+    } else {
+        peak_at
+    };
+    detect_pitch(x, sr, peak_at - peak_at % hop)
 }
 
 /// YIN on the part after the transient, downsampled to about 12 kHz.
@@ -341,7 +404,7 @@ mod tests {
         }
         let low = analyze(&tone(50.0, 1.0, 44_100), "sub.wav");
         assert_eq!(low["tone"], "sub-heavy", "{low}");
-        let detected = detect_audio_pitch(&tone(49.0, 1.0, 48_000)).unwrap();
+        let detected = detect_audio_pitch(&tone(49.0, 1.0, 48_000), 0, 48_000).unwrap();
         // 49 Hz is G1 (MIDI 31): F is two semitones down, F2 ten up.
         assert!((tuning_shift(detected, "F").unwrap() - (-2.0)).abs() < 0.2);
         assert!((tuning_shift(detected, "F2").unwrap() - 10.0).abs() < 0.2);
@@ -356,13 +419,29 @@ mod tests {
                 (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
             })
             .collect::<Vec<_>>();
-        let audio = DecodedAudio::from_channels(48_000, noise.clone(), noise, Vec::new());
+        let audio = DecodedAudio::from_channels(48_000, noise.clone(), noise.clone(), Vec::new());
         let v = analyze(&audio, "hat.wav");
         assert!(v.get("pitch").is_none(), "{v}");
         assert_eq!(v["tone"], "bright", "{v}");
+        let side = noise.iter().map(|&v| -v).collect();
+        let audio = DecodedAudio::from_channels(48_000, noise, side, Vec::new());
+        let v = analyze(&audio, "side noise.wav");
+        assert_eq!(v["mono_cancellation"], true);
+        assert_ne!(v["silent"], true);
+        assert!(v.get("pitch").is_none(), "{v}");
+        assert!(detect_audio_pitch(&audio, 0, 24_000).is_none());
         let silent =
             DecodedAudio::from_channels(48_000, vec![0.0; 4800], vec![0.0; 4800], Vec::new());
         assert_eq!(analyze(&silent, "x.wav")["silent"], true);
+        let nan = DecodedAudio::from_channels(
+            48_000,
+            vec![f32::NAN; 480],
+            vec![f32::NAN; 480],
+            Vec::new(),
+        );
+        let nan_report = analyze(&nan, "nan.wav");
+        assert_eq!(nan_report["non_finite"], true, "{nan_report}");
+        assert_eq!(nan_report["silent"], false, "{nan_report}");
     }
 
     #[test]

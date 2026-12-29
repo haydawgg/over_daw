@@ -538,9 +538,17 @@ pub fn export_project_to_wav_with_options(
             stem_taps: &[],
             audible_ids: &[],
             is_track_render: false,
+            respect_solo: false,
         },
     )
 }
+
+/// The shared desktop/engine capture budget for a protected musical
+/// comparison. Eight slow bars can easily exceed thirty seconds; the
+/// desktop already bounds these excerpts to two minutes.
+pub const COMPARISON_SAMPLE_RATE: u32 = 48_000;
+pub const MAX_COMPARISON_SECS: u32 = 120;
+pub const MAX_COMPARISON_FRAMES: u64 = COMPARISON_SAMPLE_RATE as u64 * MAX_COMPARISON_SECS as u64;
 
 /// Render a full 48 kHz verification master and keep one short, interleaved
 /// stereo excerpt before quantization. Both outputs share the same DSP pass,
@@ -554,7 +562,7 @@ pub fn export_comparison(
     project
         .validate_loop_budgets()
         .map_err(ExportError::LoopBudgetExceeded)?;
-    if start >= end || end - start > 48_000 * 30 {
+    if start >= end || end - start > MAX_COMPARISON_FRAMES {
         return Err(ExportError::RangeTooLarge);
     }
     let mut excerpt = Excerpt {
@@ -567,7 +575,7 @@ pub fn export_comparison(
         project,
         path,
         ExportConfig {
-            sample_rate: 48_000,
+            sample_rate: COMPARISON_SAMPLE_RATE,
             range: ExportRange::FullSong,
             format: WavFormat::Pcm16,
             tail_secs: 0.5,
@@ -583,6 +591,7 @@ pub fn export_comparison(
             stem_taps: &[],
             audible_ids: &[],
             is_track_render: false,
+            respect_solo: false,
         },
         WavFormat::Pcm16,
         Some(&mut excerpt),
@@ -594,6 +603,17 @@ struct Excerpt {
     start: u64,
     end: u64,
     samples: Vec<f32>,
+}
+
+/// A static VCA mute closes the same gate as an explicit track mute,
+/// including pre-fader sends and detector feeds. A zero VCA fader does
+/// not close that gate. Match the graph's valid VCA assignment check.
+fn muted_for_render(project: &Project, track: &daw_core::Track) -> bool {
+    track.muted
+        || track
+            .vca
+            .and_then(|id| project.track(id))
+            .is_some_and(|vca| vca.is_vca() && vca.muted)
 }
 
 /// The audible closure of a render tapped at `taps`: the tapped nodes,
@@ -626,7 +646,7 @@ pub fn audible_dependency_ids(project: &Project, taps: &[u64]) -> Vec<u64> {
                 grew = true;
                 continue;
             }
-            if track.muted && !taps.contains(&track.id) {
+            if muted_for_render(project, track) && !taps.contains(&track.id) {
                 continue;
             }
             let member_of_audible_bus = track.output_bus.is_some_and(|bus| audible.contains(&bus));
@@ -666,14 +686,21 @@ pub fn audible_dependency_ids(project: &Project, taps: &[u64]) -> Vec<u64> {
     audible
 }
 
+/// Tracks whose media or devices the native offline Master render needs.
 /// Work back from the master, keeping sends and detector feeds that
-/// bypass an otherwise muted parent.
-pub(crate) fn master_dependencies(project: &Project) -> Vec<u64> {
+/// bypass an otherwise muted parent, then apply the same solo and track
+/// limits as the render. Hardware-only routes without a Master dependency
+/// are excluded. This is possible signal-path coverage, not a waveform or
+/// exact loudness analysis.
+#[must_use]
+pub fn master_render_dependency_ids(project: &Project) -> Vec<u64> {
     let mut taps: Vec<_> = project
         .tracks
         .iter()
         .filter(|track| {
-            !track.muted && track.output_bus.is_none() && track.hardware_output.is_none()
+            !muted_for_render(project, track)
+                && track.output_bus.is_none()
+                && track.hardware_output.is_none()
         })
         .map(|track| track.id)
         .collect();
@@ -682,9 +709,32 @@ pub(crate) fn master_dependencies(project: &Project) -> Vec<u64> {
             .master_effects
             .iter()
             .filter(|cfg| !cfg.bypassed)
-            .filter_map(|cfg| cfg.sidechain_track_id),
+            .filter_map(|cfg| cfg.sidechain_track_id)
+            .filter(|id| {
+                project
+                    .track(*id)
+                    .is_some_and(|track| !muted_for_render(project, track))
+            }),
     );
-    audible_dependency_ids(project, &taps)
+    let dependencies = audible_dependency_ids(project, &taps);
+    let any_solo = project
+        .tracks
+        .iter()
+        .take(MAX_TRACKS)
+        .any(|track| track.solo && !track.is_return());
+    project
+        .tracks
+        .iter()
+        .take(MAX_TRACKS)
+        .filter(|track| {
+            !track.muted
+                && dependencies.contains(&track.id)
+                && (!any_solo
+                    || track.is_return()
+                    || daw_core::Track::solo_audible(track, &project.tracks))
+        })
+        .map(|track| track.id)
+        .collect()
 }
 
 /// Renders selected instrument and audio tracks together to a stereo WAV.
@@ -704,6 +754,30 @@ pub fn export_tracks_to_wav(
     config: ExportConfig,
     options: ExportOptions<'_>,
     track_ids: &[u64],
+) -> Result<ExportSummary, ExportError> {
+    export_tracks_inner(project, path, config, options, track_ids, false)
+}
+
+/// Renders diagnostic taps (e.g. Co-Producer bus-first diagnostics) while
+/// preserving effective solo and mute gates so solo-excluded members are not
+/// reintroduced into a group or return measurement.
+pub fn export_diagnostic_tracks_to_wav(
+    project: &Project,
+    path: &Path,
+    config: ExportConfig,
+    options: ExportOptions<'_>,
+    track_ids: &[u64],
+) -> Result<ExportSummary, ExportError> {
+    export_tracks_inner(project, path, config, options, track_ids, true)
+}
+
+fn export_tracks_inner(
+    project: &Project,
+    path: &Path,
+    config: ExportConfig,
+    options: ExportOptions<'_>,
+    track_ids: &[u64],
+    respect_solo: bool,
 ) -> Result<ExportSummary, ExportError> {
     let mut taps: Vec<u64> = Vec::new();
     for &id in track_ids {
@@ -743,7 +817,22 @@ pub fn export_tracks_to_wav(
         }
     }
 
-    let audible = audible_dependency_ids(project, &taps);
+    let mut audible = audible_dependency_ids(project, &taps);
+    if respect_solo {
+        let any_solo = project
+            .tracks
+            .iter()
+            .take(MAX_TRACKS)
+            .any(|track| track.solo && !track.is_return());
+        audible.retain(|id| {
+            project.track(*id).is_some_and(|track| {
+                !muted_for_render(project, track)
+                    && (!any_solo
+                        || track.is_return()
+                        || daw_core::Track::solo_audible(track, &project.tracks))
+            })
+        });
+    }
 
     render_to_wav(
         project,
@@ -758,6 +847,7 @@ pub fn export_tracks_to_wav(
             stem_taps: &taps,
             audible_ids: &audible,
             is_track_render: true,
+            respect_solo,
         },
     )
 }
@@ -777,6 +867,7 @@ struct TrackRenderFlags<'a> {
     /// Tracks kept unmuted so the tapped nodes render as in the full mix.
     audible_ids: &'a [u64],
     is_track_render: bool,
+    respect_solo: bool,
 }
 
 fn render_to_wav(
@@ -1344,11 +1435,16 @@ fn render_to_wav_inner(
     // Track/stem/freeze renders are summation ingredients: never let the
     // mix-bus soft clipper reshape them before they are summed again.
     engine.disable_clap_swap_budget();
+    engine.exclude_hardware_monitor();
     if preserve_headroom || track_flags.is_track_render {
         engine.disable_output_soft_clip();
     }
     if !track_flags.stem_taps.is_empty() {
-        engine.prepare_stem_render(track_flags.stem_taps, track_flags.audible_ids);
+        engine.prepare_stem_render(
+            track_flags.stem_taps,
+            track_flags.audible_ids,
+            track_flags.respect_solo,
+        );
     }
 
     let mut offline = OfflineMounts {
@@ -1362,13 +1458,8 @@ fn render_to_wav_inner(
     // capped at `max_auto_tail_frames`).
     let mut chain_tails = std::collections::HashMap::new();
     let mut master_tail_frames = 0_u64;
-    let any_solo = render_project
-        .tracks
-        .iter()
-        .take(MAX_TRACKS)
-        .any(|track| track.solo && !track.is_return());
     let rendering_stems = !track_flags.stem_taps.is_empty();
-    let master_ids = master_dependencies(render_project);
+    let master_ids = master_render_dependency_ids(render_project);
     for track in render_project
         .tracks
         .iter()
@@ -1378,11 +1469,7 @@ fn render_to_wav_inner(
                 && (if rendering_stems {
                     track_flags.audible_ids.contains(&track.id)
                 } else {
-                    !track.muted
-                        && master_ids.contains(&track.id)
-                        && (!any_solo
-                            || track.is_return()
-                            || daw_core::Track::solo_audible(track, &render_project.tracks))
+                    master_ids.contains(&track.id)
                 })
         })
     {
@@ -1958,7 +2045,7 @@ fn validate_destination(
     let project_dir = project_path.and_then(Path::parent);
     for sample in crate::sample_refs::project_sample_paths(project) {
         let source = match project_dir {
-            Some(dir) => dir.join(sample),
+            Some(dir) => daw_core::file_io::project_media_path(dir, &sample),
             None => sample.into(),
         };
         if paths_refer_to_same_file(path, &source)? {

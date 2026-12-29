@@ -247,6 +247,19 @@ impl Project {
         let edges: Vec<u64> = before.into_iter().chain([end_tick]).collect();
         self.anchor_automation_for_edit(start_tick, end_tick, &edges, false);
         let removed = end_tick - start_tick;
+        // Snapshot active, authored MIDI state before discarding the span.
+        // A removed section may have been the only place that selected the
+        // next instrument or released an earlier pitch bend / pedal.
+        let mut state_work = MAX_COMPILED_CONTROL_EVENTS;
+        let setup: Vec<_> = self
+            .tracks
+            .iter()
+            .filter_map(|track| {
+                let points =
+                    control_time::ripple_cut_setup(track, start_tick, end_tick, &mut state_work);
+                (!points.is_empty()).then_some((track.id, points))
+            })
+            .collect();
         let tempo = self.tempo_map();
         // The tempo map after deletion, precomputed so shifted
         // fixed-tempo clips can be retimed from their old start to their
@@ -494,6 +507,27 @@ impl Project {
             }
         }
         self.next_id = next_id;
+        for (track_id, mut points) in setup {
+            // An explicit one-tick controller clip works even if the entire
+            // old setup clip was removed or the next note starts after a gap.
+            // Keep it first among surviving clips at this join so stable
+            // bank/PC ordering precedes their authored boundary events.
+            if let Some(id) = self.add_clip(track_id, "MIDI state at section cut", start_tick, 1) {
+                for point in &mut points {
+                    point.id = self.allocate_id();
+                }
+                let track = self.track_mut(track_id).expect("Setup track exists");
+                let mut clip = track.clips.pop().expect("New setup clip");
+                debug_assert_eq!(clip.id, id);
+                clip.control_events = points;
+                let insert = track
+                    .clips
+                    .iter()
+                    .position(|c| c.start_tick >= start_tick)
+                    .unwrap_or(track.clips.len());
+                track.clips.insert(insert, clip);
+            }
+        }
         self.master_volume_automation
             .points
             .retain(|p| !(start_tick..end_tick).contains(&p.tick));
@@ -585,6 +619,30 @@ impl Project {
 
         // Snapshot the section (IDs are placeholders, reassigned on insert).
         let mut midi_copies: Vec<(usize, Clip)> = Vec::new();
+        // Carry the known receiver state at the two copy seams, not just
+        // the contents of clips intersecting the copied musical range.
+        let mut state_work = MAX_COMPILED_CONTROL_EVENTS;
+        let mut midi_state_copies = Vec::new();
+        for track in &self.tracks {
+            let (entry, resume) = control_time::copy_time_setups(
+                track,
+                start_tick,
+                end_tick,
+                dest_tick,
+                &mut state_work,
+            );
+            if !entry.is_empty() {
+                midi_state_copies.push((track.id, dest_tick, "MIDI state at section copy", entry));
+            }
+            if !resume.is_empty() {
+                midi_state_copies.push((
+                    track.id,
+                    dest_tick.saturating_add(len),
+                    "MIDI state at section copy resume",
+                    resume,
+                ));
+            }
+        }
         let mut audio_copies: Vec<(usize, AudioClip)> = Vec::new();
         // The baked file cannot play copies made from the source range.
         // insert_time separately drops freezes straddling the destination.
@@ -833,6 +891,23 @@ impl Project {
             }
             self.tracks[index].clips.push(copy);
         }
+        for (track_id, tick, name, mut points) in midi_state_copies {
+            if let Some(id) = self.add_clip(track_id, name, tick, 1) {
+                for point in &mut points {
+                    point.id = self.allocate_id();
+                }
+                let track = self.track_mut(track_id).expect("Setup track exists");
+                let mut clip = track.clips.pop().expect("New setup clip");
+                debug_assert_eq!(clip.id, id);
+                clip.control_events = points;
+                let insert = track
+                    .clips
+                    .iter()
+                    .position(|c| c.start_tick >= tick)
+                    .unwrap_or(track.clips.len());
+                track.clips.insert(insert, clip);
+            }
+        }
         for (index, mut copy) in audio_copies {
             copy.id = self.allocate_id();
             self.tracks[index].audio_clips.push(copy);
@@ -895,7 +970,13 @@ impl Project {
         // original tempo/meter.
         let start_bpm = tempo.bpm_at_tick(start_tick);
         let end_bpm = tempo.bpm_at_tick(end_tick - 1);
-        if (start_bpm - self.tempo_map().bpm_at_tick(dest_tick)).abs() > f64::EPSILON
+        // Tick zero is represented by the transport's base settings, not
+        // an entry in either map (normalization discards zero-tick points).
+        // Prepending a section must therefore replace those base settings;
+        // the captured destination tempo/meter is restored after the copy.
+        if dest_tick == 0 {
+            self.transport.bpm = start_bpm;
+        } else if (start_bpm - self.tempo_map().bpm_at_tick(dest_tick)).abs() > f64::EPSILON
             || (start_bpm - end_bpm).abs() > f64::EPSILON
         {
             self.tempo_points.push(TempoPoint {
@@ -911,7 +992,9 @@ impl Project {
         }
         let start_meter = meter.at(start_tick);
         let end_meter = meter.at(end_tick - 1);
-        if start_meter != self.signature_map().at(dest_tick) || start_meter != end_meter {
+        if dest_tick == 0 {
+            self.transport.time_signature = start_meter;
+        } else if start_meter != self.signature_map().at(dest_tick) || start_meter != end_meter {
             self.signature_points.push(crate::SignaturePoint {
                 tick: dest_tick,
                 signature: start_meter,

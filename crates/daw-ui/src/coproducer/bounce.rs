@@ -293,12 +293,66 @@ pub(super) fn draw_report(ui: &mut egui::Ui, report: &Value) {
         }
         let coverage = &report["stem_coverage"];
         if coverage["enabled"] == true {
-            ui.small(format!(
-                "Tracks measured {} of {} · {} skipped · {} failed",
-                coverage["measured"], coverage["eligible"], coverage["skipped"], coverage["failed"]
-            ));
+            let scope = coverage["scope"].as_str().unwrap_or("tracks");
+            let scope_label = match scope {
+                "buses" => "Bus taps",
+                "selected" => "Selected taps",
+                _ => "Tracks",
+            };
+            let offset = coverage["offset"].as_u64().unwrap_or(0);
+            let status = coverage["status"].as_str().unwrap_or("");
+            if offset > 0 || matches!(status, "page_complete" | "page_with_failures") {
+                ui.small(format!(
+                    "{scope_label} measured {} of {} (offset {offset}) · {} failed · {status}",
+                    coverage["measured"], coverage["eligible"], coverage["failed"]
+                ));
+            } else {
+                ui.small(format!(
+                    "{scope_label} measured {} of {} · {} skipped · {} failed",
+                    coverage["measured"],
+                    coverage["eligible"],
+                    coverage["skipped"],
+                    coverage["failed"]
+                ));
+            }
+            if scope == "buses" {
+                let total_sources = coverage["eligible_source_tracks"].as_u64().unwrap_or(0);
+                let unmeasured = coverage["unmeasured_source_ids"]
+                    .as_array()
+                    .map_or(0, Vec::len);
+                let uncovered = coverage["uncovered_direct_source_ids"]
+                    .as_array()
+                    .map_or(0, Vec::len);
+                if uncovered > 0 {
+                    ui.small(format!(
+                        "{total_sources} source tracks ({unmeasured} unmeasured; {uncovered} bypass measured buses)"
+                    ));
+                } else {
+                    ui.small(format!(
+                        "{total_sources} source tracks ({unmeasured} unmeasured)"
+                    ));
+                }
+            }
+            if status == "budget_exhausted" {
+                let master_label = if report["partial"] == true {
+                    "Incomplete bounce published (media omitted)."
+                } else {
+                    "Master rendered."
+                };
+                let unmeasured_label = match scope {
+                    "buses" => "buses",
+                    "selected" => "selected taps",
+                    _ => "tracks",
+                };
+                ui.weak(format!(
+                    "{master_label} Optional stem analysis reached its time budget; unmeasured {unmeasured_label} are not silent."
+                ));
+            }
+            if let Some(next) = coverage["next_offset"].as_u64() {
+                ui.small(format!("Next diagnostic page: offset {next} (or request the reported pending IDs)."));
+            }
         } else {
-            ui.small("Track analysis was off for this bounce.");
+            ui.small("Diagnostic stem analysis was off for this bounce.");
         }
         for message in report["diagnostics"]
             .as_array()

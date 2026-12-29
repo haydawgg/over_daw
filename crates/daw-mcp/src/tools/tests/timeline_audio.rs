@@ -343,3 +343,367 @@ fn apply_preview_rejects_place_audio_sample_when_wav_changes_after_dry_run() {
     assert!(err.contains("Source audio changed"), "{err}");
     assert!(h.project.track(track).unwrap().audio_clips.is_empty());
 }
+
+#[test]
+fn existing_edited_audio_clip_receipt_checks_unchanged_path_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("Owned.wav");
+    write_test_stereo_wav(&wav, 48_000, &vec![0.1; 12_000], &vec![0.1; 12_000]);
+    let bytes = std::fs::read(&wav).unwrap();
+    let mut h = TestHost::default();
+    let track = h.project.tracks[0].id;
+    let clip = h
+        .project
+        .add_audio_clip(track, "Owned", wav.to_str().unwrap(), 0, 480)
+        .unwrap();
+    let original = h.project.to_json_pretty().unwrap();
+    let staged = call(&mut h,"batch",json!({"dry_run":true,"actions":[
+        {"tool":"edit_audio_clips","args":{"track":track,"clip_id":clip,"operation":"gain","gain":0.64}}
+    ]})).unwrap();
+    assert_eq!(h.project.to_json_pretty().unwrap(), original);
+    write_test_stereo_wav(&wav, 48_000, &vec![0.25; 12_000], &vec![0.25; 12_000]);
+    let args = json!({"preview_id": staged["preview_id"]});
+    let err = call(&mut h, "apply_preview", args.clone()).unwrap_err();
+    assert!(err.contains("Source audio changed"), "{err}");
+    assert_eq!(h.project.to_json_pretty().unwrap(), original);
+    std::fs::write(&wav, bytes).unwrap();
+    call(&mut h, "apply_preview", args).unwrap();
+    assert_eq!(h.project.audio_clip(track, clip).unwrap().gain, 0.64);
+}
+
+#[test]
+fn mixing_existing_audio_checks_its_source_but_not_an_unrelated_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("Pulse.wav");
+    let other = dir.path().join("Unrelated.wav");
+    write_test_stereo_wav(&wav, 48_000, &[0.1; 480], &[0.1; 480]);
+    write_test_stereo_wav(&other, 48_000, &[0.2; 480], &[0.2; 480]);
+    let old_bytes = std::fs::read(&wav).unwrap();
+    let mut h = TestHost::default();
+    let track = h.project.tracks[0].id;
+    let other_track = h.project.add_track("Unrelated").unwrap();
+    h.project
+        .add_audio_clip(track, "Pulse", wav.to_str().unwrap(), 0, 480)
+        .unwrap();
+    h.project
+        .add_audio_clip(other_track, "Unrelated", other.to_str().unwrap(), 0, 480)
+        .unwrap();
+    let original = h.project.clone();
+    let dry = call(
+        &mut h,
+        "batch",
+        json!({"dry_run":true,"actions":[
+            {"tool":"set_track_mix","args":{"track":track,"volume":0.32}}
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(h.project, original);
+    write_test_stereo_wav(&wav, 48_000, &[0.4; 480], &[0.4; 480]);
+    let args = json!({"preview_id":dry["preview_id"]});
+    let err = call(&mut h, "apply_preview", args.clone()).unwrap_err();
+    assert!(err.contains("Source audio changed"), "{err}");
+    assert_eq!(h.project, original);
+    assert_eq!(h.edits.undo_len(), 0);
+    std::fs::write(&wav, old_bytes).unwrap();
+    // This is a local changed-track receipt, not an entire mix snapshot.
+    write_test_stereo_wav(&other, 48_000, &[0.5; 480], &[0.5; 480]);
+    call(&mut h, "apply_preview", args).unwrap();
+    assert_eq!(h.project.track(track).unwrap().volume, 0.32);
+    call(&mut h, "undo", json!({})).unwrap();
+    assert_eq!(h.project, original);
+}
+
+#[test]
+fn group_mix_approval_binds_nested_audio_members_but_not_unrelated_media() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("Printed.wav");
+    let other = dir.path().join("Unrelated.wav");
+    write_test_stereo_wav(&source, 48_000, &[0.2; 480], &[0.2; 480]);
+    write_test_stereo_wav(&other, 48_000, &[0.1; 480], &[0.1; 480]);
+    let original_bytes = std::fs::read(&source).unwrap();
+    let mut h = TestHost::default();
+    let member = h.project.tracks[0].id;
+    let inner = h.project.add_group_track("Keys").unwrap();
+    let group = h.project.add_group_track("Music bus").unwrap();
+    let other_track = h.project.add_track("Unrelated").unwrap();
+    assert!(h.project.set_output_bus(member, Some(inner)));
+    assert!(h.project.set_output_bus(inner, Some(group)));
+    h.project
+        .add_audio_clip(member, "Printed", source.to_str().unwrap(), 0, 480)
+        .unwrap();
+    h.project
+        .add_audio_clip(other_track, "Other", other.to_str().unwrap(), 0, 480)
+        .unwrap();
+    let original = h.project.clone();
+    let depth = h.edits.undo_len();
+    let staged = call(
+        &mut h,
+        "batch",
+        json!({"dry_run":true,"actions":[
+            {"tool":"set_track_mix","args":{"track":group,"volume":0.37,"pan":0.25}}
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(h.project, original);
+    let approval = json!({"preview_id":staged["preview_id"]});
+    write_test_stereo_wav(&source, 48_000, &[0.45; 480], &[0.45; 480]);
+    let err = call(&mut h, "apply_preview", approval.clone()).unwrap_err();
+    assert!(err.contains("Source audio changed"), "{err}");
+    assert_eq!(h.project, original);
+    assert_eq!(h.edits.undo_len(), depth);
+    std::fs::write(&source, original_bytes).unwrap();
+    // A genuinely unrelated file does not become part of a targeted bus edit.
+    write_test_stereo_wav(&other, 48_000, &[0.6; 480], &[0.6; 480]);
+    call(&mut h, "apply_preview", approval).unwrap();
+    assert_eq!(h.project.track(group).unwrap().volume, 0.37);
+    assert_eq!(h.edits.undo_len(), depth + 1);
+    call(&mut h, "undo", json!({})).unwrap();
+    assert_eq!(h.project, original);
+}
+
+#[test]
+fn sidechain_compressor_approval_binds_unchanged_detector_media() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("Detector.wav");
+    write_test_stereo_wav(&source, 48_000, &[0.8; 480], &[0.8; 480]);
+    let original_bytes = std::fs::read(&source).unwrap();
+    let mut h = TestHost::default();
+    let target = h.project.tracks[0].id;
+    let detector = h.project.add_track("Detector").unwrap();
+    let silent = h.project.add_group_track("Detector-only bus").unwrap();
+    h.project.track_mut(silent).unwrap().volume = 0.;
+    assert!(h.project.set_output_bus(detector, Some(silent)));
+    h.project
+        .add_audio_clip(detector, "Detector", source.to_str().unwrap(), 0, 480)
+        .unwrap();
+    call(
+        &mut h,
+        "mount_plugin",
+        json!({"track":target,"plugin":"compressor","slot":"effect","sidechain_source":detector}),
+    )
+    .unwrap();
+    let original = h.project.clone();
+    let depth = h.edits.undo_len();
+    let staged=call(&mut h,"batch",json!({"dry_run":true,"actions":[
+        {"tool":"set_plugin_params","args":{"track":target,"slot":"effect","effect_index":0,"params":{"Threshold":-34,"Ratio":10}}}
+    ]})).unwrap();
+    assert_eq!(h.project, original);
+    let args = json!({"preview_id":staged["preview_id"]});
+    write_test_stereo_wav(&source, 48_000, &[0.01; 480], &[0.01; 480]);
+    let err = call(&mut h, "apply_preview", args.clone()).unwrap_err();
+    assert!(err.contains("Source audio changed"), "{err}");
+    assert_eq!(h.project, original);
+    assert_eq!(h.edits.undo_len(), depth);
+    std::fs::write(&source, original_bytes).unwrap();
+    call(&mut h, "apply_preview", args).unwrap();
+    assert_eq!(h.edits.undo_len(), depth + 1);
+    assert_ne!(h.project, original);
+    call(&mut h, "undo", json!({})).unwrap();
+    assert_eq!(h.project, original);
+}
+
+#[test]
+fn master_fader_approval_binds_audible_group_sources_but_not_nonsolo_tracks() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("Grain.wav");
+    let excluded = dir.path().join("Parked.wav");
+    write_test_stereo_wav(&source, 48_000, &[0.2; 480], &[0.3; 480]);
+    write_test_stereo_wav(&excluded, 48_000, &[0.1; 480], &[0.1; 480]);
+    let original_bytes = std::fs::read(&source).unwrap();
+    let mut h = TestHost::default();
+    let member = h.project.tracks[0].id;
+    let bus = h.project.add_group_track("Audition").unwrap();
+    let parked = h.project.add_track("Parked").unwrap();
+    assert!(h.project.set_output_bus(member, Some(bus)));
+    h.project.track_mut(bus).unwrap().solo = true;
+    h.project
+        .add_audio_clip(member, "Grain", source.to_str().unwrap(), 0, 480)
+        .unwrap();
+    h.project
+        .add_audio_clip(parked, "Parked", excluded.to_str().unwrap(), 0, 480)
+        .unwrap();
+    let original = h.project.clone();
+    let depth = h.edits.undo_len();
+    let staged = call(
+        &mut h,
+        "batch",
+        json!({"dry_run":true,"actions":[
+            {"tool":"set_track_mix","args":{"track":"master","volume":0.47,"mono":true}}
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(h.project, original);
+    let approval = json!({"preview_id":staged["preview_id"]});
+    write_test_stereo_wav(&source, 48_000, &[0.7; 480], &[0.4; 480]);
+    let err = call(&mut h, "apply_preview", approval.clone()).unwrap_err();
+    assert!(err.contains("Source audio changed"), "{err}");
+    assert_eq!(h.project, original);
+    assert_eq!(h.edits.undo_len(), depth);
+    std::fs::write(&source, original_bytes).unwrap();
+    write_test_stereo_wav(&excluded, 48_000, &[0.6; 480], &[0.6; 480]);
+    call(&mut h, "apply_preview", approval).unwrap();
+    assert_eq!(h.project.master_volume, 0.47);
+    assert!(h.project.master_mono);
+    assert_eq!(h.edits.undo_len(), depth + 1);
+    call(&mut h, "undo", json!({})).unwrap();
+    assert_eq!(h.project, original);
+}
+
+#[test]
+fn master_compressor_approval_binds_detector_only_source_but_not_muted_tracks() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("Detector.wav");
+    let excluded = dir.path().join("Muted.wav");
+    write_test_stereo_wav(&source, 48_000, &[0.8; 480], &[0.8; 480]);
+    write_test_stereo_wav(&excluded, 48_000, &[0.2; 480], &[0.2; 480]);
+    let original_bytes = std::fs::read(&source).unwrap();
+    let mut h = TestHost::default();
+    let detector = h.project.add_track("Detector").unwrap();
+    let dry = h.project.add_group_track("Detector-only bus").unwrap();
+    let parked = h.project.add_track("Muted").unwrap();
+    h.project.track_mut(dry).unwrap().volume = 0.;
+    h.project.track_mut(parked).unwrap().muted = true;
+    assert!(h.project.set_output_bus(detector, Some(dry)));
+    h.project
+        .add_audio_clip(detector, "Detector", source.to_str().unwrap(), 0, 480)
+        .unwrap();
+    h.project
+        .add_audio_clip(parked, "Muted", excluded.to_str().unwrap(), 0, 480)
+        .unwrap();
+    call(
+        &mut h,
+        "mount_plugin",
+        json!({"track":"master","slot":"effect","plugin":"compressor","sidechain_source":detector}),
+    )
+    .unwrap();
+    let original = h.project.clone();
+    let depth = h.edits.undo_len();
+    let staged=call(&mut h,"batch",json!({"dry_run":true,"actions":[
+        {"tool":"set_plugin_params","args":{"track":"master","slot":"effect","effect_index":0,"params":{"Threshold":-32,"Ratio":9}}}
+    ]})).unwrap();
+    assert_eq!(h.project, original);
+    let approval = json!({"preview_id":staged["preview_id"]});
+    write_test_stereo_wav(&source, 48_000, &[0.01; 480], &[0.01; 480]);
+    let err = call(&mut h, "apply_preview", approval.clone()).unwrap_err();
+    assert!(err.contains("Source audio changed"), "{err}");
+    assert_eq!(h.project, original);
+    assert_eq!(h.edits.undo_len(), depth);
+    std::fs::write(&source, original_bytes).unwrap();
+    write_test_stereo_wav(&excluded, 48_000, &[0.5; 480], &[0.5; 480]);
+    call(&mut h, "apply_preview", approval).unwrap();
+    assert_ne!(h.project.master_effects, original.master_effects);
+    assert_eq!(h.edits.undo_len(), depth + 1);
+    call(&mut h, "undo", json!({})).unwrap();
+    assert_eq!(h.project, original);
+}
+
+#[cfg(unix)]
+#[test]
+fn reopened_windows_clip_verifies_the_same_recording_that_renders() {
+    let dir = tempfile::tempdir().unwrap();
+    let media = dir.path().join("Media");
+    std::fs::create_dir(&media).unwrap();
+    let wav = media.join("print.wav");
+    write_test_stereo_wav(&wav, 48_000, &[0.1; 480], &[0.1; 480]);
+    let original_bytes = std::fs::read(&wav).unwrap();
+    let mut h = TestHost {
+        project_path: Some(dir.path().join("session.overdaw.json")),
+        ..TestHost::default()
+    };
+    let t = h.project.tracks[0].id;
+    h.project
+        .add_audio_clip(t, "Print", r"Media\print.wav", 0, 480)
+        .unwrap();
+    let initial = h.project.clone();
+    let depth = h.edits.undo_len();
+    let staged = call(&mut h, "batch", json!({"dry_run":true, "actions":[{"tool":"set_track_mix","args":{"track":t,"volume":0.41}}]})).unwrap();
+    let approval = json!({"preview_id": staged["preview_id"]});
+    write_test_stereo_wav(&wav, 48_000, &[0.6; 480], &[0.3; 480]);
+    let err = call(&mut h, "apply_preview", approval.clone()).unwrap_err();
+    assert!(err.contains("Source audio changed"), "{err}");
+    assert_eq!(h.project, initial);
+    assert_eq!(h.edits.undo_len(), depth);
+    std::fs::write(&wav, &original_bytes).unwrap();
+    // A real filename containing a backslash takes precedence on Unix. If one
+    // appears after staging, the renderer will select those bytes instead.
+    let literal = dir.path().join(r"Media\print.wav");
+    write_test_stereo_wav(&literal, 48_000, &[0.4; 480], &[0.2; 480]);
+    assert!(
+        call(&mut h, "apply_preview", approval.clone())
+            .unwrap_err()
+            .contains("Source audio changed")
+    );
+    assert_eq!(h.project, initial);
+    std::fs::remove_file(literal).unwrap();
+    call(&mut h, "apply_preview", approval).unwrap();
+    assert_eq!(h.project.track(t).unwrap().volume, 0.41);
+    assert_eq!(h.edits.undo_len(), depth + 1);
+}
+
+#[test]
+fn vca_edit_receipt_binds_member_audio_but_not_unrelated_tracks() {
+    let dir = tempfile::tempdir().unwrap();
+    let member_wav = dir.path().join("member.wav");
+    let other_wav = dir.path().join("other.wav");
+    write_test_stereo_wav(&member_wav, 48_000, &[0.2; 480], &[0.2; 480]);
+    write_test_stereo_wav(&other_wav, 48_000, &[0.2; 480], &[0.2; 480]);
+    let orig_member = std::fs::read(&member_wav).unwrap();
+    let mut h = TestHost {
+        project_path: Some(dir.path().join("song.overdaw.json")),
+        ..TestHost::default()
+    };
+    let member = h.project.tracks[0].id;
+    let other = h.project.add_track("Unrelated").unwrap();
+    let vca = h.project.add_vca_track("VCA").unwrap();
+    assert!(h.project.set_track_vca(member, Some(vca)));
+    h.project
+        .add_audio_clip(member, "Member", member_wav.to_string_lossy(), 0, 480)
+        .unwrap();
+    h.project
+        .add_audio_clip(other, "Other", other_wav.to_string_lossy(), 0, 480)
+        .unwrap();
+    let depth = h.edits.undo_len();
+    let staged = call(&mut h, "batch", json!({"dry_run":true, "actions":[{"tool":"set_track_mix","args":{"track":vca,"volume":0.5}}]})).unwrap();
+    let approval = json!({"preview_id": staged["preview_id"]});
+    // Replacing unrelated media still approves.
+    write_test_stereo_wav(&other_wav, 48_000, &[0.7; 480], &[0.7; 480]);
+    // Replacing controlled member media rejects without adding undo.
+    write_test_stereo_wav(&member_wav, 48_000, &[0.6; 480], &[0.6; 480]);
+    let err = call(&mut h, "apply_preview", approval.clone()).unwrap_err();
+    assert!(err.contains("Source audio changed"), "{err}");
+    assert_eq!(h.edits.undo_len(), depth);
+    // Restoring member media allows approval even though unrelated media changed.
+    std::fs::write(&member_wav, orig_member).unwrap();
+    call(&mut h, "apply_preview", approval).unwrap();
+    assert_eq!(h.project.track(vca).unwrap().volume, 0.5);
+    assert_eq!(h.edits.undo_len(), depth + 1);
+}
+
+#[test]
+fn tempo_only_edit_receipt_binds_audible_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("take.wav");
+    write_test_stereo_wav(&wav, 48_000, &[0.2; 480], &[0.2; 480]);
+    let mut h = TestHost {
+        project_path: Some(dir.path().join("song.overdaw.json")),
+        ..TestHost::default()
+    };
+    let t = h.project.tracks[0].id;
+    h.project
+        .add_audio_clip(t, "Take", wav.to_string_lossy(), 0, 480)
+        .unwrap();
+    let staged = call(
+        &mut h,
+        "batch",
+        json!({"dry_run":true, "actions":[{"tool":"set_tempo_meter_loop","args":{"bpm":132.0}}]}),
+    )
+    .unwrap();
+    write_test_stereo_wav(&wav, 48_000, &[0.6; 480], &[0.6; 480]);
+    let err = call(
+        &mut h,
+        "apply_preview",
+        json!({"preview_id": staged["preview_id"]}),
+    )
+    .unwrap_err();
+    assert!(err.contains("Source audio changed"), "{err}");
+}

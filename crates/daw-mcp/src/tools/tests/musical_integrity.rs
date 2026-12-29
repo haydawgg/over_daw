@@ -561,3 +561,163 @@ fn loop_quantize_keeps_audible_hits_in_the_partial_final_repeat_after_a_time_sca
     );
     assert_eq!(heard(&h), before);
 }
+
+#[test]
+fn swing_quantization_restarts_at_odd_meter_barlines() {
+    let mut h = empty();
+    h.project.transport.time_signature = daw_core::TimeSignature {
+        numerator: 7,
+        denominator: 8,
+    };
+    let t = h.project.add_track("Odd-meter melody").unwrap();
+    let c = h.project.add_clip(t, "Played keys", 0, 6720).unwrap();
+    for bar in 0..2 {
+        for step in 0..7 {
+            h.project
+                .add_note(t, c, 60 + step as u8, 80, bar * 3360 + step * 480 + 16, 140)
+                .unwrap();
+        }
+    }
+    let before = h.project.clone();
+    let q = rpc(
+        &mut h,
+        "batch",
+        json!({"dry_run":true,"label":"Odd-meter swing","actions":[{"tool":"quantize_notes","args":{"track":t,"clip":c,"grid":"1/8","swing":1.0}}]}),
+    );
+    assert_eq!(h.project, before);
+    rpc(
+        &mut h,
+        "apply_preview",
+        json!({"preview_id":q["preview_id"]}),
+    );
+    let starts = h
+        .project
+        .clip(t, c)
+        .unwrap()
+        .notes
+        .iter()
+        .map(|n| n.start_tick)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        starts,
+        [
+            0, 640, 960, 1600, 1920, 2560, 2880, 3360, 4000, 4320, 4960, 5280, 5920, 6240
+        ]
+    );
+    assert!(
+        h.project
+            .clip(t, c)
+            .unwrap()
+            .notes
+            .iter()
+            .all(|n| n.duration_ticks == 140 && n.velocity == 80)
+    );
+    rpc(&mut h, "undo", json!({}));
+    assert_eq!(h.project, before);
+}
+
+#[test]
+fn quantize_bar_and_beat_follow_meter_boundaries_even_with_swing_argument() {
+    let mut h = empty();
+    h.project.signature_points = vec![daw_core::SignaturePoint {
+        tick: 4100,
+        signature: daw_core::TimeSignature {
+            numerator: 5,
+            denominator: 8,
+        },
+    }];
+    let bar_track = h.project.add_track("Barline accents").unwrap();
+    let beat_track = h.project.add_track("Beat attacks").unwrap();
+    let bar_clip = h
+        .project
+        .add_clip(bar_track, "Bar stabs", 0, 11300)
+        .unwrap();
+    let beat_clip = h.project.add_clip(beat_track, "Keys", 0, 11300).unwrap();
+    let bars = [4100, 6500, 8900];
+    let mut beats = Vec::new();
+    for &bar in &bars {
+        h.project
+            .add_note(bar_track, bar_clip, 60, 80, bar + 36, 230)
+            .unwrap();
+        for i in 0..5 {
+            let tick = bar + i * 480;
+            beats.push(tick);
+            h.project
+                .add_note(beat_track, beat_clip, 64, 76, tick + 23, 132)
+                .unwrap();
+        }
+    }
+    let before = h.project.clone();
+    let q = rpc(
+        &mut h,
+        "batch",
+        json!({"dry_run":true,"label":"Align to meter","actions":[
+            {"tool":"quantize_notes","args":{"track":bar_track,"clip":bar_clip,"grid":"bar","swing":0.8}},
+            {"tool":"quantize_notes","args":{"track":beat_track,"clip":beat_clip,"grid":"beat","swing":0.8}}
+        ]}),
+    );
+    assert_eq!(h.project, before);
+    rpc(
+        &mut h,
+        "apply_preview",
+        json!({"preview_id":q["preview_id"]}),
+    );
+    let starts = |track, clip| {
+        h.project
+            .clip(track, clip)
+            .unwrap()
+            .notes
+            .iter()
+            .map(|n| n.start_tick)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(starts(bar_track, bar_clip), bars);
+    assert_eq!(starts(beat_track, beat_clip), beats);
+    rpc(&mut h, "undo", json!({}));
+    assert_eq!(h.project, before);
+}
+
+#[test]
+fn quantize_swing_preserves_fixed_and_triplet_controls_after_a_partial_bar() {
+    let mut h = empty();
+    h.project.signature_points = vec![daw_core::SignaturePoint {
+        tick: 4100,
+        signature: daw_core::TimeSignature {
+            numerator: 5,
+            denominator: 8,
+        },
+    }];
+    let t = h.project.add_track("Grid controls").unwrap();
+    let c = h.project.add_clip(t, "Notes", 4100, 2400).unwrap();
+    let eighth = h.project.add_note(t, c, 60, 80, 30, 60).unwrap();
+    let thirtysecond = h.project.add_note(t, c, 62, 80, 130, 60).unwrap();
+    let triplet = h.project.add_note(t, c, 64, 80, 335, 60).unwrap();
+    let fixed = h.project.add_note(t, c, 65, 80, 790, 60).unwrap();
+    let straight = h.project.add_note(t, c, 67, 80, 495, 60).unwrap();
+    // Test the exact absolute 1/4 behavior, as well as the fractional grid
+    // restart, existing triplet behavior and zero-swing path.
+    for (id, grid, swing, expected, effective) in [
+        (eighth, "1/8", 1.0, 0, 1.0),
+        (thirtysecond, "1/32", 1.0, 160, 1.0),
+        (triplet, "1/8t", 1.0, 320, 0.0),
+        (fixed, "1/4", 0.0, 700, 0.0),
+        (straight, "1/8", 0.0, 480, 0.0),
+    ] {
+        let r = rpc(
+            &mut h,
+            "quantize_notes",
+            json!({"track":t,"clip":c,"grid":grid,"swing":swing,"note_ids":[id]}),
+        );
+        assert_eq!(r["effective_swing"], effective);
+        let n = h
+            .project
+            .clip(t, c)
+            .unwrap()
+            .notes
+            .iter()
+            .find(|n| n.id == id)
+            .unwrap();
+        assert_eq!(n.start_tick, expected, "{grid}");
+        assert_eq!(n.duration_ticks, 60);
+    }
+}

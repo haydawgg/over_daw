@@ -409,16 +409,17 @@ pub fn export_channel(project: &Project, track_id: u64) -> Option<u8> {
         .find_map(|(track, channel)| (track.id == track_id).then_some(channel.as_int()))
 }
 
-/// Coincident state values in a lane keep the final value, but RPN/NRPN
-/// selects, Data Entry and Data Increment/Decrement are ordered MIDI commands.
-/// Two adjacent Data Increments change the receiver twice.
+/// Coincident state values in a lane keep the final value, but bank/program
+/// and RPN/NRPN messages are ordered protocols. A selector after a same-tick
+/// program affects the NEXT program; two Data Increments change state twice.
 pub fn prepare_imported_controls(points: &mut Vec<MidiControlPoint>) -> usize {
     let before = points.len();
-    points.sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
+    points.sort_by_key(|p| p.dispatch_key());
     points.dedup_by(|later, kept| {
         if later.tick == kept.tick
             && later.kind == kept.kind
             && later.channel == kept.channel
+            && !later.kind.is_bank_program()
             && !matches!(
                 later.kind,
                 MidiControlKind::ControlChange(6 | 38 | 96..=101)
@@ -776,6 +777,94 @@ mod tests {
         assert!(
             err.contains("Format 2") && err.contains("sequential"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn ordered_bank_program_commands_survive_import_save_compile_and_export() {
+        use MidiControlKind::{ControlChange as Cc, ProgramChange as Pc};
+        let cc = |n, value| MidiMessage::Controller {
+            controller: u7::new(n),
+            value: u7::new(value),
+        };
+        let pc = MidiMessage::ProgramChange {
+            program: u7::new(0),
+        };
+        let bytes = test_midi(
+            Format::SingleTrack,
+            vec![vec![
+                message(0, 0, cc(0, 0)),
+                message(0, 0, cc(32, 2)),
+                message(0, 0, pc),
+                message(0, 0, cc(0, 1)),
+                message(0, 0, cc(32, 3)),
+                message(
+                    120,
+                    0,
+                    MidiMessage::NoteOn {
+                        key: u7::new(60),
+                        vel: u7::new(100),
+                    },
+                ),
+                message(
+                    240,
+                    0,
+                    MidiMessage::NoteOff {
+                        key: u7::new(60),
+                        vel: u7::new(0),
+                    },
+                ),
+                message(120, 0, pc),
+                TrackEvent {
+                    delta: u28::new(480),
+                    kind: TrackEventKind::Meta(MetaMessage::EndOfTrack),
+                },
+            ]],
+        );
+        let expected = [
+            (0, Cc(0), 0),
+            (0, Cc(32), 2),
+            (0, Pc, 0),
+            (0, Cc(0), 1),
+            (0, Cc(32), 3),
+            (480, Pc, 0),
+        ];
+        let points = |p: &[MidiControlPoint]| {
+            p.iter()
+                .map(|x| (x.tick, x.kind, x.value))
+                .collect::<Vec<_>>()
+        };
+        let mut imported = clip_sources(&bytes).unwrap().parts.remove(0).1;
+        assert_eq!(prepare_imported_controls(&mut imported.control_events), 0);
+        assert_eq!(points(&imported.control_events), expected);
+        let mut project = Project::default();
+        project.tracks.clear();
+        project.import_midi(import_midi_bytes(&bytes).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("banked.overdaw");
+        project.save_to_file(&path).unwrap();
+        let project = Project::load_from_file(&path).unwrap();
+        assert_eq!(points(&project.tracks[0].clips[0].control_events), expected);
+        assert_eq!(
+            project
+                .compile_sequence()
+                .control_events
+                .iter()
+                .map(|x| (x.tick, x.kind, x.value))
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let roundtrip = export_project_to_midi_bytes(&project).unwrap();
+        assert_eq!(
+            points(
+                &clip_sources(&roundtrip)
+                    .unwrap()
+                    .parts
+                    .remove(0)
+                    .1
+                    .control_events
+            ),
+            expected
         );
     }
 
