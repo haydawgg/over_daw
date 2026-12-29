@@ -355,3 +355,56 @@ fn sampler_swap_names_both_samples_and_readback_surfaces_identity() {
         "{details}"
     );
 }
+
+#[test]
+fn sampled_midi_revision_rejects_changed_source_without_plugin_state_edit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Pluck.wav");
+    write_test_stereo_wav(&path, 48_000, &[0.1; 480], &[0.1; 480]);
+    let original_bytes = std::fs::read(&path).unwrap();
+    let mut h = empty();
+    let track = call(
+        &mut h,
+        "create_track",
+        json!({"name":"Pluck","plugin":"sampler"}),
+    )
+    .unwrap()["track_id"]
+        .as_u64()
+        .unwrap();
+    call(&mut h, "search_samples", json!({"folder":dir.path()})).unwrap();
+    let load = call(
+        &mut h,
+        "load_sampler_instrument",
+        json!({
+            "track_id":track,"sample_path":path,"root_note":"A3","play_mode":"gated"
+        }),
+    )
+    .unwrap();
+    apply(&mut h, &load);
+    let clip = h.project.add_clip(track, "Phrase", 0, 3840).unwrap();
+    let note = h
+        .project
+        .add_note_with_channel(track, clip, 57, 90, 0, 480, None)
+        .unwrap();
+    let original = h.project.clone();
+    let undo_depth = h.edits.undo_len();
+    let dry = call(&mut h, "batch", json!({"dry_run":true,"actions":[
+        {"tool":"edit_midi_notes","args":{"track":track,"clip":clip,"note_ids":[note],"pitch":60}}
+    ]})).unwrap();
+    assert_eq!(h.project, original);
+    write_test_stereo_wav(&path, 48_000, &[0.3; 480], &[0.3; 480]);
+    let err = call(
+        &mut h,
+        "apply_preview",
+        json!({"preview_id":dry["preview_id"]}),
+    )
+    .unwrap_err();
+    assert!(err.contains("Source audio changed"), "{err}");
+    assert_eq!(h.project, original);
+    assert_eq!(h.edits.undo_len(), undo_depth);
+    std::fs::write(&path, original_bytes).unwrap();
+    apply(&mut h, &dry);
+    assert_eq!(h.project.clip(track, clip).unwrap().notes[0].pitch, 60);
+    call(&mut h, "undo", json!({})).unwrap();
+    assert_eq!(h.project, original);
+}

@@ -7051,3 +7051,29 @@ fn duplicating_a_span_leaves_the_lane_around_the_copy_alone() {
         }
     }
 }
+
+#[test]
+fn left_trim_extension_restores_the_original_sliced_fade() {
+    let mut project = Project::demo_4bar();
+    let track = project.tracks[0].id;
+    let clip = project
+        .add_audio_clip(track, "Drone", "drone.wav", 3840, 5760)
+        .unwrap();
+    let c = project.audio_clip_mut(track, clip).unwrap();
+    c.fade_in_ticks = 1920;
+    c.fade_out_ticks = 960;
+    let original = c.clone();
+    assert_eq!(project.trim_audio_clip_start(track, clip, 4608), Some(clip));
+    let c = project.audio_clip(track, clip).unwrap();
+    assert_eq!(c.fade_in_offset_ticks, 768);
+    assert!(c.fade_in_sliced);
+    assert_eq!(project.trim_audio_clip_start(track, clip, 4224), Some(clip));
+    let c = project.audio_clip(track, clip).unwrap();
+    assert_eq!(c.fade_in_offset_ticks, 384);
+    assert_eq!(c.fade_in_ticks, 1920);
+    assert!(c.fade_in_sliced);
+    assert_eq!(project.trim_audio_clip_start(track, clip, 3840), Some(clip));
+    assert_eq!(project.audio_clip(track, clip).unwrap(), &original);
+    let reloaded = Project::from_json(&project.to_json_pretty().unwrap()).unwrap();
+    assert_eq!(reloaded.audio_clip(track, clip).unwrap(), &original);
+}

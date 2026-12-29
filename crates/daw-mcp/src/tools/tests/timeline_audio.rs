@@ -370,3 +370,45 @@ fn existing_edited_audio_clip_receipt_checks_unchanged_path_bytes() {
     call(&mut h, "apply_preview", args).unwrap();
     assert_eq!(h.project.audio_clip(track, clip).unwrap().gain, 0.64);
 }
+
+#[test]
+fn mixing_existing_audio_checks_its_source_but_not_an_unrelated_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("Pulse.wav");
+    let other = dir.path().join("Unrelated.wav");
+    write_test_stereo_wav(&wav, 48_000, &[0.1; 480], &[0.1; 480]);
+    write_test_stereo_wav(&other, 48_000, &[0.2; 480], &[0.2; 480]);
+    let old_bytes = std::fs::read(&wav).unwrap();
+    let mut h = TestHost::default();
+    let track = h.project.tracks[0].id;
+    let other_track = h.project.add_track("Unrelated").unwrap();
+    h.project
+        .add_audio_clip(track, "Pulse", wav.to_str().unwrap(), 0, 480)
+        .unwrap();
+    h.project
+        .add_audio_clip(other_track, "Unrelated", other.to_str().unwrap(), 0, 480)
+        .unwrap();
+    let original = h.project.clone();
+    let dry = call(
+        &mut h,
+        "batch",
+        json!({"dry_run":true,"actions":[
+            {"tool":"set_track_mix","args":{"track":track,"volume":0.32}}
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(h.project, original);
+    write_test_stereo_wav(&wav, 48_000, &[0.4; 480], &[0.4; 480]);
+    let args = json!({"preview_id":dry["preview_id"]});
+    let err = call(&mut h, "apply_preview", args.clone()).unwrap_err();
+    assert!(err.contains("Source audio changed"), "{err}");
+    assert_eq!(h.project, original);
+    assert_eq!(h.edits.undo_len(), 0);
+    std::fs::write(&wav, old_bytes).unwrap();
+    // This is a local changed-track receipt, not an entire mix snapshot.
+    write_test_stereo_wav(&other, 48_000, &[0.5; 480], &[0.5; 480]);
+    call(&mut h, "apply_preview", args).unwrap();
+    assert_eq!(h.project.track(track).unwrap().volume, 0.32);
+    call(&mut h, "undo", json!({})).unwrap();
+    assert_eq!(h.project, original);
+}

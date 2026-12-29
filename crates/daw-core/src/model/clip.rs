@@ -1319,14 +1319,17 @@ impl AudioClip {
     /// onto a slice `[from, to)` without altering the underlying gain curve.
     pub fn project_fades_to(&mut self, orig_start: u64, orig_end: u64, from: u64, to: u64) {
         let len = to.saturating_sub(from);
+        // Inward edges advance a retained fade; extending an edge back
+        // restores the removed portion. Clamping the signed difference to
+        // zero *before* adding it would leave a stale offset on extension,
+        // so a trim followed by the inverse trim audibly moved the fade.
         let new_in_off = self
             .fade_in_offset_ticks
-            .saturating_add(from.saturating_sub(orig_start));
+            .saturating_add(from.saturating_sub(orig_start))
+            .saturating_sub(orig_start.saturating_sub(from));
         if new_in_off < self.fade_in_ticks {
             self.fade_in_offset_ticks = new_in_off;
-            if new_in_off > 0 || self.fade_in_ticks > len {
-                self.fade_in_sliced = true;
-            }
+            self.fade_in_sliced = new_in_off > 0 || self.fade_in_ticks > len;
         } else {
             self.fade_in_ticks = 0;
             self.fade_in_offset_ticks = 0;
@@ -1334,12 +1337,11 @@ impl AudioClip {
         }
         let new_out_off = self
             .fade_out_offset_ticks
-            .saturating_add(orig_end.saturating_sub(to));
+            .saturating_add(orig_end.saturating_sub(to))
+            .saturating_sub(to.saturating_sub(orig_end));
         if new_out_off < self.fade_out_ticks {
             self.fade_out_offset_ticks = new_out_off;
-            if new_out_off > 0 || self.fade_out_ticks > len {
-                self.fade_out_sliced = true;
-            }
+            self.fade_out_sliced = new_out_off > 0 || self.fade_out_ticks > len;
         } else {
             self.fade_out_ticks = 0;
             self.fade_out_offset_ticks = 0;

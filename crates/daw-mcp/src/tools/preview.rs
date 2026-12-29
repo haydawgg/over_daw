@@ -204,32 +204,25 @@ fn capture_changed_media_receipt(
         .unwrap_or(std::path::Path::new("."));
     let mut paths = std::collections::BTreeSet::new();
     for t in &after.tracks {
-        let old = before.track(t.id);
+        // A MIDI revision can change the phrasing of a sampler or rack
+        // without changing its state blob. Likewise a mix/automation edit
+        // can change the contribution of existing timeline audio without
+        // touching the clip. Bind the current media on each edited track
+        // to the approval, not just newly changed clip and plug-in fields.
+        // Keep unchanged tracks out of this local receipt; full-mix audition
+        // verification is a separate responsibility.
+        if before.track(t.id) == Some(t) {
+            continue;
+        }
         for c in t.audio_clips.iter().chain(&t.frozen) {
-            if !c.file_path.is_empty()
-                && !old.is_some_and(|o| {
-                    o.audio_clips
-                        .iter()
-                        .chain(&o.frozen)
-                        // The same file may be trimmed, moved, faded or
-                        // gain-edited in place. Its reviewed bytes still
-                        // matter even if the clip's ID and path did not change.
-                        .any(|v| v == c)
-                })
-            {
+            if !c.file_path.is_empty() {
                 paths.insert(root.join(&c.file_path));
             }
         }
-        if old.is_none_or(|o| {
-            o.clap_instrument != t.clap_instrument || o.clap_effects != t.clap_effects
-        }) {
-            for cfg in t.clap_instrument.iter().chain(&t.clap_effects) {
-                for name in
-                    daw_engine::sample_refs::sample_ref_paths(&cfg.plugin_id, &cfg.state_blob)
-                {
-                    if !name.is_empty() {
-                        paths.insert(root.join(name));
-                    }
+        for cfg in t.clap_instrument.iter().chain(&t.clap_effects) {
+            for name in daw_engine::sample_refs::sample_ref_paths(&cfg.plugin_id, &cfg.state_blob) {
+                if !name.is_empty() {
+                    paths.insert(root.join(name));
                 }
             }
         }
