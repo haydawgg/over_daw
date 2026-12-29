@@ -354,6 +354,7 @@ struct TrackChannel {
     /// track compensation, so an unrelated latent track delaying every
     /// track's compensation cannot shift this track's sidechain trigger
     /// relative to a zero-latency consumer's inserts.
+    sc_history: [Vec<f32>; 2],
     sc_tap_l: Vec<f32>,
     sc_tap_r: Vec<f32>,
     /// Frames of `sc_tap_*` written by the latest snapshot. A consumer in
@@ -458,6 +459,7 @@ struct TrackMixer {
     /// Frame count of the previous `render_chunk` sub-slice. A pass-0
     /// consumer sidechaining from a group/return hears that sub-slice's
     /// tap, stale by exactly this many frames (see `path_latencies`).
+    offline_sidechains: bool,
     last_render_frames: usize,
     /// Routing plan (path latencies, render order) cached for one callback.
     plan: plan_cache::PlanCache,

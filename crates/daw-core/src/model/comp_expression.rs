@@ -40,7 +40,7 @@ fn carry(state: &mut State, at: u64, p: MidiControlPoint, default_channel: u8) {
 pub(super) fn carry_at_splice(
     original: &Clip,
     track: &Track,
-    outgoing: usize,
+    _outgoing: usize,
     from: u64,
     slices: &mut [MidiTake],
     allocate: &mut impl FnMut() -> u64,
@@ -88,31 +88,35 @@ pub(super) fn carry_at_splice(
         }
         state
     };
-    let old = state_of(&original.takes[outgoing]);
+    // A later take switch can change either side of this seam. Each
+    // slice needs a self-contained starting state for every affected key.
+    let states: Vec<_> = original.takes.iter().map(state_of).collect();
+    let mut defaults = State::new();
+    for state in &states {
+        defaults.extend(state);
+    }
     for (index, slice) in slices.iter_mut().enumerate() {
-        if index == outgoing {
-            continue;
-        }
-        let wanted = state_of(&original.takes[index]);
-        let mut keys = old.keys().chain(wanted.keys()).copied().collect::<Vec<_>>();
-        keys.sort_unstable();
-        keys.dedup();
+        let wanted = &states[index];
         let authored = slice
             .control_events
             .iter()
             .filter(|p| p.tick == 0)
             .map(|p| key(p, chan))
             .collect::<std::collections::BTreeSet<_>>();
-        for k in keys {
+        for (&k, &(_, fallback)) in &defaults {
             if authored.contains(&k) {
                 continue;
             }
-            let previous = old.get(&k).map(|(_, p)| *p);
+
             let next = wanted.get(&k).map(|(_, p)| *p);
-            let p = next.or(previous).expect("union of expression keys");
+            let p = next.unwrap_or(fallback);
             let default_value = neutral(p.kind).expect("expression state");
             let value = next.map_or(default_value, |p| p.value);
-            if previous.map_or(default_value, |p| p.value) == value {
+            if states
+                .iter()
+                .all(|s| s.get(&k).map_or(default_value, |(_, p)| p.value) == value)
+                && value == default_value
+            {
                 continue;
             }
             // Key pressure belongs to a sounding voice, not a future

@@ -54,6 +54,7 @@ impl Project {
             pattern: None,
             trimmed_notes: Vec::new(),
             trimmed_control_events: Vec::new(),
+            trim_chase_ids: Vec::new(),
             trimmed_takes: Vec::new(),
             offset_ticks: 0,
             id: clip_id,
@@ -372,11 +373,18 @@ impl Project {
         let outgoing = clip.active_take.min(clip.takes.len() - 1);
         clip.takes[outgoing].file_path = clip.file_path.clone();
         clip.takes[outgoing].offset_secs = clip.offset_secs;
+        clip.takes[outgoing]
+            .recording_gaps
+            .clone_from(&clip.recording_gaps);
+        clip.takes[outgoing].recording_errors = clip.recording_errors;
         let old_file = clip.takes[outgoing].file_path.clone();
         let old_offset = clip.takes[outgoing].offset_secs;
         clip.active_take = index;
         clip.file_path.clone_from(&clip.takes[index].file_path);
         clip.offset_secs = clip.takes[index].offset_secs;
+        clip.recording_gaps
+            .clone_from(&clip.takes[index].recording_gaps);
+        clip.recording_errors = clip.takes[index].recording_errors;
         if clip.file_path != old_file {
             // Warp pins describe the previous file; never apply them to a
             // different recording.
@@ -592,6 +600,8 @@ impl Project {
                 .takes
                 .iter()
                 .map(|t| AudioTake {
+                    recording_gaps: t.recording_gaps.clone(),
+                    recording_errors: t.recording_errors,
                     name: t.name.clone(),
                     file_path: t.file_path.clone(),
                     offset_secs: (t.offset_secs + delta).max(0.0),

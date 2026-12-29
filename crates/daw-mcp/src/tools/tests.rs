@@ -782,6 +782,60 @@ fn edit_and_quantize_notes_and_partial_drum_pattern_update() {
 }
 
 #[test]
+fn conflicting_transport_actions_are_atomic() {
+    let mut h = TestHost::default();
+    let before = h.project.clone();
+    for args in [
+        json!({"action":"play","loop_enabled":false}),
+        json!({"position":2,"metronome_enabled":true}),
+    ] {
+        assert!(handle_transport(&mut h, args.as_object().unwrap()).is_err());
+    }
+    assert_eq!(before, h.project);
+    assert!(!h.playing);
+    assert_eq!(h.playhead_tick, 0);
+}
+
+#[test]
+fn legacy_whole_file_pads_count_against_the_rack_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let sample = dir.path().join("old.wav");
+    let mono = vec![0.1; 480_000];
+    write_test_stereo_wav(&sample, 48000, &mono, &mono);
+    let mut h = TestHost::default();
+    call_tool_with_discovery(
+        &mut h,
+        "create_track",
+        &json!({"name":"Old Rack","plugin":"drum-rack"}),
+    )
+    .unwrap();
+    let cfg = h
+        .project
+        .tracks
+        .iter_mut()
+        .find(|t| t.name == "Old Rack")
+        .unwrap()
+        .clap_instrument
+        .as_mut()
+        .unwrap();
+    for i in 0..8 {
+        cfg.state_blob = set_pad_sample_ref(
+            &cfg.state_blob,
+            i,
+            &pad_metas(&cfg.state_blob)[i],
+            SampleRef::whole(sample.to_string_lossy()),
+        )
+        .into();
+    }
+    let before = h.project.clone();
+    let load = |pad| json!({"track":"Old Rack","pad":pad,"sample_path":sample});
+    let err = call_tool_with_discovery(&mut h, "load_drum_rack_pad", &load(8)).unwrap_err();
+    assert!(err.contains("4320000"), "{err}");
+    assert_eq!(before, h.project);
+    call_tool_with_discovery(&mut h, "load_drum_rack_pad", &load(0)).unwrap();
+}
+
+#[test]
 fn load_drum_rack_pad_and_bounce_analyze_end_to_end() {
     let dir = tempfile::tempdir().unwrap();
     let kick_wav = dir.path().join("808_kick.wav");
@@ -817,6 +871,25 @@ fn load_drum_rack_pad_and_bounce_analyze_end_to_end() {
         ]
     });
     call_tool_with_discovery(&mut host, "batch", &batch).unwrap();
+    let rack = host
+        .project
+        .tracks
+        .iter()
+        .find(|t| t.name == "Custom Rack")
+        .unwrap()
+        .clap_instrument
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        pad_sample_frames(&rack.state_blob).iter().sum::<usize>(),
+        frames
+    );
+    for args in [
+        json!({"track":"Custom Rack","pad":"kick","choke_group":5}),
+        json!({"track":"Custom Rack","pad":"kick","start_frac":0.8,"end_frac":0.1}),
+    ] {
+        assert!(call_tool_with_discovery(&mut host, "load_drum_rack_pad", &args).is_err());
+    }
 
     let report = call_tool_with_discovery(
         &mut host,
@@ -1930,6 +2003,23 @@ fn plugin_automation_and_snapshot_proposals_disclose_targets() {
     assert_ne!(lane.plugin_uid, 0);
     h.undo().unwrap();
     assert_eq!(h.project, before);
+}
+
+#[test]
+fn deferred_batch_numeric_values_must_still_pass_the_schema() {
+    let mut h = TestHost::default();
+    let before = h.project.clone();
+    let result = call_tool(
+        &mut h,
+        "batch",
+        &json!({"dry_run":true,"actions":[
+            {"tool":"create_track","args":{"name":"Extra"}},
+            {"tool":"set_track_mix","args":{"track":1,"volume":{"from_action":"1/track_id"}}}
+        ]}),
+    );
+    assert!(result.is_err());
+    assert_eq!(h.project, before);
+    assert!(h.preview.is_none());
 }
 
 #[test]

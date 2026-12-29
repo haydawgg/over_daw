@@ -108,6 +108,8 @@ impl Project {
             let mut takes = old.takes;
             if takes.is_empty() {
                 takes.push(AudioTake {
+                    recording_gaps: old.recording_gaps.clone(),
+                    recording_errors: old.recording_errors,
                     name: numbered(0),
                     file_path: old.file_path,
                     offset_secs: old.offset_secs,
@@ -117,11 +119,15 @@ impl Project {
                 let active = old.active_take.min(takes.len() - 1);
                 takes[active].file_path = old.file_path;
                 takes[active].offset_secs = old.offset_secs;
+                takes[active].recording_errors = old.recording_errors;
+                takes[active].recording_gaps = old.recording_gaps;
             }
             result.stacked_takes = takes.len();
             if let Some(new) = track.audio_clips.iter_mut().find(|c| c.id == clip_id) {
                 if new.takes.is_empty() {
                     new.takes.push(AudioTake {
+                        recording_gaps: new.recording_gaps.clone(),
+                        recording_errors: new.recording_errors,
                         name: String::new(),
                         file_path: new.file_path.clone(),
                         offset_secs: new.offset_secs,

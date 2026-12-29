@@ -735,7 +735,7 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
 
     fn prepare_preview(&mut self) -> Result<(), String> {
         self.app.coproducer_mutation_guard()?;
-        let failures = self.app.snapshot_clap_states_into_project();
+        let failures = self.app.snapshot_all_clap_states_into_project();
         if let Some(message) = crate::clap_sync::snapshot_abort_message(&failures) {
             return Err(message);
         }
@@ -817,6 +817,14 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
             })
             .collect();
         failed_plugins.sort();
+        let (mut state, last_callback_age_ms) = self.app.stream_heartbeat();
+        let host = self.app.audio.host.as_ref();
+        let last_stream_error = if host.is_some_and(|h| h.engine_panicked()) {
+            state = "stalled";
+            Some(daw_engine::host::ENGINE_PANIC_MESSAGE.to_owned())
+        } else {
+            host.and_then(|h| h.last_stream_error())
+        };
 
         HostRuntimeStatus {
             playing: self
@@ -827,7 +835,14 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
             playhead_pos: meter.position(playhead_tick).to_string(),
             metronome_enabled: self.app.metronome.enabled,
             metronome_gain: self.app.metronome.gain,
-            audio_online: self.app.audio.host.is_some(),
+            audio_online: state == "running",
+            audio_configured: host.is_some(),
+            stream_state: Some(state),
+            stream_errors: host.map_or(0, |h| {
+                h.error_count.load(std::sync::atomic::Ordering::Relaxed)
+            }),
+            last_stream_error,
+            last_callback_age_ms,
             active_voices: snap.map_or(0, |s| u32::from(s.active_voices)),
             peak_left: snap.map_or(0.0, |s| s.peak_left),
             peak_right: snap.map_or(0.0, |s| s.peak_right),
@@ -881,9 +896,17 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
     fn set_live_params(&mut self, edit: &PluginParamEdit) -> Result<(), String> {
         let (track_id, role, updates) = (edit.track_id, edit.role, &edit.updates);
         self.app.coproducer_mutation_guard()?;
-        self.app.snapshot_clap_states_into_project();
+        let failures = self.app.snapshot_all_clap_states_into_project();
+        if let Some(reason) = crate::clap_sync::snapshot_abort_message(&failures) {
+            return Err(reason);
+        }
         let before = self.app.project.clone();
-
+        let previous = self.list_slot_params(track_id, role)?;
+        let changes_value = updates.iter().any(|(id, value)| {
+            previous
+                .iter()
+                .any(|p| p.id == *id && (p.value - *value).abs() > 1e-6)
+        });
         let is_mounted = self.app.clap.mounted.contains_key(&(track_id, role));
         let mut sync = edit.apply_to_project(&mut self.app.project)?;
         let is_builtin_updated = sync.contains(edit::Sync::CLAP);
@@ -909,6 +932,12 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
             if let Some(rec) = self.app.clap.mounted.get(&(track_id, role))
                 && let Some(loaded) = self.app.clap.instances.get_mut(&rec.instance_id)
             {
+                if !is_builtin_updated && changes_value {
+                    self.app
+                        .clap
+                        .pending_param_state
+                        .insert(rec.instance_id, rec.config.state_blob.clone());
+                }
                 loaded.mark_dirty();
             }
         }
@@ -1166,6 +1195,123 @@ mod tests {
     mod timeline_audio;
     use super::*;
     use daw_mcp::tools::call_tool_with_discovery;
+
+    #[test]
+    /// Build late_latency.c with OVERDAW_TEST_FIXED_LATENCY defined, then set
+    /// CLAP_PATH to its folder and OVERDAW_TEST_LATE_LATENCY_CLAP to its path.
+    /// Optionally set OVERDAW_TEST_RESTART_CLAP to the original build to
+    /// exercise a live restart before transferring the state to the renderer.
+    #[ignore = "requires the compiled fixed-latency gain fixture"]
+    fn external_gain_reaches_a_bounce_without_saving_the_song() {
+        use crate::plugin_probe::{PluginProbes, probe_key};
+        let offline_bundle = std::env::var("OVERDAW_TEST_LATE_LATENCY_CLAP").unwrap();
+        let bundle =
+            std::env::var("OVERDAW_TEST_RESTART_CLAP").unwrap_or_else(|_| offline_bundle.clone());
+        let plugin_id = "org.overdaw.test.late";
+        let dir = tempfile::tempdir().unwrap();
+        for isolated in [false, true] {
+            let mut app = DawApp::new();
+            app.coproducer.read_only = false;
+            app.project = daw_core::Project::demo_4bar();
+            let t = app.project.tracks[0].id;
+            app.project.tracks[0]
+                .clap_effects
+                .push(daw_core::ClapPluginConfig {
+                    bundle_path: bundle.clone(),
+                    plugin_id: plugin_id.into(),
+                    plugin_name: "Late Latency".into(),
+                    isolated,
+                    ..Default::default()
+                });
+            app.project.normalize_plugin_refs();
+            let mut engine = crate::edit::tests::attach_engine(&mut app);
+            app.clap.probes = PluginProbes::default();
+            let key = format!(
+                "{}|isolated={isolated}",
+                probe_key(&bundle, plugin_id).unwrap()
+            );
+            app.clap
+                .probes
+                .begin_test_probe(key)
+                .send(crate::plugin_worker::ProbeOutcome::Ok)
+                .unwrap();
+            app.clap.probes.poll();
+            app.sync_clap_plugins_at_rate(48_000, None, false);
+            assert!(
+                app.clap
+                    .mounted
+                    .contains_key(&(t, ClapPluginRole::Effect(0))),
+                "{:?}",
+                app.clap.failed_mounts
+            );
+            let mut run = |app: &mut DawApp| {
+                for _ in 0..50 {
+                    engine.render_interleaved_f32(&mut [0.; 512], 2);
+                    if isolated {
+                        std::thread::sleep(std::time::Duration::from_millis(6));
+                    }
+                    app.last_ui_time += 256. / 48_000.;
+                    app.drain_clap_garbage();
+                    app.service_clap_instances_at_rate_with(
+                        48_000,
+                        &mut daw_engine::clap_host::ClapAudioNode::isolate,
+                    );
+                    if !app
+                        .clap
+                        .mounted
+                        .contains_key(&(t, ClapPluginRole::Effect(0)))
+                    {
+                        app.sync_clap_plugins_at_rate(48_000, None, false);
+                    }
+                }
+            };
+            run(&mut app);
+            let measure = |app: &mut DawApp, label: &str| {
+                let failures = app.snapshot_all_clap_states_into_project();
+                assert!(failures.is_empty(), "{failures:?}");
+                let args = json!({"range":"loop","format":"float32","sample_rate":48000,"analyze_tracks":false,"tail_secs":0.0,
+                    "output_path":dir.path().join(format!("{isolated}-{label}.wav"))});
+                let mut offline = app.project.clone();
+                let cfg = &mut offline.tracks[0].clap_effects[0];
+                let saved = f64::from_ne_bytes(cfg.state_blob.as_ref().try_into().unwrap());
+                let expected = if label == "dry" { 1. } else { 0.42 };
+                assert!(
+                    (saved - expected).abs() < 1e-6,
+                    "captured gain {saved} for {label}, isolated={isolated}"
+                );
+                // The regular fixture deliberately changes latency mid-render.
+                // A fixed-latency build accepts the very same state bytes.
+                cfg.bundle_path.clone_from(&offline_bundle);
+                let report = daw_mcp::analysis::bounce_and_analyze_project(
+                    &offline,
+                    None,
+                    args.as_object().unwrap(),
+                )
+                .unwrap();
+                report["mix"]["peak_amplitude"].as_f64().unwrap()
+            };
+            let dry = measure(&mut app, "dry");
+            assert!(dry > 0.);
+            let mut adapter = DawAppMcpAdapter {
+                app: &mut app,
+                ui_time: 1.,
+            };
+            call_tool_with_discovery(
+                &mut adapter,
+                "set_plugin_params",
+                &json!({"track":t,"slot":"effect","effect_index":0,"params":{"Gain":0.42}}),
+            )
+            .unwrap();
+            assert!(!app.snapshot_all_clap_states_into_project().is_empty());
+            run(&mut app);
+            let changed = measure(&mut app, "gain");
+            assert!(
+                (changed / dry - 0.42).abs() < 0.001,
+                "isolated {isolated}, ratio {}",
+                changed / dry
+            );
+        }
+    }
 
     #[test]
     fn http_preview_opens_review_panel_and_desktop_accepts_the_shown_batch_once() {

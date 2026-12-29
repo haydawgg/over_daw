@@ -1,6 +1,24 @@
 use super::*;
 
 #[test]
+fn a_stale_midi_approval_does_not_consume_the_current_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = TestHost::default();
+    let t = &h.project.tracks[0];
+    let mut args = json!({"track":t.id,"clip_id":t.clips[0].id,"path":dir.path().join("a.mid")});
+    let first = call_tool(&mut h, "export_midi_clip", &args).unwrap()["export_id"].clone();
+    let mut current = args.clone();
+    current["path"] = json!(dir.path().join("b.mid"));
+    let second = call_tool(&mut h, "export_midi_clip", &current).unwrap()["export_id"].clone();
+    args["export_id"] = first;
+    assert!(call_tool(&mut h, "export_midi_clip", &args).is_err());
+    assert!(!dir.path().join("a.mid").exists());
+    current["export_id"] = second;
+    call_tool(&mut h, "export_midi_clip", &current).unwrap();
+    assert!(dir.path().join("b.mid").exists());
+}
+
+#[test]
 fn clip_export_keeps_its_channel_in_the_full_arrangement() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("lead.mid");

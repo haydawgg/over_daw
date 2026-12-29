@@ -176,6 +176,8 @@ impl DawApp {
                     .iter()
                     .enumerate()
                     .map(|(index, offset_secs)| daw_core::AudioTake {
+                        recording_gaps: gaps.to_vec(),
+                        recording_errors: stream_errors,
                         name: format!("Take {}", index + 1),
                         file_path: path.to_string_lossy().into_owned(),
                         offset_secs: *offset_secs,

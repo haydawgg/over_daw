@@ -1362,6 +1362,7 @@ impl AudioBufferCache {
         start_tick: u64,
         end_tick: u64,
     ) -> (AudioClipSchedule, Vec<MissingMedia>) {
+        let master_ids = crate::export::master_dependencies(project);
         let any_solo = project
             .tracks
             .iter()
@@ -1371,6 +1372,7 @@ impl AudioBufferCache {
             project,
             |track, clip| {
                 !track.muted
+                    && master_ids.contains(&track.id)
                     && (!any_solo
                         || track.is_return()
                         || daw_core::Track::solo_audible(track, &project.tracks))

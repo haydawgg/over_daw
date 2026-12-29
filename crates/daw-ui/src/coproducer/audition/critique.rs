@@ -108,7 +108,10 @@ fn goal_met(a: &[Hit], b: &[Hit], goal: MusicalGoal) -> bool {
         return matches!(goal, Sparser) && !a.is_empty();
     }
     match goal {
-        Rhythm => onset_slots(a) != onset_slots(b),
+        Rhythm => {
+            a.iter().map(|h| h.at).collect::<BTreeSet<_>>()
+                != b.iter().map(|h| h.at).collect::<BTreeSet<_>>()
+        }
         Melody => a.iter().map(|n| n.pitch).ne(b.iter().map(|n| n.pitch)),
         Denser => b.len() > a.len(),
         Sparser => b.len() < a.len(),

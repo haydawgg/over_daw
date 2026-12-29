@@ -28,6 +28,25 @@ fn notes(bars: std::ops::Range<u32>, per_bar: impl Fn(u32) -> Vec<Value>) -> Val
     json!(bars.flat_map(per_bar).collect::<Vec<_>>())
 }
 
+#[test]
+fn a_held_note_is_not_a_new_attack_and_gate_changes_are_musical_changes() {
+    let mut h = empty();
+    let t = h.project.add_track("Keys").unwrap();
+    let c = h.project.add_clip(t, "Gates", 0, 3840 * 8).unwrap();
+    h.project.add_note(t, c, 60, 90, 0, 5000).unwrap();
+    let held = run(&mut h, "beat_report", json!({"start":"2.1.1","bars":1}));
+    assert_eq!(held["parts"][0]["held_at_start"], 1, "{held}");
+    assert_eq!(held["parts"][0]["notes"], 0);
+    h.project.clip_mut(t, c).unwrap().notes.clear();
+    for bar in 0..8 {
+        h.project
+            .add_note(t, c, 60, 90, bar * 3840, 480 + bar * 240)
+            .unwrap();
+    }
+    let varied = run(&mut h, "beat_report", json!({}));
+    assert!(!codes(&varied, "warn").contains("static_part"));
+}
+
 /// A 16-bar C major loop with every beginner mistake beat_report knows.
 pub(super) fn robotic_loop() -> TestHost {
     let mut h = empty();

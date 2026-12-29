@@ -118,6 +118,7 @@ impl TrackChannel {
             send_current: [0.0; MAX_RETURNS],
             out_l: vec![0.0; MAX_BLOCK_FRAMES],
             out_r: vec![0.0; MAX_BLOCK_FRAMES],
+            sc_history: Default::default(),
             sc_tap_l: vec![0.0; MAX_BLOCK_FRAMES],
             sc_tap_r: vec![0.0; MAX_BLOCK_FRAMES],
             sc_tap_frames: 0,
@@ -198,6 +199,9 @@ impl TrackChannel {
         self.send_current = [0.0; MAX_RETURNS];
         self.out_l.fill(0.0);
         self.out_r.fill(0.0);
+        for history in &mut self.sc_history {
+            history.fill(0.0);
+        }
         self.sc_tap_l.fill(0.0);
         self.sc_tap_r.fill(0.0);
         self.master_sc_l.fill(0.0);

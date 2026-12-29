@@ -64,8 +64,12 @@ impl Project {
     }
 
     pub fn recall_mix(&mut self, slot: usize) {
+        self.restore_mix(slot);
+    }
+    pub fn restore_mix(&mut self, slot: usize) -> usize {
+        let mut skipped = 0;
         let Some(Some(snapshot)) = self.mixes.get(slot).cloned() else {
-            return;
+            return 1;
         };
         self.master_volume = snapshot.master.clamp(0., 1.5);
         for s in snapshot.strips.iter().take(MAX_TRACKS) {
@@ -87,9 +91,12 @@ impl Project {
             for send in s.sends.iter().take(MAX_RETURNS) {
                 if let Some(track) = self.checked_send_track(s.id, send.return_id, send.level) {
                     track.set_send_with_tap(*send);
+                } else {
+                    skipped += 1;
                 }
             }
         }
+        skipped
     }
 }
 

@@ -1440,6 +1440,46 @@ fn midi_test_app() -> (DawApp, u64) {
     (app, id)
 }
 
+#[test]
+fn piano_pointer_gestures_record_once_across_repaints() {
+    use eframe::egui::{Context, Event, Modifiers, PointerButton, RawInput, Rect, pos2, vec2};
+    let (mut app, t) = midi_test_app();
+    app.project.track_mut(t).unwrap().armed = true;
+    let ctx = Context::default();
+    crate::theme::install(&ctx);
+    let pos = pos2(24., 105.);
+    let press = |pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::default(),
+    };
+    let mut frame = |events| {
+        app.transport.playhead_tick += 30;
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(760., 155.))),
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| app.draw_piano_keyboard(ui))
+            .textures_delta
+            .clear();
+    };
+    frame(vec![Event::PointerMoved(pos)]);
+    frame(vec![press(true)]);
+    for _ in 0..8 {
+        frame(vec![]);
+    }
+    frame(vec![press(false)]);
+    frame(vec![]);
+    frame(vec![press(true), press(false)]);
+    frame(vec![]);
+    let midi = &app.recording.session.as_ref().unwrap().midi[0];
+    assert_eq!(midi.notes.len(), 2, "{:?}", midi.notes);
+    assert!(midi.active_notes.is_empty());
+    assert!(app.keys.mouse_held_note.is_none());
+}
+
 fn tagged(port_index: u8, channel: u8, event: LiveMidiEvent) -> TaggedMidiEvent {
     TaggedMidiEvent {
         port_index,
@@ -2163,11 +2203,15 @@ fn save_take_as_refuses_project_media_and_keeps_take_parked() {
         let clip = app.project.audio_clip_mut(track_id, clip_id).unwrap();
         clip.takes = vec![
             daw_core::AudioTake {
+                recording_gaps: Vec::new(),
+                recording_errors: 0,
                 name: "Take 1".to_owned(),
                 file_path: other.to_string_lossy().into_owned(),
                 offset_secs: 0.0,
             },
             daw_core::AudioTake {
+                recording_gaps: Vec::new(),
+                recording_errors: 0,
                 name: "Take 2".to_owned(),
                 file_path: sentinel.to_string_lossy().into_owned(),
                 offset_secs: 0.0,

@@ -223,9 +223,17 @@ impl DawApp {
             black_rects.push((midi, key_rect));
         }
 
-        let pointer_down = response.is_pointer_button_down_on()
-            || (response.dragged() && ui.input(|i| i.pointer.primary_down()));
-        let hovered_pitch = if pointer_down {
+        // A fast press and release may arrive together. Consume the tap
+        // once even if egui reruns layout in the same frame.
+        let tap = ui.ctx().current_pass_index() == 0
+            && response.clicked_by(egui::PointerButton::Primary)
+            && ui.input(|i| i.pointer.primary_pressed() && !i.pointer.primary_down());
+        let pointer_down = ui.input(|i| i.pointer.primary_down())
+            && (self.keys.mouse_held_note.is_some()
+                || (response.is_pointer_button_down_on()
+                    && ui.input(|i| i.pointer.primary_pressed()))
+                || response.dragged_by(egui::PointerButton::Primary));
+        let hovered_pitch = if pointer_down || tap {
             ui.input(|i| i.pointer.interact_pos()).and_then(|pos| {
                 black_rects
                     .iter()
@@ -252,6 +260,9 @@ impl DawApp {
             }
         }
 
+        if tap {
+            self.release_mouse_note();
+        }
         let is_pitch_active = |midi: u8| -> bool {
             self.keys
                 .mouse_held_note

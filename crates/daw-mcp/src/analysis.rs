@@ -58,6 +58,8 @@ pub struct MixAnalysisDto {
     pub peak_dbfs: f32,
     pub rms_dbfs: f32,
     pub crest_factor_db: f32,
+    pub stereo_correlation: Option<f32>,
+    pub mono_loss_db: Option<f32>,
     pub clipped: bool,
     pub integrated_lufs: Option<f32>,
     pub short_term_max_lufs: Option<f32>,
@@ -376,6 +378,7 @@ fn bounce_with_stem_renderer(
         .tick_to_sample(end_tick, sample_rate)
         .saturating_sub(tempo.tick_to_sample(start_tick, sample_rate));
     let mut track_reports = Vec::new();
+    let mut activity = std::collections::HashMap::new();
     let mut stem_failures = Vec::new();
     if analyze_tracks {
         // Render every stem over the exact same tick bounds as the mix bounce
@@ -432,6 +435,20 @@ fn bounce_with_stem_renderer(
                     continue;
                 }
             };
+            // A similar spectrum over the full song does not imply simultaneous sound.
+            let block = (stem_audio.sample_rate as usize / 50).max(1);
+            let windows: Vec<bool> = stem_audio
+                .left_slice()
+                .chunks(block)
+                .zip(stem_audio.right_slice().chunks(block))
+                .take((review_frames as usize).div_ceil(block))
+                .map(|(l, r)| {
+                    l.iter()
+                        .zip(r)
+                        .any(|(&l, &r)| l.abs().max(r.abs()) > 0.00178)
+                })
+                .collect();
+            activity.insert(track.id, windows);
             let has_content = !track.clips.is_empty() || !track.playback_audio_clips().is_empty();
             let has_content_in_range = in_range(track);
             let is_audible = audible(track);
@@ -491,6 +508,11 @@ fn bounce_with_stem_renderer(
     }
 
     let mut diagnostics = Vec::new();
+    if mix.mono_loss_db.is_some_and(|loss| loss > 6.) {
+        diagnostics.push(
+            "The mix loses more than 6 dB in mono. Check polarity and stereo widening.".into(),
+        );
+    }
     if !summary.omissions.is_empty() {
         diagnostics.push(format!("Incomplete bounce: {} media source(s) omitted. See omissions; level and spectrum describe only the audio that rendered.",summary.omissions.len()));
     }
@@ -585,6 +607,10 @@ fn bounce_with_stem_renderer(
                 || !right.has_content_in_range
                 || right.silent_warning
                 || right.wet_only
+                || !activity[&left.track_id]
+                    .iter()
+                    .zip(&activity[&right.track_id])
+                    .any(|(a, b)| *a && *b)
                 || (left.rms_dbfs - right.rms_dbfs).abs() > 12.
             {
                 continue;
@@ -733,12 +759,16 @@ pub fn analyze_decoded_audio(audio: &DecodedAudio, summary_peak: Option<f32>) ->
     let mut short_term_max = f32::NEG_INFINITY;
     let mut peak = summary_peak.unwrap_or(0.0_f32);
     let mut sum_sq = 0.0_f64;
+    let (mut ll, mut rr, mut lr) = (0_f64, 0_f64, 0_f64);
 
     for i in 0..frames {
         let l = left[i];
         let r = right[i];
         peak = peak.max(l.abs()).max(r.abs());
-        sum_sq += f64::from(l) * f64::from(l) + f64::from(r) * f64::from(r);
+        ll += f64::from(l).powi(2);
+        rr += f64::from(r).powi(2);
+        lr += f64::from(l) * f64::from(r);
+        sum_sq = ll + rr;
         meter.push_frame(l, r);
         let (momentary, short_term) = meter.complete_window_lufs();
         if let Some(m) = momentary {
@@ -771,6 +801,9 @@ pub fn analyze_decoded_audio(audio: &DecodedAudio, summary_peak: Option<f32>) ->
         peak_dbfs: round1(peak_dbfs),
         rms_dbfs: round1(rms_dbfs),
         crest_factor_db: round1(crest_factor_db),
+        stereo_correlation: (ll * rr > 0.).then(|| (lr / (ll * rr).sqrt()).clamp(-1., 1.) as f32),
+        mono_loss_db: (sum_sq > 0.)
+            .then(|| round1((-10. * (0.5 + lr / sum_sq).clamp(1e-12, 1.).log10()) as f32)),
         clipped: peak >= 1.0,
         integrated_lufs: to_opt(meter.integrated_lufs()),
         short_term_max_lufs: to_opt(short_term_max),
@@ -1524,6 +1557,13 @@ mod tests {
 #[cfg(test)]
 mod peak_regression {
     use super::*;
+    #[test]
+    fn mono_fold_down_reports_opposite_polarity() {
+        let audio = DecodedAudio::from_channels(48000, vec![0.2; 4800], vec![-0.2; 4800], vec![]);
+        let mix = analyze_decoded_audio(&audio, None);
+        assert_eq!(mix.stereo_correlation, Some(-1.));
+        assert!(mix.mono_loss_db.unwrap() > 90.);
+    }
     #[test]
     fn true_peak_detects_unclipped_inter_sample_overs_on_either_channel() {
         for rate in [44_100, 48_000, 96_000] {

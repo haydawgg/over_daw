@@ -67,7 +67,21 @@ pub fn parse_pitch(value: &Value) -> Result<u8, String> {
     };
     let mut rest = chars.as_str().trim();
     let mut accidental = 0_i32;
-    if let Some(after) = rest.strip_prefix('#').or_else(|| rest.strip_prefix('♯')) {
+    if let Some(after) = rest
+        .strip_prefix("##")
+        .or_else(|| rest.strip_prefix("♯♯"))
+        .or_else(|| rest.strip_prefix('𝄪'))
+    {
+        accidental = 2;
+        rest = after;
+    } else if let Some(after) = rest
+        .strip_prefix("bb")
+        .or_else(|| rest.strip_prefix("♭♭"))
+        .or_else(|| rest.strip_prefix('𝄫'))
+    {
+        accidental = -2;
+        rest = after;
+    } else if let Some(after) = rest.strip_prefix('#').or_else(|| rest.strip_prefix('♯')) {
         accidental = 1;
         rest = after;
     } else if let Some(after) = rest
@@ -82,13 +96,19 @@ pub fn parse_pitch(value: &Value) -> Result<u8, String> {
         .trim()
         .parse()
         .map_err(|_| format!("invalid octave in pitch {raw:?}"))?;
-    let midi = (octave + 1) * 12 + base_pc + accidental;
+    let midi = (i64::from(octave) + 1) * 12 + i64::from(base_pc + accidental);
     u8::try_from(midi)
         .ok()
         .filter(|&p| p <= 127)
         .ok_or_else(|| format!("pitch {raw:?} (MIDI {midi}) is outside 0..=127"))
 }
 
+fn checked_bar(meter: &SignatureMap, bar: u64, tick: u64) -> Result<u64, String> {
+    if tick >= meter.bar_tick(bar) {
+        return Err(format!("Position falls outside bar {bar}"));
+    }
+    Ok(tick)
+}
 /// Parses a timeline or clip-local position into PPQ ticks (`PPQ = 960`).
 ///
 /// Accepted forms:
@@ -124,7 +144,7 @@ pub fn parse_position(value: &Value, meter: &SignatureMap) -> Result<u64, String
         if let Some(sub_tick) = obj.get("tick").and_then(Value::as_u64) {
             tick = tick.saturating_add(sub_tick);
         }
-        return Ok(tick);
+        return checked_bar(meter, bar, tick);
     }
     let Some(raw) = value.as_str() else {
         return Err("position must be beats (number), \"bar.beat.sixteenth\", \"bar:beat:tick\", \"N bars\", or {\"ticks\": N}".to_owned());
@@ -177,9 +197,13 @@ fn parse_position_str(raw: &str, meter: &SignatureMap) -> Result<u64, String> {
             }
             let bar_start = meter.bar_tick(bar - 1);
             let sig = meter.at(bar_start);
-            return Ok(bar_start
-                .saturating_add((beat - 1).saturating_mul(sig.ticks_per_beat()))
-                .saturating_add(sub_tick));
+            return checked_bar(
+                meter,
+                bar,
+                bar_start
+                    .saturating_add((beat - 1).saturating_mul(sig.ticks_per_beat()))
+                    .saturating_add(sub_tick),
+            );
         }
     }
     if s.contains('.') && s.parse::<f64>().is_err() {
@@ -214,10 +238,14 @@ fn parse_position_str(raw: &str, meter: &SignatureMap) -> Result<u64, String> {
             }
             let bar_start = meter.bar_tick(bar - 1);
             let sig = meter.at(bar_start);
-            return Ok(bar_start
-                .saturating_add((beat - 1).saturating_mul(sig.ticks_per_beat()))
-                .saturating_add((sixteenth - 1).saturating_mul(TICKS))
-                .saturating_add(remainder));
+            return checked_bar(
+                meter,
+                bar,
+                bar_start
+                    .saturating_add((beat - 1).saturating_mul(sig.ticks_per_beat()))
+                    .saturating_add((sixteenth - 1).saturating_mul(TICKS))
+                    .saturating_add(remainder),
+            );
         }
     }
     if let Ok(beats) = s.parse::<f64>() {
@@ -594,6 +622,15 @@ mod tests {
 
     #[test]
     fn parses_pitches_and_formats_standard_octaves() {
+        for (note, expected) in [
+            ("C##4", 62),
+            ("Dbb4", 60),
+            ("F\u{1d12a}4", 67),
+            ("B\u{1d12b}3", 57),
+        ] {
+            assert_eq!(parse_pitch(&Value::from(note)).unwrap(), expected);
+        }
+        assert!(parse_pitch(&Value::from("C2147483647")).is_err());
         assert_eq!(parse_pitch(&Value::from("C4")).unwrap(), 60);
         assert_eq!(parse_pitch(&Value::from("C2")).unwrap(), 36);
         assert_eq!(parse_pitch(&Value::from("F#2")).unwrap(), 42);
@@ -607,6 +644,12 @@ mod tests {
     #[test]
     fn parses_musical_positions_and_durations() {
         let meter = SignatureMap::new(TimeSignature::FOUR_FOUR, &[]);
+        for invalid in ["1.5.1", "1:5:000", "1.4.4+240t"] {
+            assert!(
+                parse_position(&Value::from(invalid), &meter).is_err(),
+                "{invalid}"
+            );
+        }
         assert_eq!(parse_position(&Value::from("1.1.1"), &meter).unwrap(), 0);
         assert_eq!(parse_position(&Value::from("2.1.1"), &meter).unwrap(), 3840);
         assert_eq!(

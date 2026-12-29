@@ -420,6 +420,24 @@ impl NoteSink for TrackMixer {
             self.write_stem_taps(left, right, frames);
         }
         self.append_master_sidechain_taps(frames);
+        if self.offline_sidechains {
+            let delay = super::CONTROL_BLOCK_FRAMES;
+            for slot in self
+                .channels
+                .iter_mut()
+                .filter(|s| s.in_use && (s.is_group || s.is_return))
+            {
+                for (history, tap) in slot
+                    .sc_history
+                    .iter_mut()
+                    .zip([&slot.sc_tap_l, &slot.sc_tap_r])
+                {
+                    history.resize(delay, 0.0);
+                    history.copy_within(frames..delay, 0);
+                    history[delay - frames..].copy_from_slice(&tap[..frames]);
+                }
+            }
+        }
         self.append_scope(frames);
         self.finish_chunk(frames, monitored);
     }

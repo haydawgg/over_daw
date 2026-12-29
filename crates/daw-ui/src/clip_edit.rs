@@ -385,11 +385,15 @@ mod tests {
             c.offset_secs = 0.0;
             c.takes = vec![
                 daw_core::AudioTake {
+                    recording_gaps: vec![],
+                    recording_errors: 0,
                     name: "T1".to_owned(),
                     file_path: "take.wav".to_owned(),
                     offset_secs: 0.1,
                 },
                 daw_core::AudioTake {
+                    recording_gaps: vec![],
+                    recording_errors: 0,
                     name: "T2".to_owned(),
                     file_path: "take.wav".to_owned(),
                     offset_secs: 0.2,

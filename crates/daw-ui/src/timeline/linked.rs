@@ -224,6 +224,8 @@ mod tests {
                 .unwrap();
             p.audio_clip_mut(t, id).unwrap().takes = (0..2)
                 .map(|n| daw_core::AudioTake {
+                    recording_gaps: Vec::new(),
+                    recording_errors: 0,
                     name: format!("{n}"),
                     file_path: format!("{t}.wav"),
                     offset_secs: 2. * n as f64,

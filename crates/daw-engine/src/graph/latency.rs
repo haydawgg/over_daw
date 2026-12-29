@@ -210,7 +210,9 @@ impl TrackMixer {
                     let src_pass = u8::from(
                         self.channels[src_idx].is_return || self.channels[src_idx].is_group,
                     );
-                    let stale = if src_idx == idx || (src_pass == 1 && cons_pass == 0) {
+                    let stale = if self.offline_sidechains && src_pass == 1 && cons_pass == 0 {
+                        super::CONTROL_BLOCK_FRAMES as i64
+                    } else if src_idx == idx || (src_pass == 1 && cons_pass == 0) {
                         stale_frames as i64
                     } else {
                         0

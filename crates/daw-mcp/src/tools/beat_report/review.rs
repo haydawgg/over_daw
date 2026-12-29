@@ -34,7 +34,12 @@ pub(crate) fn score_cues(p: &Project, start: u64, end: u64) -> (Vec<Value>, bool
     let parts: Vec<_> = p
         .tracks
         .iter()
-        .filter(|t| !t.muted && !t.is_frozen() && (!solo || Track::solo_audible(t, &p.tracks)))
+        .filter(|t| {
+            !t.muted
+                && !t.is_frozen()
+                && crate::tools::master_path(p, t)
+                && (!solo || Track::solo_audible(t, &p.tracks))
+        })
         .take(128)
         .flat_map(|t| collect(t, &g, &mut budget))
         .collect();
@@ -46,7 +51,7 @@ pub(crate) fn score_cues(p: &Project, start: u64, end: u64) -> (Vec<Value>, bool
         .flat_map(|t| {
             t.events
                 .iter()
-                .filter(|e| e.drum() == "kick")
+                .filter(|e| e.attack && e.drum() == "kick")
                 .map(|e| (e.start, t.track.id))
         })
         .collect();
@@ -55,7 +60,7 @@ pub(crate) fn score_cues(p: &Project, start: u64, end: u64) -> (Vec<Value>, bool
         let mut offsets = vec![];
         let mut examples = vec![];
         let mut ids = BTreeSet::new();
-        for e in &part.events {
+        for e in part.events.iter().filter(|e| e.attack) {
             let k = kicks.partition_point(|x| x.0 < e.start);
             let at = tempo.tick_to_seconds(e.start);
             let delta = |v: &(u64, u64)| (at - tempo.tick_to_seconds(v.0)) * 1000.;
@@ -72,13 +77,14 @@ pub(crate) fn score_cues(p: &Project, start: u64, end: u64) -> (Vec<Value>, bool
                 }
             }
         }
-        if offsets.len() >= 8 && offsets.len() as f64 >= 0.85 * part.events.len() as f64 {
+        let attacks = part.events.iter().filter(|e| e.attack).count();
+        if offsets.len() >= 8 && offsets.len() as f64 >= 0.85 * attacks as f64 {
             offsets.sort_unstable_by(f64::total_cmp);
             ids.insert(part.track.id);
             let center = offsets[offsets.len() / 2];
             let (k, b) = examples[0];
             out.push(cue(p,"kick_bass_pocket",k.min(b),k.max(b).saturating_add(STEP*4).min(g.end()),&ids.into_iter().collect::<Vec<_>>(),
-                json!({"bass_attacks":part.events.len(),"paired_within_25_ms":offsets.len(),"median_bass_minus_kick_ms":center,"example_tick_pairs_kick_bass":examples}),
+                json!({"bass_attacks":attacks,"paired_within_25_ms":offsets.len(),"median_bass_minus_kick_ms":center,"example_tick_pairs_kick_bass":examples}),
                 "Does the bass breathe between kicks? Keep the first downbeat. If the lock feels mechanical, audition one offbeat bass answer, not global quantization."));
         }
     }

@@ -128,11 +128,15 @@ mod tests {
             let clip = project.audio_clip_mut(track, id).unwrap();
             clip.takes = vec![
                 AudioTake {
+                    recording_gaps: Vec::new(),
+                    recording_errors: 0,
                     name: "1".into(),
                     file_path: "take1.wav".into(),
                     offset_secs: 0.0,
                 },
                 AudioTake {
+                    recording_gaps: Vec::new(),
+                    recording_errors: 0,
                     name: "2".into(),
                     file_path: "take2.wav".into(),
                     offset_secs: 0.0,

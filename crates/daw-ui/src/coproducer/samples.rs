@@ -15,6 +15,7 @@ fn sample_paths(
     name: &str,
     args: &Value,
     memory: &daw_mcp::tools::SessionMemory,
+    project: &daw_core::Project,
 ) -> Result<BTreeMap<PathBuf, usize>, String> {
     let mut paths = BTreeMap::<PathBuf, usize>::new();
     let mut collect = |name: &str, args: &Value| -> Result<(), String> {
@@ -37,6 +38,14 @@ fn sample_paths(
                 else {
                     return Ok(());
                 };
+                if let Some(args) = args.as_object() {
+                    for other in daw_mcp::tools::unmeasured_rack_paths(project, args) {
+                        paths
+                            .entry(PathBuf::from(other))
+                            .and_modify(|n| *n = (*n).min(daw_plugins::MAX_PAD_FRAMES))
+                            .or_insert(daw_plugins::MAX_PAD_FRAMES);
+                    }
+                }
                 (p, daw_plugins::MAX_PAD_FRAMES)
             }
             _ => return Ok(()),
@@ -102,34 +111,20 @@ impl DawApp {
         if name == "batch" && args.get("preview_id").is_some() {
             return Ok(None);
         }
-        let paths = sample_paths(name, args, &self.coproducer.memory)?;
+        let paths = sample_paths(name, args, &self.coproducer.memory, &self.project)?;
         if paths.len() > daw_plugins::PAD_COUNT {
             return Err(format!(
                 "Load at most {} distinct samples per request",
                 daw_plugins::PAD_COUNT
             ));
         }
-        // Cached inputs are subject to the same per-file and per-request
-        // bounds as a fresh decode, even when a batch mixes pads and clips.
-        let mut budget = daw_plugins::MAX_RACK_TOTAL_FRAMES;
-        let mut uncached = BTreeMap::new();
-        for (path, cap) in paths {
-            if let Some(audio) = self.audio_cache.get_cached(&path) {
-                let n = audio.frame_count();
-                if n > cap.min(budget) {
-                    return Err("Combined or per-file sample frame budget exceeded".into());
-                }
-                budget -= n;
-            } else {
-                uncached.insert(path, cap);
-            }
-        }
-        if uncached.is_empty() {
+        // A new proposal must resolve the current file even when an older
+        // clip keeps decoded audio at this path alive.
+        if paths.is_empty() {
             return Ok(None);
         }
-        if budget == 0 {
-            return Err("Combined sample frame budget exceeded".into());
-        }
+        let budget = daw_plugins::MAX_RACK_TOTAL_FRAMES;
+        let uncached = paths;
         let (tx, rx) = mpsc::channel();
         let wake = ctx.clone();
         std::thread::Builder::new()

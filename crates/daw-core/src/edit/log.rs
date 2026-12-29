@@ -154,6 +154,21 @@ impl Default for EditLog {
 }
 
 impl EditLog {
+    /// Keep Undo and Redo on the new document after a successful Save As.
+    pub fn rebind_journal(&mut self, project: &mut Project, id: &str) {
+        for p in self
+            .history
+            .snapshots_mut()
+            .chain(&mut self.frame_before)
+            .chain(self.batch.iter_mut().map(|b| &mut b.before))
+            .chain(std::iter::once(project))
+        {
+            if let Some(old) = &mut p.journal_id {
+                id.clone_into(old);
+            }
+        }
+    }
+
     /// A log over `history` with no saved baseline (the project counts as
     /// unsaved until [`Self::reset`] or [`Self::mark_saved`]).
     #[must_use]

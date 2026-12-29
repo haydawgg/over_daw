@@ -26,6 +26,8 @@ pub(crate) struct ClapHosting {
     /// One-shot jump from a Mixer strip's + FX action to its add slot.
     pub(crate) focus_add_insert: Option<u64>,
     pub(crate) last_editor_capture: f64,
+    /// Pre-edit state for external instances awaiting audio-thread parameter delivery.
+    pub(crate) pending_param_state: HashMap<u64, std::sync::Arc<[u8]>>,
     pub(crate) discovered: Vec<DiscoveredClapPlugin>,
     pub(crate) scan_rx: Option<mpsc::Receiver<Vec<DiscoveredClapPlugin>>>,
     /// A background scan already ran to relink foreign plug-in paths.
@@ -108,6 +110,7 @@ impl Default for ClapHosting {
             scanned: false,
             focus_add_insert: None,
             last_editor_capture: 0.,
+            pending_param_state: HashMap::new(),
             editor_slot: None,
             param_filter: String::new(),
             param_cache: None,

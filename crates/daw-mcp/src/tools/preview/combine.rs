@@ -201,6 +201,19 @@ impl Split {
         // Remove only selected parts. Independent sources may reuse the same note
         // IDs, including when an edit pitches an existing note across the split.
         let t = project.track_mut(track).ok_or(STALE)?;
+        for letter in self.parts.values() {
+            let source = sources[letter].track(track).ok_or(STALE)?;
+            let controls = |t: &Track| {
+                t.clips
+                    .iter()
+                    .filter(|c| !c.control_events.is_empty())
+                    .map(|c| (c.id, c.start_tick, c.control_events.clone()))
+                    .collect::<Vec<_>>()
+            };
+            if controls(source) != controls(t) {
+                return Err("Cannot isolate changed MIDI expression safely. Choose the entire track to retain its controllers.".into());
+            }
+        }
         let original = voices::follow(t, range, self.pitch, &self.shared)?;
         for c in t.clips.iter_mut().filter(|c| intersects(c, range)) {
             c.notes.retain(|n| {
@@ -918,6 +931,22 @@ mod tests {
             pitch: Some(60),
             parts: BTreeMap::from([(MidiVoice::Melody, 'A')]),
         };
+        assert!(
+            split
+                .merge(
+                    &mut p,
+                    track,
+                    &BTreeMap::from([('A', a.clone())]),
+                    [3840, 7680],
+                    &Default::default(),
+                    &mut Default::default()
+                )
+                .is_err()
+        );
+        a.clip_mut(track, id)
+            .unwrap()
+            .control_events
+            .clone_from(&before.control_events);
         split
             .merge(
                 &mut p,

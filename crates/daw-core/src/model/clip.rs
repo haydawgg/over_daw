@@ -120,6 +120,10 @@ pub struct MidiTake {
 /// (loop passes share one continuous WAV with different offsets).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AudioTake {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recording_gaps: Vec<(f64, f64)>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub recording_errors: u64,
     pub name: String,
     pub file_path: String,
     pub offset_secs: f64,
@@ -141,6 +145,10 @@ pub struct Clip {
     /// Controller points hidden to the left, in source coordinates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trimmed_control_events: Vec<MidiControlPoint>,
+    /// IDs of controller values introduced by a left trim. Authored events
+    /// with the same value at the boundary must survive an extension.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trim_chase_ids: Vec<u64>,
     /// Hidden prefixes in the same order as `takes`. The active index is
     /// empty: its prefix lives on the clip and travels with it on a switch.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -509,10 +517,22 @@ impl Clip {
                 point.id = *ids.entry(point.id).or_insert_with_key(|&id| map(id));
             }
         }
+        self.trim_chase_ids.retain_mut(|id| {
+            if let Some(new) = ids.get(id) {
+                *id = *new;
+                true
+            } else {
+                false
+            }
+        });
     }
 
     pub fn trim_left(&mut self, next: u64) -> bool {
-        if self.looped {
+        if self.looped
+            || !self.control_events.is_empty()
+            || !self.trimmed_control_events.is_empty()
+            || !self.takes.is_empty()
+        {
             // A left trim rotates/materialises the pattern: unroll first so
             // the content-space trim below sees every repetition. Fresh IDs
             // start above every ID already in this clip; project callers
@@ -569,7 +589,16 @@ impl Clip {
             leading_silence,
         };
         trim.notes(&mut self.notes, &mut self.trimmed_notes);
-        trim.controls(&mut self.control_events, &mut self.trimmed_control_events);
+        let old_chase = std::mem::take(&mut self.trim_chase_ids)
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
+        trim.controls(
+            &mut self.control_events,
+            &mut self.trimmed_control_events,
+            &old_chase,
+            &mut self.trim_chase_ids,
+            allocate,
+        );
         self.trimmed_takes
             .resize_with(self.takes.len(), MidiTake::default);
         for (i, (take, prefix)) in self
@@ -583,7 +612,13 @@ impl Clip {
                 take.control_events.clone_from(&self.control_events);
             } else {
                 trim.notes(&mut take.notes, &mut prefix.notes);
-                trim.controls(&mut take.control_events, &mut prefix.control_events);
+                trim.controls(
+                    &mut take.control_events,
+                    &mut prefix.control_events,
+                    &old_chase,
+                    &mut self.trim_chase_ids,
+                    allocate,
+                );
             }
         }
         if offset == 0 {
@@ -838,6 +873,15 @@ impl AudioClip {
         } else {
             self.end_tick()
         };
+        if self.looped
+            && tick >= self.start_tick
+            && !self.follow_tempo
+            && self.warp_markers.is_empty()
+        {
+            let phase = (tick - self.start_tick) % self.loop_cycle_ticks().max(1);
+            return self.offset_secs
+                + (tempo.tick_to_seconds(tick) - tempo.tick_to_seconds(tick - phase));
+        }
         let t = if self.looped {
             let cycle = self.loop_cycle_ticks().max(1);
             let rel = i128::from(tick) - i128::from(self.start_tick);
@@ -1365,7 +1409,26 @@ impl MidiTrim {
         }
     }
 
-    fn controls(self, visible: &mut Vec<MidiControlPoint>, hidden: &mut Vec<MidiControlPoint>) {
+    fn controls(
+        self,
+        visible: &mut Vec<MidiControlPoint>,
+        hidden: &mut Vec<MidiControlPoint>,
+        old_chase: &std::collections::HashSet<u64>,
+        chase: &mut Vec<u64>,
+        allocate: &mut impl FnMut() -> u64,
+    ) {
+        // Remove a previously chased boundary value when revealing its source.
+        if self.old_offset > 0 {
+            visible.retain(|p| {
+                p.tick != 0
+                    || !old_chase.contains(&p.id)
+                    || !hidden
+                        .iter()
+                        .rev()
+                        .find(|q| q.kind == p.kind && q.channel == p.channel)
+                        .is_some_and(|q| q.value == p.value)
+            });
+        }
         let mut source = std::mem::take(hidden);
         source.extend(visible.drain(..).map(|mut point| {
             point.tick = point.tick.saturating_add(self.old_offset);
@@ -1378,6 +1441,30 @@ impl MidiTrim {
             } else {
                 point.tick -= self.offset;
                 visible.push(point);
+            }
+        }
+        let mut seen = visible
+            .iter()
+            .filter(|p| p.tick == 0)
+            .map(|p| (p.channel, p.kind.order_key()))
+            .collect::<std::collections::BTreeSet<_>>();
+        hidden.sort_by_key(|p| p.tick);
+        for &point in hidden.iter().rev() {
+            if matches!(
+                point.kind,
+                MidiControlKind::PitchBend
+                    | MidiControlKind::ChannelPressure
+                    | MidiControlKind::ProgramChange
+                    | MidiControlKind::ControlChange(0 | 1 | 7 | 10 | 11 | 32 | 64 | 66 | 67 | 74)
+            ) && seen.insert((point.channel, point.kind.order_key()))
+            {
+                let id = allocate();
+                chase.push(id);
+                visible.push(MidiControlPoint {
+                    id,
+                    tick: 0,
+                    ..point
+                });
             }
         }
         visible.sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));

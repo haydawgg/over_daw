@@ -202,20 +202,37 @@ fn capture_new_media_receipt(
     let root = origin
         .and_then(std::path::Path::parent)
         .unwrap_or(std::path::Path::new("."));
-    let collect = |p: &Project| {
-        p.tracks
-            .iter()
-            .flat_map(|t| t.audio_clips.iter().chain(&t.frozen))
-            .map(|c| c.file_path.clone())
-            .chain(daw_engine::sample_refs::project_sample_paths(p))
-            .filter(|path| !path.is_empty())
-            .map(|path| root.join(path))
-            .collect::<std::collections::BTreeSet<_>>()
-    };
-    let old_paths = collect(before);
-    let new_paths = collect(after);
-    new_paths
-        .difference(&old_paths)
+    let mut paths = std::collections::BTreeSet::new();
+    for t in &after.tracks {
+        let old = before.track(t.id);
+        for c in t.audio_clips.iter().chain(&t.frozen) {
+            if !c.file_path.is_empty()
+                && !old.is_some_and(|o| {
+                    o.audio_clips
+                        .iter()
+                        .chain(&o.frozen)
+                        .any(|v| v.id == c.id && v.file_path == c.file_path)
+                })
+            {
+                paths.insert(root.join(&c.file_path));
+            }
+        }
+        if old.is_none_or(|o| {
+            o.clap_instrument != t.clap_instrument || o.clap_effects != t.clap_effects
+        }) {
+            for cfg in t.clap_instrument.iter().chain(&t.clap_effects) {
+                for name in
+                    daw_engine::sample_refs::sample_ref_paths(&cfg.plugin_id, &cfg.state_blob)
+                {
+                    if !name.is_empty() {
+                        paths.insert(root.join(name));
+                    }
+                }
+            }
+        }
+    }
+    paths
+        .iter()
         .map(|p| Ok((p.clone(), file_digest(p)?)))
         .collect()
 }

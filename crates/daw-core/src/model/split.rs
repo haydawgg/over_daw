@@ -43,6 +43,10 @@ impl Project {
             let cycle = clip.loop_cycle_ticks().max(1);
             let rel = to.saturating_sub(clip.start_tick);
             if rel.is_multiple_of(cycle) {
+                if !clip.follow_tempo && clip.warp_markers.is_empty() {
+                    return clip.offset_secs
+                        + (tempo.tick_to_seconds(to) - tempo.tick_to_seconds(to - cycle));
+                }
                 return clip.source_secs_at_cycle_offset(cycle, tempo);
             }
         }
@@ -79,6 +83,8 @@ impl Project {
             .takes
             .iter()
             .map(|take| AudioTake {
+                recording_gaps: take.recording_gaps.clone(),
+                recording_errors: take.recording_errors,
                 name: take.name.clone(),
                 file_path: take.file_path.clone(),
                 offset_secs: (take.offset_secs + delta).max(0.0),
@@ -265,6 +271,7 @@ impl Project {
         }
         right.trimmed_notes.clear();
         right.trimmed_control_events.clear();
+        right.trim_chase_ids.clear();
         right.trimmed_takes.clear();
         right.active_take = if right.takes.is_empty() {
             0

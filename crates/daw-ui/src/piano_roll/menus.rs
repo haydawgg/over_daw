@@ -208,13 +208,14 @@ impl PianoRollView {
             if let Some(n) = project
                 .clip_mut(track_id, clip_id)
                 .and_then(|c| c.notes.iter_mut().find(|n| n.id == value.id))
-                && n.channel != value.channel
+                && (n.channel, n.start_tick, n.pitch)
+                    != (value.channel, value.start_tick, value.pitch)
             {
                 n.channel = value.channel;
+                n.start_tick = value.start_tick;
+                n.pitch = value.pitch.min(127);
                 out.sequence_dirty = true;
             }
-            out.sequence_dirty |=
-                project.move_note(track_id, clip_id, value.id, value.start_tick, value.pitch);
             out.sequence_dirty |= project.resize_note(
                 track_id,
                 clip_id,

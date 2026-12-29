@@ -49,6 +49,7 @@ impl Role {
 }
 
 struct Ev {
+    attack: bool,
     choke: u8,
     open_hat: bool,
     rack_drum: Option<&'static str>,
@@ -247,7 +248,7 @@ fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut EventBudget) -> Vec<Part<
     }) {
         for (n, x, y) in c.note_occurrences_in(ws.saturating_sub(c.start_tick), we - c.start_tick) {
             let start = c.start_tick.saturating_add(x);
-            if start < ws || start >= we {
+            if start >= we {
                 continue;
             }
             if budget.used == MAX_EVENTS {
@@ -270,13 +271,14 @@ fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut EventBudget) -> Vec<Part<
                 &mut events
             };
             dest.push(Ev {
+                attack: start >= ws,
                 choke: pad.map_or(0, |i| chokes[i]),
                 open_hat: pad.is_some_and(|i| open_hats[i]),
                 rack_drum: pad.and_then(|i| classes[i]),
                 pitch: note.unwrap_or(n.pitch),
                 velocity: n.velocity,
                 start,
-                end: c.start_tick.saturating_add(y),
+                end: c.start_tick.saturating_add(y).min(we),
             });
         }
     }
@@ -295,8 +297,20 @@ fn make_part<'a>(t: &'a Track, grid: &Grid, mut events: Vec<Ev>, pitched_rack: b
     events.sort_unstable_by_key(|e| (e.start, e.pitch));
     let mut midi = vec![Vec::new(); grid.count()];
     for e in &events {
-        let bar = grid.index(e.start);
-        midi[bar].push((e.pitch, e.start - grid.starts[bar], e.velocity));
+        for bar in grid.index(e.start.max(ws))..grid.count() {
+            let bs = grid.starts[bar];
+            if bs >= e.end {
+                break;
+            }
+            let be = grid.starts[bar + 1];
+            midi[bar].push((
+                e.pitch,
+                e.start.saturating_sub(bs),
+                e.velocity,
+                e.end.min(be) - bs,
+                e.start < bs,
+            ));
+        }
     }
     let mut audio = vec![Vec::new(); grid.count()];
     for c in t
@@ -577,7 +591,7 @@ pub(super) fn full_report(p: &Project, a: &Map<String, Value>) -> Result<Value, 
 fn part_stats(p: &Part) -> Value {
     let ev = &p.events;
     let mut s = json!({
-        "track_id":p.track.id,"track":p.track.name,"role":p.role.label(),"notes":ev.len(),
+        "track_id":p.track.id,"track":p.track.name,"role":p.role.label(),"notes":ev.iter().filter(|e|e.attack).count(),"held_at_start":ev.iter().filter(|e|!e.attack).count(),
         "bars_active":p.bars.iter().filter(|&&b| b != 0).count(),
     });
     if !ev.is_empty() {
@@ -589,9 +603,13 @@ fn part_stats(p: &Part) -> Value {
     }
     if p.role == Role::Drums && !ev.is_empty() {
         let lanes = ev.iter().map(|e| e.drum()).collect::<BTreeSet<_>>();
-        let off = ev.iter().filter(|e| e.start % STEP != 0).count();
+        let attacks = ev.iter().filter(|e| e.attack).count();
+        let off = ev
+            .iter()
+            .filter(|e| e.attack && e.start % STEP != 0)
+            .count();
         s["lanes"] = json!(lanes);
-        s["off_grid_pct"] = json!((off * 100 / ev.len()) as u64);
+        s["off_grid_pct"] = json!((off * 100 / attacks.max(1)) as u64);
     }
     s
 }
@@ -665,7 +683,7 @@ fn lint_grid(r: &mut Report, part: &Part) {
     let hats = part
         .events
         .iter()
-        .filter(|e| e.drum() == "hats")
+        .filter(|e| e.attack && e.drum() == "hats")
         .collect::<Vec<_>>();
     if hats.len() < 16 || hats.iter().any(|e| e.start % STEP != 0) {
         return;
@@ -691,7 +709,7 @@ fn lint_low_end(r: &mut Report, grid: &Grid, parts: &[Part], drum_ids: &HashSet<
         .iter()
         .filter(|p| p.role == Role::Drums)
         .flat_map(|p| p.events.iter())
-        .filter(|e| e.drum() == "kick")
+        .filter(|e| e.attack && e.drum() == "kick")
         .map(|e| e.start)
         .collect::<Vec<_>>();
     kicks.sort_unstable();
@@ -727,6 +745,9 @@ fn lint_low_end(r: &mut Report, grid: &Grid, parts: &[Part], drum_ids: &HashSet<
             .events
             .iter()
             .filter(|e| {
+                if !e.attack {
+                    return false;
+                }
                 let at = kicks.partition_point(|&k| k + TOGETHER <= e.start);
                 kicks.get(at).is_some_and(|&k| k < e.start + TOGETHER)
             })
@@ -747,7 +768,7 @@ fn lint_low_end(r: &mut Report, grid: &Grid, parts: &[Part], drum_ids: &HashSet<
                     t.name
                 ),
                 "Start bass notes with the kick or end them before it, or mount a Compressor on this track and set_sidechain from the drum track.",
-                json!({"bass_notes_with_kick_pct": (locked * 100 / part.events.len().max(1)) as u64}),
+                json!({"bass_notes_with_kick_pct": (locked * 100 / part.events.iter().filter(|e|e.attack).count().max(1)) as u64}),
             );
         }
     }
@@ -760,7 +781,8 @@ fn lint_key(r: &mut Report, grid: &Grid, parts: &[Part]) -> Option<String> {
         .filter(|p| p.role != Role::Drums)
         .flat_map(|p| p.events.iter())
     {
-        weights[usize::from(e.pitch % 12)] += e.end.saturating_sub(e.start).max(1) as f64;
+        weights[usize::from(e.pitch % 12)] +=
+            e.end.saturating_sub(e.start.max(grid.begin())).max(1) as f64;
     }
     let key = super::context::estimate(&weights, false)?;
     let allowed = scale_of(&key)?;
@@ -773,7 +795,7 @@ fn lint_key(r: &mut Report, grid: &Grid, parts: &[Part]) -> Option<String> {
         let mut pitches = BTreeSet::new();
         let mut bars = BTreeSet::new();
         for e in &part.events {
-            let d = e.end.saturating_sub(e.start).max(1);
+            let d = e.end.saturating_sub(e.start.max(grid.begin())).max(1);
             total += d;
             if !allowed[usize::from(e.pitch % 12)] {
                 out += d;
@@ -1223,6 +1245,9 @@ pub(super) fn drum_onsets(p: &Project) -> DrumOnsets {
                 continue;
             }
             for e in &part.events {
+                if !e.attack {
+                    continue;
+                }
                 let bar = grid.index(e.start);
                 hits.push((e.drum(), bar, e.start - grid.starts[bar]));
             }

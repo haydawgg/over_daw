@@ -334,6 +334,17 @@ fn cmd_serve(argv: &[String]) -> Result<(), String> {
         &[],
     )?;
     let path = PathBuf::from(a.get("project").ok_or("serve needs --project FILE")?);
+    let mut lock_name = path.as_os_str().to_owned();
+    lock_name.push(".serve.lock");
+    let writer = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_name)
+        .map_err(|e| format!("Cannot open session lock: {e}"))?;
+    writer
+        .try_lock()
+        .map_err(|e| format!("Another session may be editing this project: {e}"))?;
     let project = open_session(&path, a.get("start"))?;
     // Bounces stay in the run folder beside the project, whatever path the
     // model asks for.

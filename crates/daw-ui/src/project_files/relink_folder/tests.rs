@@ -80,6 +80,8 @@ fn folder_relink_takes_sampler_kit_bank_roundtrip_as_one_undo() {
         .into_iter()
         .enumerate()
         .map(|(n, p)| daw_core::AudioTake {
+            recording_gaps: Vec::new(),
+            recording_errors: 0,
             file_path: p.to_string_lossy().into_owned(),
             name: format!("Take {n}"),
             offset_secs: n as f64 * 0.01,

@@ -509,6 +509,28 @@ fn selected_track_export_across_a_tempo_change_matches_neutral_master_dry_solo()
 }
 
 #[test]
+fn masked_missing_clip_only_blocks_export_when_a_send_reaches_master() {
+    let mut p = Project::demo_4bar();
+    let t = p.tracks[0].id;
+    let bus = p.add_group_track("Muted").unwrap();
+    p.add_audio_clip(
+        t,
+        "Absent",
+        temp_wav_path("absent").to_string_lossy(),
+        0,
+        960,
+    )
+    .unwrap();
+    assert!(p.set_output_bus(t, Some(bus)));
+    p.track_mut(bus).unwrap().muted = true;
+    let mut cache = AudioBufferCache::default();
+    assert!(cache.build_export_schedule(&p, 0, 960).1.is_empty());
+    let ret = p.add_return_track("Wet").unwrap();
+    assert!(p.set_send_level(t, ret, 0.5));
+    assert_eq!(cache.build_export_schedule(&p, 0, 960).1.len(), 1);
+}
+
+#[test]
 fn missing_media_requires_explicit_silence_permission() {
     let source = temp_wav_path("missing_source");
     let destination = temp_wav_path("missing_media_choice");
@@ -1717,11 +1739,15 @@ fn export_refuses_inactive_take_as_destination() {
     let ac = project.audio_clip_mut(track, clip).unwrap();
     ac.takes = vec![
         daw_core::AudioTake {
+            recording_gaps: Vec::new(),
+            recording_errors: 0,
             name: "Take 1".to_owned(),
             file_path: a.to_string_lossy().into_owned(),
             offset_secs: 0.0,
         },
         daw_core::AudioTake {
+            recording_gaps: Vec::new(),
+            recording_errors: 0,
             name: "Take 2".to_owned(),
             file_path: b.to_string_lossy().into_owned(),
             offset_secs: 0.0,

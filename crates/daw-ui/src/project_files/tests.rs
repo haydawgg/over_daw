@@ -21,6 +21,8 @@ fn missing_media_checks_inactive_takes_even_without_a_cached_failure() {
         .unwrap()
         .takes
         .push(daw_core::AudioTake {
+            recording_gaps: Vec::new(),
+            recording_errors: 0,
             name: "alt".into(),
             file_path: missing.to_string_lossy().into_owned(),
             offset_secs: 0.,

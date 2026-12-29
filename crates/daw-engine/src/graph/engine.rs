@@ -351,6 +351,7 @@ impl AudioEngine {
     /// Offline renders only: apply every queued plug-in swap at once, so all
     /// plug-ins are mounted before the first rendered frame.
     pub(crate) fn disable_clap_swap_budget(&mut self) {
+        self.mixer.offline_sidechains = true;
         self.clap_swaps_per_callback = usize::MAX;
         self.clap_commands_per_callback = usize::MAX;
         self.command_budget = usize::MAX;

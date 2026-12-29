@@ -714,16 +714,35 @@ impl TrackMixer {
                 consumer.sc_sources[fx_index] = source_id;
             }
         }
-        // Only the source's latest snapshot is
-        // valid; past it (a longer current
-        // sub-slice than the source's last
-        // rendered slice) the tap buffers hold
-        // stale tail samples — zero-fill.
-        let valid = frames.min(self.channels[src_index].sc_tap_frames);
-        self.sc_scratch_l[..valid].copy_from_slice(&self.channels[src_index].sc_tap_l[..valid]);
-        self.sc_scratch_r[..valid].copy_from_slice(&self.channels[src_index].sc_tap_r[..valid]);
-        self.sc_scratch_l[valid..frames].fill(0.0);
-        self.sc_scratch_r[valid..frames].fill(0.0);
+        let consumer = &self.channels[slot_index];
+        let src = &self.channels[src_index];
+        if self.offline_sidechains
+            && (src.is_group || src.is_return)
+            && !(consumer.is_group || consumer.is_return)
+        {
+            // Keep a constant offset even across partial control blocks.
+            for (dst, history) in [&mut self.sc_scratch_l, &mut self.sc_scratch_r]
+                .into_iter()
+                .zip(&src.sc_history)
+            {
+                if history.is_empty() {
+                    dst[..frames].fill(0.0);
+                } else {
+                    dst[..frames].copy_from_slice(&history[..frames]);
+                }
+            }
+        } else {
+            // Only the source's latest snapshot is
+            // valid; past it (a longer current
+            // sub-slice than the source's last
+            // rendered slice) the tap buffers hold
+            // stale tail samples — zero-fill.
+            let valid = frames.min(self.channels[src_index].sc_tap_frames);
+            self.sc_scratch_l[..valid].copy_from_slice(&self.channels[src_index].sc_tap_l[..valid]);
+            self.sc_scratch_r[..valid].copy_from_slice(&self.channels[src_index].sc_tap_r[..valid]);
+            self.sc_scratch_l[valid..frames].fill(0.0);
+            self.sc_scratch_r[valid..frames].fill(0.0);
+        }
         let delay = if slot_index < MAX_TRACKS {
             chunk.paths.sc_delay[slot_index][fx_index].max(0) as usize
         } else {

@@ -347,7 +347,14 @@ pub(super) fn glide(
         }
     }
     // Include target clip's sustain transitions (including previous loop cycle if looped).
-    push_sustain_from_clip(c, abs_off);
+    let horizon = if c.looped {
+        abs_off
+            .saturating_add(c.loop_cycle_ticks())
+            .min(c.start_tick.saturating_add(c.length_ticks))
+    } else {
+        abs_off
+    };
+    push_sustain_from_clip(c, horizon);
     // Keep same-tick ordering deterministic: if multiple CC64 events share a
     // tick, the last one wins (so later entries overwrite earlier ones).
     sustain_events.sort_by_key(|(tick, _)| *tick);

@@ -666,6 +666,27 @@ pub fn audible_dependency_ids(project: &Project, taps: &[u64]) -> Vec<u64> {
     audible
 }
 
+/// Work back from the master, keeping sends and detector feeds that
+/// bypass an otherwise muted parent.
+pub(crate) fn master_dependencies(project: &Project) -> Vec<u64> {
+    let mut taps: Vec<_> = project
+        .tracks
+        .iter()
+        .filter(|track| {
+            !track.muted && track.output_bus.is_none() && track.hardware_output.is_none()
+        })
+        .map(|track| track.id)
+        .collect();
+    taps.extend(
+        project
+            .master_effects
+            .iter()
+            .filter(|cfg| !cfg.bypassed)
+            .filter_map(|cfg| cfg.sidechain_track_id),
+    );
+    audible_dependency_ids(project, &taps)
+}
+
 /// Renders selected instrument and audio tracks together to a stereo WAV.
 ///
 /// Selection overrides mute and solo. The render includes the track inserts,
@@ -1347,6 +1368,7 @@ fn render_to_wav_inner(
         .take(MAX_TRACKS)
         .any(|track| track.solo && !track.is_return());
     let rendering_stems = !track_flags.stem_taps.is_empty();
+    let master_ids = master_dependencies(render_project);
     for track in render_project
         .tracks
         .iter()
@@ -1357,6 +1379,7 @@ fn render_to_wav_inner(
                     track_flags.audible_ids.contains(&track.id)
                 } else {
                     !track.muted
+                        && master_ids.contains(&track.id)
                         && (!any_solo
                             || track.is_return()
                             || daw_core::Track::solo_audible(track, &render_project.tracks))
