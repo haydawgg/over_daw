@@ -593,7 +593,7 @@ pub fn tool_definitions() -> Vec<Value> {
                         "description": "Move existing hits in `variation` off the 16th grid without restating them: drum lane -> { step: ticks }, e.g. { \"snare\": { \"4\": 20, \"12\": 20 } } lays the backbeat back. One step is 240 ticks; nudge is -120..=120 (0..=120 on step 0), negative plays early, 0 puts the hit back on the grid. get_clip_detail reports current timing."
                     },
                     "looped": { "type": "boolean" },
-                    "clip_length": { "description": "Optional timeline clip length (e.g. \"4 bars\") when looped." },
+                    "clip_length": { "description": "Optional timeline clip length (e.g. \"4 bars\") when looped. An existing loop cropped below its full cycle keeps that visible length unless explicitly changed." },
                     "lanes": {
                         "type": "object",
                         "description": "Map of drum lane (kick, snare, closed_hat, open_hat, clap, rim, tom_low, crash, ride, etc.) -> grid string ('.' rest, 'x' hit, 'X' accent, 'o' ghost, '2'-'4' ratchets, spaces/'|' ignored) or step array. A grid string has one character per step of that lane's grid: 16 per bar at 1/16, 24 at 1/16t, 32 at 1/32, 12 at 1/8t. Step objects take step, velocity, chance, repeats, accent and nudge (ticks, up to half a step: 120 at 1/16 and 1/8t, 80 at 1/16t, 60 at 1/32; never negative on step 0)."

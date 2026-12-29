@@ -308,3 +308,120 @@ fn pad_tuning_refuses_an_unpitched_selected_window_without_changing_the_pad() {
     assert!(r.is_err(), "{r:?}");
     assert_eq!(h.project, before);
 }
+
+#[test]
+fn pattern_timing_upsert_preserves_an_existing_cropped_loop() {
+    let mut h = TestHost::default();
+    let track = call_tool(
+        &mut h,
+        "create_track",
+        &json!({"name":"Kit","plugin":"drums"}),
+    )
+    .unwrap()["track_id"]
+        .as_u64()
+        .unwrap();
+    let created = call_tool(&mut h, "upsert_drum_pattern", &json!({"track":"Kit","looped":true,"clip_length":{"ticks":1920},"lanes":{"kick":"x.......x.......","snare":"....x.......x..."}})).unwrap();
+    let clip = created["clip_id"].as_u64().unwrap();
+    let q = h.project.clone();
+    let preview = call_tool(&mut h, "batch", &json!({"dry_run":true,"actions":[{"tool":"upsert_drum_pattern","args":{"track":"Kit","clip_id":clip,"timing":{"snare":{"4":45}}}}]})).unwrap();
+    assert_eq!(h.project, q);
+    call_tool(
+        &mut h,
+        "apply_preview",
+        &json!({"preview_id":preview["preview_id"]}),
+    )
+    .unwrap();
+    let actual = h.project.clip(track, clip).unwrap().clone();
+    assert_eq!(actual.length_ticks, 1920);
+    assert_eq!(actual.loop_cycle_ticks(), 3840);
+    assert_eq!(
+        actual.pattern.as_ref().unwrap().hit(0, 1, 4).unwrap().nudge,
+        45
+    );
+    // A surgical timing operation must have exactly the same visible result.
+    call_tool(&mut h, "undo", &json!({})).unwrap();
+    assert_eq!(h.project, q);
+    let detail=call_tool(&mut h,"batch",&json!({"dry_run":true,"actions":[{"tool":"edit_drum_hits","args":{"track":"Kit","clip_id":clip,"hits":[{"lane":"snare","step":4,"nudge":45}]}}]})).unwrap();
+    call_tool(
+        &mut h,
+        "apply_preview",
+        &json!({"preview_id":detail["preview_id"]}),
+    )
+    .unwrap();
+    assert_eq!(h.project.clip(track, clip).unwrap(), &actual);
+}
+
+#[test]
+fn pattern_upsert_hidden_chained_hit_does_not_lengthen_the_visible_arrangement() {
+    let mut h = TestHost::default();
+    let track = call_tool(
+        &mut h,
+        "create_track",
+        &json!({"name":"Kit","plugin":"drums"}),
+    )
+    .unwrap()["track_id"]
+        .as_u64()
+        .unwrap();
+    let created=call_tool(&mut h,"upsert_drum_pattern",&json!({"track":"Kit","chain":["A","B"],"looped":true,"clip_length":{"ticks":4800},"variations":{"A":{"kick":"x.......x......."},"B":{"snare":"....x.......x..."}}})).unwrap();
+    let clip = created["clip_id"].as_u64().unwrap();
+    let before = h.project.compile_sequence();
+    call_tool(
+        &mut h,
+        "upsert_drum_pattern",
+        &json!({"track":"Kit","clip_id":clip,"variation":"B","timing":{"snare":{"12":-60}}}),
+    )
+    .unwrap();
+    let after = h.project.clip(track, clip).unwrap();
+    assert_eq!(after.length_ticks, 4800);
+    assert_eq!(after.loop_cycle_ticks(), 7680);
+    assert_eq!(
+        after.pattern.as_ref().unwrap().hit(1, 1, 12).unwrap().nudge,
+        -60
+    );
+    // Hidden pattern data can change without manufacturing an audible hit.
+    assert_eq!(h.project.compile_sequence().events, before.events);
+}
+
+#[test]
+fn pattern_upsert_keeps_deliberate_crops_but_allows_explicit_and_full_cycle_growth() {
+    let mut h = TestHost::default();
+    let track = call_tool(
+        &mut h,
+        "create_track",
+        &json!({"name":"Kit","plugin":"drums"}),
+    )
+    .unwrap()["track_id"]
+        .as_u64()
+        .unwrap();
+    let clip = call_tool(&mut h, "upsert_drum_pattern", &json!({"track":"Kit","looped":true,"clip_length":{"ticks":1920},"lanes":{"kick":"x.......x......."}})).unwrap()["clip_id"].as_u64().unwrap();
+    // Even a new two-variation source must respect the existing short placement.
+    call_tool(
+        &mut h,
+        "upsert_drum_pattern",
+        &json!({"track":"Kit","clip_id":clip,"chain":["A","A"]}),
+    )
+    .unwrap();
+    let c = h.project.clip(track, clip).unwrap();
+    assert_eq!(c.length_ticks, 1920);
+    assert_eq!(c.loop_cycle_ticks(), 7680);
+    assert!(c.pattern_in_sync());
+    // A deliberately requested timeline length is authoritative.
+    call_tool(
+        &mut h,
+        "upsert_drum_pattern",
+        &json!({"track":"Kit","clip_id":clip,"clip_length":{"ticks":7680}}),
+    )
+    .unwrap();
+    assert_eq!(h.project.clip(track, clip).unwrap().length_ticks, 7680);
+    // Preserve the previous convenience for extending an uncropped full cycle.
+    call_tool(
+        &mut h,
+        "upsert_drum_pattern",
+        &json!({"track":"Kit","clip_id":clip,"chain":["A","A","A"]}),
+    )
+    .unwrap();
+    let c = h.project.clip(track, clip).unwrap();
+    assert_eq!(c.length_ticks, 11520);
+    assert_eq!(c.loop_cycle_ticks(), 11520);
+    assert!(c.pattern_in_sync());
+}

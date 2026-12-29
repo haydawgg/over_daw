@@ -473,6 +473,10 @@ not transcription of glides or chords. In a severely cancelling signal,
 both channels must agree on a pitch; otherwise set the tuning by ear.
 
 For drum patterns, `upsert_drum_pattern` takes ASCII grids (e.g. `x...x...`).
+A looped pattern can intentionally expose only part of its source cycle (for a
+pickup, withheld drum tail or short fill). Updating its grid, hit timing or
+hidden variation preserves that cropped arrangement span. Use an explicit
+`clip_length` or timeline resize to reveal more of the pattern.
 Set `grid` per lane (`"1/16t"`, `"1/32"`, `"1/8t"`) for triplet hats and
 written-out rolls; that lane's grid string then has 24, 32 or 12 characters
 per bar, and `edit_drum_hits` steps count on the lane's own grid.

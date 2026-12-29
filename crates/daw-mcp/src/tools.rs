@@ -2385,6 +2385,9 @@ fn action_upsert_drum_pattern(
         .clip(track_id, clip_id)
         .ok_or_else(|| format!("clip {clip_id} not found on track {track_id}"))?;
     let start_tick = clip.start_tick;
+    // A short loop is an arrangement decision, not an incomplete pattern.
+    // Editing a visible or hidden hit must not reveal its discarded tail.
+    let keep_cropped_span = existed && clip.looped && clip.length_ticks < clip.loop_cycle_ticks();
     let modified = !clip.pattern_in_sync() || !clip.trimmed_takes.is_empty();
     if modified && args.get("replace_modified_midi").and_then(Value::as_bool) != Some(true) {
         return Err(
@@ -2571,7 +2574,8 @@ fn action_upsert_drum_pattern(
     if let Some(loop_len) = args.get("clip_length") {
         let len_ticks = parse_duration(loop_len, &meter, start_tick)?;
         project.resize_clip(track_id, clip_id, len_ticks);
-    } else if (changed || modified)
+    } else if !keep_cropped_span
+        && (changed || modified)
         && let Some(clip) = project.clip(track_id, clip_id)
         && clip.looped
         && clip.length_ticks < duration
