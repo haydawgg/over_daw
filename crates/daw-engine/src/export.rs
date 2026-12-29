@@ -1344,6 +1344,7 @@ fn render_to_wav_inner(
     // Track/stem/freeze renders are summation ingredients: never let the
     // mix-bus soft clipper reshape them before they are summed again.
     engine.disable_clap_swap_budget();
+    engine.exclude_hardware_monitor();
     if preserve_headroom || track_flags.is_track_render {
         engine.disable_output_soft_clip();
     }

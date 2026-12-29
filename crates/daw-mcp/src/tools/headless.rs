@@ -322,7 +322,14 @@ impl LiveHostBackend for HeadlessHost {
             TransportCommand::TogglePlay => self.playing = !self.playing,
             TransportCommand::SeekTick(t) => self.playhead_tick = t,
             TransportCommand::SetLoopEnabled(en) => {
-                self.project.transport.loop_region.enabled = en;
+                self.mutate_project(
+                    EditSync::NONE,
+                    "Co-Producer: transport",
+                    Box::new(move |project, _focus| {
+                        project.transport.loop_region.enabled = en;
+                        Ok(Value::Null)
+                    }),
+                )?;
             }
             TransportCommand::SetMetronome { enabled, gain } => {
                 if let Some(e) = enabled {

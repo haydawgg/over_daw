@@ -635,6 +635,8 @@ pub struct AudioEngine {
     master_mono: bool,
     master_mono_current: f32,
     output_soft_clip: bool,
+    /// Device monitor signals are not part of a printed master mix.
+    include_hardware_monitor: bool,
     /// Hardware output pair test tone (Audio settings), if sounding.
     output_test: Option<output_test::OutputTestTone>,
     /// Plug-in node swaps applied per callback (see `drain_clap_commands`).

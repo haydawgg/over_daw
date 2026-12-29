@@ -987,11 +987,10 @@ fn master_limiter_bounds_full_mix_peak_and_stems_bypass_it() {
     let _ = std::fs::remove_file(&stem_path);
 }
 
-#[test]
-fn hardware_direct_tracks_are_excluded_from_main_mix_but_render_as_tracks() {
+fn check_hardware_direct_export(pair: u8) {
     let mut project = Project::demo_4bar();
     let track = project.tracks[0].id;
-    assert!(project.set_hardware_output(track, Some(1)));
+    assert!(project.set_hardware_output(track, Some(pair)));
     project.transport.loop_region =
         daw_core::LoopRegion::bars(0, 1, project.transport.time_signature, true);
     let config = ExportConfig {
@@ -1026,6 +1025,39 @@ fn hardware_direct_tracks_are_excluded_from_main_mix_but_render_as_tracks() {
         stem.peak_amplitude
     );
     let _ = std::fs::remove_file(&track_path);
+
+    // The monitor track remains a valid source for its return. Keep the
+    // send but ensure the chosen hardware pair cannot add a second dry copy.
+    let ret = project.add_return_track("Reflection").unwrap();
+    assert!(project.set_send_level(track, ret, 0.5));
+    let wet_path = temp_wav_path("hardware_return");
+    let wet = export_project_to_wav_with_options(&project, &wet_path, config, options).unwrap();
+    assert!(wet.peak_amplitude > 0.001);
+    if pair != 1 {
+        assert!(project.set_hardware_output(track, Some(1)));
+    }
+    let control_path = temp_wav_path("hardware_return_control");
+    export_project_to_wav_with_options(&project, &control_path, config, options).unwrap();
+    let samples = |path: &Path| {
+        hound::WavReader::open(path)
+            .unwrap()
+            .samples::<f32>()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    assert_eq!(samples(&wet_path), samples(&control_path));
+    let _ = std::fs::remove_file(&wet_path);
+    let _ = std::fs::remove_file(&control_path);
+}
+
+#[test]
+fn hardware_direct_tracks_are_excluded_from_main_mix_but_render_as_tracks() {
+    check_hardware_direct_export(1);
+}
+
+#[test]
+fn first_hardware_pair_is_monitor_only_in_master_export() {
+    check_hardware_direct_export(0);
 }
 
 #[test]

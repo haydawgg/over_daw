@@ -97,40 +97,54 @@ pub fn serve(
         None => None,
     };
     write_session(host, &session, outputs);
-    for line in input.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Err(err) => Some(json!({
-                "jsonrpc":"2.0","id":null,
-                "error":{"code":-32700,"message":format!("parse error: {err}")}
-            })),
-            Ok(Value::Array(batch)) => {
-                let replies: Vec<Value> = batch
-                    .into_iter()
-                    .filter_map(|msg| one(host, msg, &mut session, log.as_mut(), started, outputs))
-                    .collect();
-                (!replies.is_empty()).then_some(Value::Array(replies))
+    // Finalize dirty edits even when the requesting client disconnects or
+    // an I/O error prevents a reply from reaching it.
+    let io_result = (|| -> io::Result<()> {
+        for line in input.lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
             }
-            Ok(msg) => one(host, msg, &mut session, log.as_mut(), started, outputs),
-        };
-        if let Some(reply) = reply {
-            serde_json::to_writer(&mut output, &reply)?;
-            output.write_all(b"\n")?;
-            output.flush()?;
+            let reply = match serde_json::from_str::<Value>(&line) {
+                Err(err) => Some(json!({
+                    "jsonrpc":"2.0","id":null,
+                    "error":{"code":-32700,"message":format!("parse error: {err}")}
+                })),
+                Ok(Value::Array(batch)) => {
+                    let replies: Vec<Value> = batch
+                        .into_iter()
+                        .filter_map(|msg| {
+                            one(host, msg, &mut session, log.as_mut(), started, outputs)
+                        })
+                        .collect();
+                    (!replies.is_empty()).then_some(Value::Array(replies))
+                }
+                Ok(msg) => one(host, msg, &mut session, log.as_mut(), started, outputs),
+            };
+            if let Some(reply) = reply {
+                serde_json::to_writer(&mut output, &reply)?;
+                output.write_all(b"\n")?;
+                output.flush()?;
+            }
+            if let Some(log) = log.as_mut() {
+                log.flush()?;
+            }
         }
-        if let Some(log) = log.as_mut() {
-            log.flush()?;
-        }
-    }
+        Ok(())
+    })();
     // Only retry an edit which was never persisted. A clean session
     // must never overwrite changes made by another window at shutdown.
     let saved = host.finish_save();
     write_session(host, &session, outputs);
-    saved?;
-    Ok(session)
+    match (io_result, saved) {
+        (Ok(()), Ok(())) => Ok(session),
+        (Err(err), Ok(())) | (Ok(()), Err(err)) => Err(err),
+        // A failed response must not hide the recovery location.
+        (Err(io_err), Err(save_err)) => Err(io::Error::new(
+            io_err.kind(),
+            format!("{io_err}; {save_err}"),
+        )),
+    }
 }
 
 fn one(
@@ -321,6 +335,108 @@ mod tests {
         host.finish_save().unwrap();
         assert!(!host.save_pending());
         assert!(path.exists());
+    }
+
+    #[test]
+    fn loop_toggle_is_persisted_undoable_and_noop_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("song.json");
+        let mut host = HeadlessHost::new(HeadlessHost::empty_project(), Some(path.clone()), vec![]);
+        let call = |name: &str, args: Value| {
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})
+                .to_string()
+        };
+        let run = |host: &mut HeadlessHost, name: &str, args: Value| {
+            serve(
+                host,
+                call(name, args).as_bytes(),
+                io::sink(),
+                &Outputs::default(),
+            )
+            .unwrap();
+        };
+        run(&mut host, "create_track", json!({"name":"Lead"}));
+        let original = host.project().clone();
+        let depth = host.undo_depth();
+        run(&mut host, "transport", json!({"loop_enabled":true}));
+        assert_eq!(host.undo_depth(), depth + 1);
+        assert!(
+            daw_core::Project::load_from_file(&path)
+                .unwrap()
+                .transport
+                .loop_region
+                .enabled
+        );
+        let revision = host.revision();
+        let bytes = std::fs::read(&path).unwrap();
+        run(&mut host, "transport", json!({"loop_enabled":true}));
+        assert_eq!(host.revision(), revision);
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        run(&mut host, "undo", json!({}));
+        assert_eq!(
+            host.project().transport.loop_region,
+            original.transport.loop_region
+        );
+        assert!(
+            !daw_core::Project::load_from_file(&path)
+                .unwrap()
+                .transport
+                .loop_region
+                .enabled
+        );
+        run(&mut host, "redo", json!({}));
+        assert!(
+            daw_core::Project::load_from_file(&path)
+                .unwrap()
+                .transport
+                .loop_region
+                .enabled
+        );
+    }
+
+    #[test]
+    fn broken_response_still_recovers_an_unsaved_edit() {
+        struct Disconnected;
+        impl Write for Disconnected {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "client disconnected",
+                ))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "client disconnected",
+                ))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("song.json");
+        let mut host = HeadlessHost::new(HeadlessHost::empty_project(), Some(path.clone()), vec![]);
+        // Another writer publishes a valid but different project after launch.
+        let mut external = HeadlessHost::empty_project();
+        external.name = "Other editor".to_owned();
+        external.save_to_file_with_overwrite(&path, false).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let input = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_track","arguments":{"name":"Unsaved lead"}}}"#;
+        let error = serve(
+            &mut host,
+            input.as_bytes(),
+            Disconnected,
+            &Outputs::default(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+        assert!(error.to_string().contains("recovered to"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        let recovery = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .find(|p| p != &path)
+            .unwrap();
+        let project = daw_core::Project::load_from_file(&recovery).unwrap();
+        assert!(project.tracks.iter().any(|t| t.name == "Unsaved lead"));
     }
 
     #[test]

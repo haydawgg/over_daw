@@ -216,6 +216,7 @@ impl AudioEngine {
             master_mono: false,
             master_mono_current: 0.0,
             output_soft_clip: true,
+            include_hardware_monitor: true,
             output_test: None,
             clap_swaps_per_callback: MAX_CLAP_SWAPS_PER_CALLBACK,
             clap_commands_per_callback: 256,
@@ -356,6 +357,12 @@ impl AudioEngine {
         self.clap_commands_per_callback = usize::MAX;
         self.command_budget = usize::MAX;
         self.midi_event_budget = usize::MAX;
+    }
+
+    /// A printed master may contain sends/detectors from tracks routed
+    /// directly to hardware, but never the direct monitor signals.
+    pub(crate) fn exclude_hardware_monitor(&mut self) {
+        self.include_hardware_monitor = false;
     }
 
     /// Preserve pre-master headroom for floating-point track renders.
