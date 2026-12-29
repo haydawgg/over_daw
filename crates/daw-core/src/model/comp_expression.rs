@@ -135,9 +135,7 @@ pub(super) fn carry_at_splice(
                 ..p
             });
         }
-        slice
-            .control_events
-            .sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
+        slice.control_events.sort_by_key(|p| p.dispatch_key());
     }
 }
 
@@ -227,6 +225,6 @@ pub(super) fn carry_at_split(
         added = true;
     }
     if added {
-        dest_controls.sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
+        dest_controls.sort_by_key(|p| p.dispatch_key());
     }
 }

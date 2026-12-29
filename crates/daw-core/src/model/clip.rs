@@ -49,23 +49,38 @@ impl MidiControlKind {
             Self::PitchBend => 120,
             Self::ChannelPressure => 121,
             Self::PolyPressure(pitch) => 122 + u16::from(pitch.min(127)),
-            // Bank-select CCs must be applied before a same-tick program.
+            // Program is a distinct state key from both bank selectors.
             Self::ProgramChange => 250,
         }
     }
 
-    /// Stable same-tick MIDI dispatch order. RPN/NRPN selection and Data
-    /// Entry are a protocol: preserve the original order *within* that
-    /// family, including multiple selections or deselection at one tick.
-    /// Bank select and program still precede a note's per-key pressure.
+    /// Stable same-tick MIDI dispatch order. Bank selects and program
+    /// changes are an ordered protocol: a program latches the bank before
+    /// it, while a later same-tick selector is pending for the NEXT program.
+    /// RPN/NRPN selection and Data Entry are similarly ordered. Keep the
+    /// original order within each family and before note pressure.
     #[must_use]
     pub fn dispatch_order(self) -> u16 {
         match self {
+            Self::ControlChange(0 | 32) | Self::ProgramChange => 0,
             Self::ControlChange(6 | 38 | 96..=101) => 6,
-            Self::ProgramChange => 122,
             Self::PolyPressure(pitch) => 123 + u16::from(pitch.min(127)),
             _ => self.order_key(),
         }
+    }
+
+    /// The selectors and latch of the MIDI bank/program protocol.
+    #[must_use]
+    pub const fn is_bank_program(self) -> bool {
+        matches!(self, Self::ControlChange(0 | 32) | Self::ProgramChange)
+    }
+
+    /// A track-following channel and an explicit channel can resolve to the
+    /// same receiver. Do not reorder bank commands even across their raw
+    /// channel spellings; independent receivers do not need a tie-breaker.
+    #[must_use]
+    pub const fn dispatch_channel(self, raw: Option<u8>) -> Option<u8> {
+        if self.is_bank_program() { None } else { raw }
     }
 
     /// Clamps `value` into this kind's valid range (CC, program and pressure
@@ -105,6 +120,18 @@ pub struct MidiControlPoint {
     /// `None` to follow the track's configured MIDI channel.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<u8>,
+}
+
+impl MidiControlPoint {
+    /// Shared stable ordering for persisted/editable controller points.
+    #[must_use]
+    pub fn dispatch_key(&self) -> (u64, u16, Option<u8>) {
+        (
+            self.tick,
+            self.kind.dispatch_order(),
+            self.kind.dispatch_channel(self.channel),
+        )
+    }
 }
 
 /// One alternate recorded pass of a MIDI clip (comping lane).
@@ -1422,6 +1449,68 @@ impl MidiTrim {
         }
     }
 
+    /// Recover the last latched program's selectors AND the subsequent
+    /// pending selectors. The two snapshots differ whenever a musician
+    /// preloads the next patch without sending its Program Change yet.
+    /// Only reconstruct observed selectors; an implicit initial bank remains
+    /// the receiver's own configured setting.
+    fn bank_prefix(
+        hidden: &[MidiControlPoint],
+        boundary: &[MidiControlPoint],
+        track_channel: u8,
+    ) -> Vec<MidiControlPoint> {
+        #[derive(Default)]
+        struct Bank {
+            selected: [Option<MidiControlPoint>; 2],
+            pending: [Option<MidiControlPoint>; 2],
+            program: Option<MidiControlPoint>,
+        }
+        let mut states = std::collections::BTreeMap::<u8, Bank>::new();
+        for &point in hidden.iter().filter(|p| p.kind.is_bank_program()) {
+            let state = states
+                .entry(point.channel.unwrap_or(track_channel))
+                .or_default();
+            match point.kind {
+                MidiControlKind::ControlChange(0) => state.pending[0] = Some(point),
+                MidiControlKind::ControlChange(32) => state.pending[1] = Some(point),
+                MidiControlKind::ProgramChange => {
+                    state.selected = state.pending;
+                    state.program = Some(point);
+                }
+                _ => unreachable!("bank family"),
+            }
+        }
+        let programs_at_edge: std::collections::BTreeSet<_> = boundary
+            .iter()
+            .filter(|p| p.tick == 0 && p.kind == MidiControlKind::ProgramChange)
+            .map(|p| p.channel.unwrap_or(track_channel))
+            .collect();
+        let mut out = Vec::new();
+        for (channel, state) in states {
+            if let Some(program) = state
+                .program
+                .filter(|_| !programs_at_edge.contains(&channel))
+            {
+                out.extend(state.selected.into_iter().flatten());
+                out.push(program);
+                // Pending selectors MUST follow the reconstructed program,
+                // even at the same tick. Skip unchanged values.
+                for (selected, pending) in state.selected.into_iter().zip(state.pending) {
+                    if let Some(pending) =
+                        pending.filter(|p| selected.is_none_or(|s| s.value != p.value))
+                    {
+                        out.push(pending);
+                    }
+                }
+            } else {
+                // No older program, or an authored program at the cut will
+                // naturally latch the pending bank. Do not replay an old PC.
+                out.extend(state.pending.into_iter().flatten());
+            }
+        }
+        out
+    }
+
     fn controls(
         self,
         visible: &mut Vec<MidiControlPoint>,
@@ -1433,16 +1522,26 @@ impl MidiTrim {
     ) {
         let effective =
             |p: &MidiControlPoint| (p.channel.unwrap_or(track_channel), p.kind.order_key());
-        // Remove a previously chased boundary value when revealing its source.
+        hidden.sort_by_key(|p| p.dispatch_key());
+        // Remove unchanged chased values, including both sides of a bank
+        // latch. An explicitly edited value still survives extension.
         if self.old_offset > 0 {
+            let old_bank = Self::bank_prefix(hidden, &[], track_channel);
             visible.retain(|p| {
-                p.tick != 0
-                    || !old_chase.contains(&p.id)
-                    || !hidden
+                if p.tick != 0 || !old_chase.contains(&p.id) {
+                    return true;
+                }
+                if p.kind.is_bank_program() {
+                    !old_bank
+                        .iter()
+                        .any(|q| effective(q) == effective(p) && q.value == p.value)
+                } else {
+                    !hidden
                         .iter()
                         .rev()
                         .find(|q| effective(q) == effective(p))
                         .is_some_and(|q| q.value == p.value)
+                }
             });
         }
         let mut source = std::mem::take(hidden);
@@ -1464,14 +1563,25 @@ impl MidiTrim {
             .filter(|p| p.tick == 0)
             .map(effective)
             .collect::<std::collections::BTreeSet<_>>();
-        hidden.sort_by_key(|p| p.tick);
+        hidden.sort_by_key(|p| p.dispatch_key());
+        // The complete bank prefix must run before authored commands at the
+        // new edge. Emit the originally latched bank, PC, then pending bank.
+        let mut bank = Self::bank_prefix(hidden, visible, track_channel);
+        for point in &mut bank {
+            point.id = allocate();
+            point.tick = 0;
+            chase.push(point.id);
+        }
+        if !bank.is_empty() {
+            bank.append(visible);
+            *visible = bank;
+        }
         for &point in hidden.iter().rev() {
             if matches!(
                 point.kind,
                 MidiControlKind::PitchBend
                     | MidiControlKind::ChannelPressure
-                    | MidiControlKind::ProgramChange
-                    | MidiControlKind::ControlChange(0 | 1 | 7 | 10 | 11 | 32 | 64 | 66 | 67 | 74)
+                    | MidiControlKind::ControlChange(1 | 7 | 10 | 11 | 64 | 66 | 67 | 74)
             ) && seen.insert(effective(&point))
             {
                 let id = allocate();
@@ -1483,7 +1593,7 @@ impl MidiTrim {
                 });
             }
         }
-        visible.sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
+        visible.sort_by_key(|p| p.dispatch_key());
     }
 }
 

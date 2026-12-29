@@ -257,8 +257,7 @@ fn owned_pressure<'a>(clip: &Clip, notes: &'a [MovedNote]) -> Vec<(usize, &'a Mo
 }
 
 fn sort(clip: &mut Clip) {
-    clip.control_events
-        .sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
+    clip.control_events.sort_by_key(|p| p.dispatch_key());
 }
 
 #[cfg(test)]

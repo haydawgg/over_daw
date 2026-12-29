@@ -1168,7 +1168,7 @@ fn repair_control_points(points: &mut Vec<MidiControlPoint>, ids: &mut IdRepaire
         point.value = point.kind.clamp_value(point.value);
         point.channel = point.channel.map(|channel| channel.min(15));
     }
-    points.sort_by_key(|point| (point.tick, point.kind.dispatch_order(), point.channel));
+    points.sort_by_key(|point| point.dispatch_key());
 }
 
 fn repair_notes(visible: &mut [MidiNote], hidden: &mut [MidiNote], ids: &mut IdRepairer) {

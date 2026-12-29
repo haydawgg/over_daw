@@ -94,7 +94,7 @@ impl Project {
                 matches!(ev.kind, MidiControlKind::PolyPressure(_)),
                 ev.track_id,
                 ev.kind.dispatch_order(),
-                ev.channel,
+                ev.kind.dispatch_channel(ev.channel),
             )
         });
 
@@ -269,7 +269,7 @@ mod tests {
     }
 
     #[test]
-    fn looped_schedule_keeps_controller_ties_and_note_retrigger_order() {
+    fn looped_schedule_keeps_bank_protocol_and_note_retrigger_order() {
         let mut project = Project::default();
         project.tracks.clear();
         let track = project.add_track("Keys").unwrap();
@@ -340,8 +340,8 @@ mod tests {
                 .into_iter()
                 .flat_map(|tick| [
                     (tick, MidiControlKind::ControlChange(0), 1, Some(4)),
-                    (tick, MidiControlKind::ControlChange(0), 2, Some(4)),
                     (tick, MidiControlKind::ProgramChange, 8, Some(4)),
+                    (tick, MidiControlKind::ControlChange(0), 2, Some(4)),
                 ])
                 .collect::<Vec<_>>()
         );

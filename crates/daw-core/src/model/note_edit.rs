@@ -25,8 +25,7 @@ fn move_with_pressure(clip: &mut Clip, id: u64, start: u64, pitch: u8, track_cha
             p.kind = MidiControlKind::PolyPressure(pitch);
         }
     }
-    clip.control_events
-        .sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
+    clip.control_events.sort_by_key(|p| p.dispatch_key());
     let n = &mut clip.notes[index];
     n.start_tick = start;
     n.pitch = pitch;
@@ -568,8 +567,12 @@ impl Project {
                 .iter_mut()
                 .find(|p| p.kind == kind && p.tick == tick && p.channel == channel)
             {
-                point.value = value;
-                return Some(point.id);
+                let id = point.id;
+                if point.value != value {
+                    point.value = value;
+                    clip.trim_chase_ids.retain(|&chased| chased != id);
+                }
+                return Some(id);
             }
         }
         let id = self.allocate_id();
@@ -581,14 +584,14 @@ impl Project {
             value,
             channel,
         });
-        clip.control_events
-            .sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
+        clip.control_events.sort_by_key(|p| p.dispatch_key());
         Some(id)
     }
 
     /// Moves a controller point to `(tick, value)`. If another point of the same
     /// kind and channel occupies `tick`, that point is replaced (the moved point keeps
-    /// its ID). Returns `true` if changed.
+    /// its ID). A value-only edit of an ordered bank message preserves its companions.
+    /// Returns `true` if changed.
     pub fn move_control_point(
         &mut self,
         track_id: u64,
@@ -609,9 +612,14 @@ impl Project {
         if clip.control_events[index].tick == tick && clip.control_events[index].value == value {
             return false;
         }
-        if let Some(other) = clip.control_events.iter().position(|p| {
-            p.id != point_id && p.kind == kind && p.tick == tick && p.channel == channel
-        }) {
+        // Exact value edits to an ordered bank message must not erase its
+        // same-tick companion. A genuine reposition keeps the old collision
+        // policy; the MCP rejects an ambiguous move before reaching here.
+        if !(kind.is_bank_program() && clip.control_events[index].tick == tick)
+            && let Some(other) = clip.control_events.iter().position(|p| {
+                p.id != point_id && p.kind == kind && p.tick == tick && p.channel == channel
+            })
+        {
             clip.control_events.remove(other);
         }
         let index = clip
@@ -621,8 +629,8 @@ impl Project {
             .unwrap_or(0);
         clip.control_events[index].tick = tick;
         clip.control_events[index].value = value;
-        clip.control_events
-            .sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
+        clip.trim_chase_ids.retain(|&chased| chased != point_id);
+        clip.control_events.sort_by_key(|p| p.dispatch_key());
         true
     }
 

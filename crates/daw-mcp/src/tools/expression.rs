@@ -208,12 +208,19 @@ pub(super) fn edit(
         }
         // An inherited channel can resolve differently in live routing and SMF export.
         // Refuse an ambiguous simultaneous write rather than hiding another musician's event.
-        if events.iter().any(|a| {
-            Some(a.id) != id
-                && a.tick == tick
-                && a.kind == k
-                && (a.channel == ch || a.channel.is_none() || ch.is_none())
-        }) {
+        // An existing ordered bank message has an exact ID and position in
+        // the protocol. A value-only update is unambiguous even when another
+        // selector of the same kind/channel shares its tick.
+        let exact_bank_value_edit =
+            k.is_bank_program() && old.is_some_and(|point| point.tick == tick);
+        if !exact_bank_value_edit
+            && events.iter().any(|a| {
+                Some(a.id) != id
+                    && a.tick == tick
+                    && a.kind == k
+                    && (a.channel == ch || a.channel.is_none() || ch.is_none())
+            })
+        {
             return Err(
                 "A point already occupies this lane, tick and channel; use its exact ID instead"
                     .into(),

@@ -71,7 +71,6 @@ pub(super) fn remap_pressure(
         }
     }
     if changed {
-        clip.control_events
-            .sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
+        clip.control_events.sort_by_key(|p| p.dispatch_key());
     }
 }

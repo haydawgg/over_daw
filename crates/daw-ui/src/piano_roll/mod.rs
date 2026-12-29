@@ -545,6 +545,5 @@ fn move_poly_pressure(clip: &mut daw_core::Clip, moves: &[(MidiNote, MidiNote)])
         point.kind = MidiControlKind::PolyPressure(new.pitch);
         point.tick = new.start_tick.saturating_add(point.tick - old.start_tick);
     }
-    clip.control_events
-        .sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
+    clip.control_events.sort_by_key(|p| p.dispatch_key());
 }

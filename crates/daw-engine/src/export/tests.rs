@@ -531,6 +531,59 @@ fn masked_missing_clip_only_blocks_export_when_a_send_reaches_master() {
 }
 
 #[test]
+fn trimming_silent_gm_setup_keeps_both_audible_banks_sample_exact() {
+    use daw_core::{ClapPluginConfig, MidiControlKind as K};
+    let dir = tempfile::tempdir().unwrap();
+    let sf = dir.path().join("two-banks.sf2");
+    std::fs::write(&sf, include_bytes!("../../tests/fixtures/two-banks.sf2")).unwrap();
+    let mut p = Project::default();
+    p.tracks.clear();
+    p.transport.bpm = 120.;
+    let t = p.add_track("Keys").unwrap();
+    let c = p.add_clip(t, "Banked", 0, 1600).unwrap();
+    p.track_mut(t).unwrap().clap_instrument = Some(ClapPluginConfig {
+        bundle_path: daw_core::BUILTIN_CLAP_BUNDLE.into(),
+        plugin_id: daw_plugins::GM_PLAYER_ID.into(),
+        plugin_name: "GM Player".into(),
+        state_blob: daw_plugins::pack_gm_state(&sf.to_string_lossy(), 0, false, 0, 0., 0., 0.)
+            .into(),
+        ..Default::default()
+    });
+    for (tick, kind, value, channel) in [
+        (0, K::ControlChange(0), 0, Some(0)),
+        (0, K::ProgramChange, 0, Some(0)),
+        (96, K::ControlChange(0), 1, None),
+        (960, K::ProgramChange, 0, Some(0)),
+    ] {
+        p.add_control_point_with_channel(t, c, kind, tick, value, channel)
+            .unwrap();
+    }
+    for tick in [480, 1100] {
+        p.add_note(t, c, 60, 100, tick, 240).unwrap();
+    }
+    let render = |p: &Project, name: &str| {
+        let path = dir.path().join(name);
+        let cfg = ExportConfig {
+            sample_rate: 48000,
+            format: WavFormat::Pcm16,
+            tail_secs: 0.,
+            dither: false,
+            ..ExportConfig::default()
+        };
+        let summary = export_project_to_wav(p, &path, cfg).unwrap();
+        assert!(summary.peak_amplitude > 0.001);
+        std::fs::read(path).unwrap()
+    };
+    let before = render(&p, "before.wav");
+    assert!(p.trim_clip_left(t, c, 400));
+    let after = render(&p, "trimmed.wav");
+    assert!(
+        before == after,
+        "trimming the silent setup changed the sounding patch"
+    );
+}
+
+#[test]
 fn vca_muted_missing_media_does_not_block_master_or_return_bounce() {
     let dir = tempfile::tempdir().unwrap();
     let mut p = Project::demo_4bar();

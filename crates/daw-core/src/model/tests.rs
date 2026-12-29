@@ -1,6 +1,84 @@
 use super::*;
 
 #[test]
+fn exact_bank_value_edit_keeps_other_same_tick_commands() {
+    use MidiControlKind::{ControlChange as Cc, ProgramChange as Pc};
+    let mut p = Project::demo_4bar();
+    let t = p.tracks[0].id;
+    let c = p.add_clip(t, "Banked commands", 0, 3840).unwrap();
+    p.add_control_point(t, c, Cc(0), 0, 0).unwrap();
+    p.add_control_point(t, c, Pc, 0, 0).unwrap();
+    let id = p.allocate_id();
+    p.clip_mut(t, c)
+        .unwrap()
+        .control_events
+        .push(MidiControlPoint {
+            id,
+            tick: 0,
+            kind: Cc(0),
+            value: 1,
+            channel: None,
+        });
+    assert!(p.move_control_point(t, c, id, 0, 2));
+    assert_eq!(
+        p.clip(t, c)
+            .unwrap()
+            .control_events
+            .iter()
+            .map(|p| (p.kind, p.value))
+            .collect::<Vec<_>>(),
+        [(Cc(0), 0), (Pc, 0), (Cc(0), 2)]
+    );
+}
+
+#[test]
+fn trim_preserves_latched_bank_pending_selectors_and_exact_extension() {
+    use MidiControlKind::{ControlChange as Cc, ProgramChange as Pc};
+    let mut p = Project::demo_4bar();
+    let t = p.tracks[0].id;
+    let c = p.add_clip(t, "Banked phrase", 0, 3840).unwrap();
+    for (tick, kind, value, channel) in [
+        (0, Cc(0), 0, Some(0)),
+        (0, Cc(32), 2, None),
+        (0, Pc, 0, Some(0)),
+        (240, Cc(0), 1, None),
+        (360, Cc(32), 3, Some(0)),
+        (960, Pc, 0, Some(0)),
+    ] {
+        p.add_control_point_with_channel(t, c, kind, tick, value, channel)
+            .unwrap();
+    }
+    p.add_note(t, c, 60, 90, 600, 240).unwrap();
+    let original = p.clip(t, c).unwrap().control_events.clone();
+    assert!(p.trim_clip_left(t, c, 480));
+    let boundary = |p: &Project, tick| {
+        p.compile_sequence()
+            .control_events
+            .iter()
+            .filter(|x| x.track_id == t && x.tick == tick)
+            .map(|x| (x.kind, x.value))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        boundary(&p, 480),
+        [(Cc(0), 0), (Cc(32), 2), (Pc, 0), (Cc(0), 1), (Cc(32), 3)]
+    );
+    let mut p = Project::from_json(&p.to_json_pretty().unwrap()).unwrap();
+    assert_eq!(
+        boundary(&p, 480),
+        [(Cc(0), 0), (Cc(32), 2), (Pc, 0), (Cc(0), 1), (Cc(32), 3)]
+    );
+    assert!(p.trim_clip_left(t, c, 0));
+    assert_eq!(p.clip(t, c).unwrap().control_events, original);
+    assert!(p.clip(t, c).unwrap().trim_chase_ids.is_empty());
+    assert!(p.trim_clip_left(t, c, 960));
+    // An authored program at the cut latches the pending bank, not the older one.
+    assert_eq!(boundary(&p, 960), [(Cc(0), 1), (Cc(32), 3), (Pc, 0)]);
+    assert!(p.trim_clip_left(t, c, 0));
+    assert_eq!(p.clip(t, c).unwrap().control_events, original);
+}
+
+#[test]
 fn extending_a_trim_keeps_an_authored_repeated_value_after_reload() {
     let mut p = Project::demo_4bar();
     let t = p.tracks[0].id;
