@@ -346,6 +346,38 @@ pub(super) fn move_start_pressure(clip: &mut Clip, accepted: &[(usize, u64)], ch
     place_start_pressure(clip, accepted, pairs);
 }
 
+/// A strum keeps the release fixed, unlike Humanize. Rescale a key's own
+/// performance into its shortened gate rather than putting an attack accent
+/// before NoteOn. Do not move pressure across a cropped pass or cycle edge.
+pub(super) fn strum_pressure(
+    clip: &mut Clip,
+    shifts: &[(usize, u64)],
+    track_channel: u8,
+    first_release: impl Fn(&MidiNote) -> u64,
+) {
+    if shifts.is_empty() || clip.control_events.is_empty() {
+        return;
+    }
+    let mut changed = false;
+    for (point, slot, offset) in start_pressure_pairs(clip, shifts, track_channel) {
+        let (index, new_start) = shifts[slot];
+        let old = &clip.notes[index];
+        let end = first_release(old);
+        let old_gate = end - old.start_tick;
+        if offset >= old_gate {
+            // Later, unaffected portion of a longer pass, or a hidden point.
+            continue;
+        }
+        let relative = u128::from(offset) * u128::from(end - new_start) / u128::from(old_gate);
+        let new_tick = new_start + relative as u64; // relative < end - new_start.
+        changed |= new_tick != clip.control_events[point].tick;
+        clip.control_events[point].tick = new_tick;
+    }
+    if changed {
+        sort(clip);
+    }
+}
+
 /// Humanize may delay a note that rings past the cycle end, or advance a
 /// note across a partial last repeat. Keep each *played* pressure occurrence
 /// with it: constrain that note's random start rather than losing an event or

@@ -8335,3 +8335,86 @@ fn copying_midi_context_does_not_invent_unknown_resume_or_replay_pending_only_pr
     assert_eq!(at(3840), [(C(0), 1)]);
     assert_eq!(at(4800), [(C(0), 0), (P, 8)]);
 }
+
+#[test]
+fn strum_preserves_key_pressure_inside_rolled_notes_without_moving_shared_lanes() {
+    use MidiControlKind::{ControlChange, PolyPressure};
+    for spread in [-120, 120] {
+        let mut p = Project::demo_4bar();
+        let t = p.tracks[0].id;
+        let c = p.add_clip(t, "Rolled reeds", 0, 1_200).unwrap();
+        let ids: Vec<_> = [52, 60, 67]
+            .map(|k| p.add_note(t, c, k, 84, 100, 600).unwrap())
+            .to_vec();
+        let moving_key = if spread > 0 { 67 } else { 52 };
+        let hold_key = if spread > 0 { 52 } else { 67 };
+        let mut point = |k, tick, ch| {
+            p.add_control_point_with_channel(t, c, k, tick, 63, ch)
+                .unwrap()
+        };
+        let attack = point(PolyPressure(moving_key), 130, Some(0)); // Track follows channel 0.
+        let release = point(PolyPressure(moving_key), 699, None);
+        let unmoved = point(PolyPressure(hold_key), 135, None);
+        let other_channel = point(PolyPressure(moving_key), 140, Some(3));
+        let cc = point(ControlChange(64), 145, None);
+        let ambiguous = point(PolyPressure(60), 150, None);
+        let outside = point(PolyPressure(moving_key), 702, None);
+        p.add_note(t, c, 60, 80, 140, 25).unwrap(); // Another live owner: do not drag its pressure.
+        assert_eq!(p.strum_notes(t, c, &ids, spread), 2);
+        let cl = p.clip(t, c).unwrap();
+        let tick = |id| cl.control_events.iter().find(|e| e.id == id).unwrap().tick;
+        assert_eq!([tick(attack), tick(release)], [358, 699]); // 30/600 of the 360 ticks, same release.
+        assert_eq!(
+            [
+                tick(unmoved),
+                tick(other_channel),
+                tick(cc),
+                tick(ambiguous),
+                tick(outside)
+            ],
+            [135, 140, 145, 150, 702]
+        );
+        assert!(
+            cl.notes
+                .iter()
+                .filter(|n| ids.contains(&n.id))
+                .all(|n| n.end_tick() == 700)
+        );
+        assert!(
+            cl.control_events
+                .windows(2)
+                .all(|w| w[0].dispatch_key() <= w[1].dispatch_key())
+        );
+    }
+}
+
+#[test]
+fn strum_preserves_final_repeat_attacks_and_expression_and_leaves_hidden_notes_alone() {
+    use MidiControlKind::PolyPressure;
+    let mut p = Project::demo_4bar();
+    let t = p.tracks[0].id;
+    let c = p.add_clip(t, "Cut repeat", 0, 1240).unwrap();
+    {
+        let cl = p.clip_mut(t, c).unwrap();
+        cl.looped = true;
+        cl.loop_length_ticks = Some(1000);
+    }
+    let keys = [52, 59, 65, 72];
+    let ids = keys.map(|k| p.add_note(t, c, k, 90, 100, 450).unwrap());
+    let before = p
+        .add_control_point(t, c, PolyPressure(65), 125, 110)
+        .unwrap();
+    let after = p
+        .add_control_point(t, c, PolyPressure(65), 250, 39)
+        .unwrap();
+    let hidden_chord = [65, 69].map(|k| p.add_note(t, c, k, 90, 1030, 230).unwrap());
+    assert_eq!(p.strum_notes(t, c, &[], 55), 2); // 4th would miss the audible partial repeat (start 265 > 240).
+    let cl = p.clip(t, c).unwrap();
+    let start = |id| cl.notes.iter().find(|e| e.id == id).unwrap().start_tick;
+    assert_eq!(ids.map(start), [100, 155, 210, 100]);
+    assert_eq!(hidden_chord.map(start), [1030, 1030]);
+    let tick = |id| cl.control_events.iter().find(|e| e.id == id).unwrap().tick;
+    assert_eq!([tick(before), tick(after)], [215, 250]); // After 240 was and stays exclusive to full cycles.
+    // The arithmetic on very wide spreads must not wrap even before comparison with the gate.
+    assert_eq!(p.strum_notes(t, c, &[], i64::MIN), 0);
+}

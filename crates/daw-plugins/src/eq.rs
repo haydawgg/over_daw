@@ -2,6 +2,8 @@
 //! peaks) plus a low-pass, all bypassed when flat so unity settings are
 //! bit-transparent.
 
+use std::cell::Cell;
+
 use clack_plugin::plugin::features::{AUDIO_EFFECT, EQUALIZER, MIXING, STEREO};
 
 use crate::dsp::{
@@ -47,7 +49,7 @@ const PARAMS: &[ParamSpec] = &[
 ];
 
 /// Coefficient inputs a band was last computed from, to skip redundant work.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct BandCoeffs {
     freq: f32,
     gain_db: f32,
@@ -60,6 +62,16 @@ impl BandCoeffs {
         gain_db: f32::NAN,
         q: f32::NAN,
     };
+
+    const OFF: Self = Self {
+        freq: 0.0,
+        gain_db: 0.0,
+        q: 0.0,
+    };
+
+    fn new(freq: f32, gain_db: f32, q: f32) -> Self {
+        Self { freq, gain_db, q }
+    }
 
     fn needs_update(self, freq: f32, gain_db: f32, q: f32) -> bool {
         !self.freq.is_finite()
@@ -79,8 +91,17 @@ struct BandGains {
     output: f32,
 }
 
+/// Installed and requested settings. The CLAP host queries the tail every
+/// block: don't redesign six filters for a steady (or flat) EQ.
+#[derive(Clone, Copy)]
+struct TailEstimate {
+    bands: [[BandCoeffs; 2]; 6],
+    frames: u32,
+}
+
 pub struct Eq {
     sample_rate: f32,
+    tail_estimate: Cell<Option<TailEstimate>>,
     high_pass: StereoBiquad,
     low_shelf: StereoBiquad,
     low_mid: StereoBiquad,
@@ -111,6 +132,31 @@ pub struct Eq {
 impl Eq {
     fn clamped_freq(freq: f32, sample_rate: f32) -> f32 {
         freq.clamp(10.0, sample_rate * 0.49)
+    }
+
+    /// The zero-input response of an RBJ section falls with the largest
+    /// pole of z² + a1*z + a2. Reserve 120 dB of decay per active stage;
+    /// the margin covers output gain and transient summation in a cascade.
+    fn band_tail(&self, index: usize, b: BandCoeffs) -> f64 {
+        if b == BandCoeffs::OFF {
+            return 0.0;
+        }
+        let sr = self.sample_rate;
+        let (_, _, _, a1, a2) = match index {
+            0 => highpass_coeffs(b.freq, b.q, sr),
+            1 => low_shelf_coeffs(b.freq, b.gain_db, b.q, sr),
+            2 | 3 => peaking_coeffs(b.freq, b.gain_db, b.q, sr),
+            4 => high_shelf_coeffs(b.freq, b.gain_db, b.q, sr),
+            _ => lowpass_coeffs(b.freq, b.q, sr),
+        };
+        let discriminant = a1 * a1 - 4.0 * a2;
+        let radius = if discriminant < 0.0 {
+            a2.sqrt() // Complex conjugates: |p|² == a2.
+        } else {
+            (a1.abs() + discriminant.sqrt()) * 0.5
+        };
+        // ln(r) <= -(1-r); the inexpensive bound rounds conservatively.
+        2.0 + (6.0 * std::f64::consts::LN_10 / (1.0 - radius).max(f64::EPSILON)).ceil()
     }
 
     /// Advances every parameter smoother one sample and refreshes any band
@@ -278,6 +324,7 @@ impl Kernel for Eq {
         let smoothed = || Smoothed::new(0.02, sample_rate);
         Self {
             sample_rate,
+            tail_estimate: Cell::new(None),
             high_pass: StereoBiquad::new(),
             low_shelf: StereoBiquad::new(),
             low_mid: StereoBiquad::new(),
@@ -342,6 +389,64 @@ impl Kernel for Eq {
         self.low_pass_coeffs = BandCoeffs::EMPTY;
     }
 
+    fn tail_frames(&self, params: &[f32]) -> u32 {
+        let band = |f: usize, gain, q| {
+            BandCoeffs::new(Self::clamped_freq(params[f], self.sample_rate), gain, q)
+        };
+        let mut bands = [
+            [self.high_pass_coeffs, band(HP_FREQ, 0.0, SHELF_Q)],
+            [self.low_coeffs, band(LOW_FREQ, params[LOW_GAIN], SHELF_Q)],
+            [
+                self.low_mid_coeffs,
+                band(LOW_MID_FREQ, params[LOW_MID_GAIN], params[LOW_MID_Q]),
+            ],
+            [
+                self.high_mid_coeffs,
+                band(HIGH_MID_FREQ, params[HIGH_MID_GAIN], params[HIGH_MID_Q]),
+            ],
+            [
+                self.high_coeffs,
+                band(HIGH_FREQ, params[HIGH_GAIN], SHELF_Q),
+            ],
+            [self.low_pass_coeffs, band(LP_FREQ, 0.0, SHELF_Q)],
+        ];
+        for (i, pair) in bands.iter_mut().enumerate() {
+            for b in pair {
+                let enabled = match i {
+                    0 => params[HP_ON] >= 0.5,
+                    5 => params[LP_ON] >= 0.5,
+                    _ => b.gain_db.abs() >= 0.01,
+                };
+                if !enabled || !b.freq.is_finite() {
+                    *b = BandCoeffs::OFF;
+                }
+            }
+        }
+        if let Some(e) = self.tail_estimate.get()
+            && e.bands == bands
+        {
+            return e.frames;
+        }
+        // A final automation change can leave the installed coefficients far
+        // from their target. Keep the longer estimate for each serial stage.
+        let frames: f64 = bands
+            .iter()
+            .enumerate()
+            .map(|(i, &[current, target])| {
+                let target_tail = self.band_tail(i, target);
+                if current == target {
+                    target_tail
+                } else {
+                    target_tail.max(self.band_tail(i, current))
+                }
+            })
+            .sum();
+        let cap = crate::delay::MAX_TAIL_SECONDS * f64::from(self.sample_rate);
+        let frames = frames.min(cap) as u32;
+        self.tail_estimate.set(Some(TailEstimate { bands, frames }));
+        frames
+    }
+
     fn render(&mut self, params: &[f32], left: &mut [f32], right: &mut [f32]) {
         let hp_on = params[HP_ON] >= 0.5;
         let lp_on = params[LP_ON] >= 0.5;
@@ -395,6 +500,75 @@ mod tests {
             .iter()
             .map(|spec| spec.default as f32)
             .collect()
+    }
+
+    #[test]
+    fn resonant_tail_covers_the_rendered_ring_at_multiple_rates() {
+        for sr in [44_100, 48_000, 96_000] {
+            let mut p = defaults();
+            p[LOW_MID_FREQ] = 103.826;
+            p[LOW_MID_GAIN] = 15.0;
+            p[LOW_MID_Q] = 7.5;
+            let mut eq = Eq::new(sr as f32, 256);
+            // Query before rendering, the same order used when planning a bounce.
+            let tail = eq.tail_frames(&p) as usize;
+            let mut left: Vec<_> = (0..sr / 2)
+                .map(|i| {
+                    ((i as f32 * p[LOW_MID_FREQ]) * std::f32::consts::TAU / sr as f32).sin() * 0.09
+                })
+                .collect();
+            let mut right = left.clone();
+            eq.render(&p, &mut left, &mut right);
+            let mut left = vec![0.0; sr];
+            let mut right = left.clone();
+            eq.render(&p, &mut left, &mut right);
+            let last = left.iter().rposition(|s| s.abs() > 1e-3).unwrap_or(0);
+            assert!(
+                last > sr / 5 && tail > last && tail < left.len(),
+                "{sr}: last={last}, tail={tail}"
+            );
+            assert!(left[tail..].iter().all(|s| s.abs() < 1e-5));
+        }
+    }
+
+    #[test]
+    fn eq_tail_ignores_flat_bands_and_tracks_still_smoothed_changes() {
+        let mut e = Eq::new(48_000.0, 256);
+        let mut p = defaults();
+        p[OUTPUT] = 11.0;
+        assert_eq!(e.tail_frames(&p), 0);
+        p[LOW_MID_GAIN] = 14.0;
+        p[LOW_MID_Q] = 7.0;
+        p[LOW_MID_FREQ] = 105.0;
+        let t = e.tail_frames(&p);
+        assert!(t > 5_000);
+        let mut l = [0.2; 128];
+        let mut r = l;
+        e.render(&p, &mut l, &mut r);
+        p[LOW_MID_GAIN] = 0.0;
+        e.render(&p, &mut l[..1], &mut r[..1]);
+        assert!(e.tail_frames(&p) > 5_000, "settling resonant band");
+        e.reset();
+        assert_eq!(e.tail_frames(&p), 0);
+    }
+
+    #[test]
+    fn eq_tail_adds_enabled_serial_filters_only() {
+        let e = Eq::new(48_000.0, 256);
+        let mut p = defaults();
+        p[HP_ON] = 1.0;
+        let highpass = e.tail_frames(&p);
+        p[HP_ON] = 0.0;
+        p[LP_ON] = 1.0;
+        let lowpass = e.tail_frames(&p);
+        assert!(highpass > 0 && lowpass > 0);
+        p[HP_ON] = 1.0;
+        assert_eq!(e.tail_frames(&p), highpass + lowpass);
+        for gain in [LOW_GAIN, LOW_MID_GAIN, HIGH_MID_GAIN, HIGH_GAIN] {
+            p[gain] = -9.0;
+            assert!(e.tail_frames(&p) > highpass + lowpass);
+            p[gain] = 0.0;
+        }
     }
 
     #[test]

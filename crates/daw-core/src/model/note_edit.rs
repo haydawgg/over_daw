@@ -152,21 +152,38 @@ impl Project {
         if spread_ticks == 0 {
             return 0;
         }
+        let Some(track_channel) = self.track(track_id).map(|t| t.midi_output_channel) else {
+            return 0;
+        };
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
             return 0;
         };
-        let targeted: HashSet<usize> = Self::targeted_indices(clip, note_ids).into_iter().collect();
-        // Group targeted indices by start tick.
-        let mut groups: Vec<(u64, Vec<usize>)> = Vec::new();
-        for &idx in &targeted {
+        let window = clip.editable_midi_ticks();
+        let partial = if clip.looped {
+            clip.length_ticks % clip.loop_cycle_ticks()
+        } else {
+            0
+        };
+        // Each source attack has to remain inside every pass where it was audible.
+        // An incomplete final cycle may be the first release the listener hears.
+        let first_release = |note: &MidiNote| {
+            let end = window.min(note.end_tick());
+            if partial > note.start_tick {
+                end.min(partial)
+            } else {
+                end
+            }
+        };
+        let mut groups = std::collections::BTreeMap::<u64, Vec<usize>>::new();
+        for idx in Self::targeted_indices(clip, note_ids) {
             let start = clip.notes[idx].start_tick;
-            match groups.iter_mut().find(|(s, _)| *s == start) {
-                Some((_, members)) => members.push(idx),
-                None => groups.push((start, vec![idx])),
+            if start < window {
+                groups.entry(start).or_default().push(idx);
             }
         }
-        let mut moved = 0_usize;
-        for (_, mut members) in groups {
+        let mut shifts = Vec::new();
+        let spread = spread_ticks.unsigned_abs();
+        for (start, mut members) in groups {
             if members.len() < 2 {
                 continue;
             }
@@ -174,22 +191,21 @@ impl Project {
             if spread_ticks < 0 {
                 members.reverse();
             }
-            let spread = spread_ticks.unsigned_abs();
-            for (voice, &idx) in members.iter().enumerate() {
-                if voice == 0 {
-                    continue;
-                }
-                let note = &mut clip.notes[idx];
-                let end = note.end_tick();
-                let shifted = note.start_tick.saturating_add((voice as u64) * spread);
-                if shifted < end {
-                    note.start_tick = shifted;
-                    note.duration_ticks = end - shifted;
-                    moved += 1;
+            for (voice, &idx) in members.iter().enumerate().skip(1) {
+                let shifted = start.saturating_add((voice as u64).saturating_mul(spread));
+                if shifted < first_release(&clip.notes[idx]) {
+                    shifts.push((idx, shifted));
                 }
             }
         }
-        moved
+        // Pair pressure with the original gates before changing any of the rolled voices.
+        control_time::strum_pressure(clip, &shifts, track_channel, first_release);
+        for &(idx, start) in &shifts {
+            let note = &mut clip.notes[idx];
+            note.duration_ticks = note.end_tick() - start;
+            note.start_tick = start;
+        }
+        shifts.len()
     }
 
     /// Scale a whole loop from its cycle start (including rests),

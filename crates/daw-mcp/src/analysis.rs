@@ -27,10 +27,18 @@ const BOUNCE_TIMEOUT_SECS: u64 = 45;
 const MAX_TAIL_SECS: f32 = 10.0;
 
 /// The watchdog cancelled the render; say so rather than a bare "cancelled".
-fn timed_out() -> String {
+fn timed_out(range: ExportRange, analyze_tracks: bool) -> String {
+    let range_hint = match range {
+        ExportRange::FullSong => "Set a shorter loop in the song, then bounce range \"loop\".",
+        ExportRange::LoopRegion => "Shorten the current loop before retrying.",
+    };
+    let stems_hint = if analyze_tracks {
+        " If you only need the master, you can also turn off track analysis (analyze_tracks: false)."
+    } else {
+        ""
+    };
     format!(
-        "bounce cancelled: it ran past the {BOUNCE_TIMEOUT_SECS} s limit. Bounce the loop \
-         instead of the whole song, or set analyze_tracks to false"
+        "bounce cancelled: it ran past the {BOUNCE_TIMEOUT_SECS} s limit; no new WAV was published. {range_hint}{stems_hint}"
     )
 }
 const SILENCE_PEAK_THRESHOLD: f32 = 1e-5;
@@ -373,7 +381,7 @@ fn bounce_with_stem_renderers(
     });
     let check_cancelled = || {
         if cancel.load(Ordering::Acquire) {
-            Err(timed_out())
+            Err(timed_out(range, analyze_tracks))
         } else {
             Ok(())
         }
@@ -393,7 +401,7 @@ fn bounce_with_stem_renderers(
     let summary = export_project_to_wav_with_options(project, &staged_mix, config, options)
         .map_err(|err| {
             if cancel.load(Ordering::Acquire) {
-                timed_out()
+                timed_out(range, analyze_tracks)
             } else {
                 format!("bounce failed: {err}")
             }
@@ -553,7 +561,9 @@ fn bounce_with_stem_renderers(
                 // A different render failure racing the hard deadline is
                 // not evidence that ordinary optional cancellation completed
                 // safely. Preserve the existing conservative abort rule.
-                Err(_) if cancel.load(Ordering::Acquire) => return Err(timed_out()),
+                Err(_) if cancel.load(Ordering::Acquire) => {
+                    return Err(timed_out(range, analyze_tracks));
+                }
                 Err(err) => {
                     attempted_ids.push(track.id);
                     stem_failures.push(failure("render", err.to_string()));
@@ -1361,6 +1371,25 @@ mod tests {
     use crate::tools::call_tool_with_discovery;
     use crate::tools::tests::TestHost;
     use std::fs;
+
+    #[test]
+    fn timeout_next_steps_respect_the_actual_range_and_disabled_stems() {
+        for range in [ExportRange::FullSong, ExportRange::LoopRegion] {
+            for analyze_tracks in [false, true] {
+                let msg = timed_out(range, analyze_tracks);
+                assert!(msg.contains("45 s limit") && msg.contains("no new WAV"));
+                assert_eq!(msg.contains("analyze_tracks: false"), analyze_tracks);
+                assert_eq!(
+                    msg.contains("Shorten the current loop"),
+                    range == ExportRange::LoopRegion
+                );
+                assert_eq!(
+                    msg.contains("Set a shorter loop"),
+                    range == ExportRange::FullSong
+                );
+            }
+        }
+    }
 
     fn short_loop() -> Project {
         let mut project = Project::demo_4bar();

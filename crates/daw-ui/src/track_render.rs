@@ -368,6 +368,9 @@ impl DawApp {
                 let source = self.project.track_mut(track_id).expect("checked track");
                 source.muted = true;
                 source.solo = false;
+                if !job.source.muted {
+                    follow_bounced_detector(&mut self.project, track_id, id);
+                }
                 self.selected_track_id = Some(id);
                 self.selected_clip = Some(SelectedClip::Audio(clip));
                 self.timeline.selection = vec![(id, SelectedClip::Audio(clip))];
@@ -391,6 +394,50 @@ fn render_dependencies(project: &Project, ids: &[u64]) -> Vec<Track> {
         .copied()
         .filter_map(|id| project.track(id).cloned())
         .collect()
+}
+
+/// Bounce-to-new mutes the original strip. Downstream detectors must follow
+/// the replacement's post-fader signal; unlike an output bus, their link lives
+/// on the *consumer*. Keep the old strip intact so Undo recovers its routing.
+fn follow_bounced_detector(project: &mut Project, old: u64, new: u64) {
+    let retarget = |cfg: &mut daw_core::ClapPluginConfig| {
+        if cfg.sidechain_track_id == Some(old) {
+            cfg.sidechain_track_id = Some(new);
+        }
+    };
+    for cfg in &mut project.master_effects {
+        retarget(cfg);
+    }
+    for track in &mut project.tracks {
+        if track.id == old || track.id == new {
+            continue;
+        }
+        // Tracks are copy-on-write: don't clone unrelated recorded clips.
+        if track
+            .clap_effects
+            .iter()
+            .any(|cfg| cfg.sidechain_track_id == Some(old))
+        {
+            track.clap_effects.iter_mut().for_each(retarget);
+        }
+        let follows_old = |m: &daw_core::TrackModulator| {
+            matches!(
+                m.source,
+                daw_core::ModSource::EnvFollower { source_track_id: Some(id), .. } if id == old
+            )
+        };
+        if track.modulators.iter().any(follows_old) {
+            for m in &mut track.modulators {
+                if let daw_core::ModSource::EnvFollower {
+                    source_track_id, ..
+                } = &mut m.source
+                    && *source_track_id == Some(old)
+                {
+                    *source_track_id = Some(new);
+                }
+            }
+        }
+    }
 }
 
 // A post-fader stereo file cannot reconstruct a pre-fader return, especially
@@ -558,6 +605,92 @@ mod tests {
             app.project.track(tapped_id).unwrap().frozen.is_none(),
             "stale freeze (sidechain source changed) must be discarded"
         );
+    }
+
+    #[test]
+    fn bounce_to_new_preserves_detector_routes_and_their_history() {
+        let dir = tempfile::tempdir().unwrap();
+        for originally_muted in [false, true] {
+            let mut app = DawApp::new();
+            app.project = Project::demo_4bar();
+            let key = app.project.tracks[0].id;
+            let bed = app.project.add_track("Bed").unwrap();
+            let other = app.project.add_track("Other key").unwrap();
+            app.project.track_mut(key).unwrap().muted = originally_muted;
+            let compressor = |id| daw_core::ClapPluginConfig {
+                bundle_path: daw_engine::clap_host::BUILTIN_BUNDLE_PATH.into(),
+                plugin_id: daw_plugins::COMPRESSOR_ID.into(),
+                plugin_name: "Compressor".into(),
+                sidechain_track_id: Some(id),
+                ..Default::default()
+            };
+            let follower = |source_track_id| daw_core::TrackModulator {
+                source: daw_core::ModSource::EnvFollower {
+                    source_track_id,
+                    attack_ms: 5.0,
+                    release_ms: 50.0,
+                },
+                targets: vec![],
+            };
+            let track = app.project.track_mut(bed).unwrap();
+            track.clap_effects = vec![compressor(key), compressor(other)];
+            track.modulators = vec![follower(Some(key)), follower(Some(other)), follower(None)];
+            app.project.master_effects = vec![compressor(key), compressor(other)];
+            let check = |project: &Project, expected| {
+                let tr = project.track(bed).unwrap();
+                assert_eq!(tr.clap_effects[0].sidechain_track_id, Some(expected));
+                assert_eq!(tr.clap_effects[1].sidechain_track_id, Some(other));
+                assert_eq!(project.master_effects[0].sidechain_track_id, Some(expected));
+                assert_eq!(project.master_effects[1].sidechain_track_id, Some(other));
+                assert_eq!(
+                    tr.modulators,
+                    [
+                        follower(Some(expected)),
+                        follower(Some(other)),
+                        follower(None)
+                    ]
+                );
+            };
+            let source = app.project.track(key).unwrap().clone();
+            let dependencies = render_dependencies(
+                &app.project,
+                &daw_engine::export::audible_dependency_ids(&app.project, &[key]),
+            );
+            let file = tempfile::NamedTempFile::new_in(dir.path())
+                .unwrap()
+                .into_temp_path();
+            let audio = Arc::new(DecodedAudio::from_channels(
+                8_000,
+                vec![0.0; 16],
+                vec![0.0; 16],
+                Vec::new(),
+            ));
+            let (sender, result) = mpsc::channel();
+            sender.send(Ok(RenderedTrack { file, audio })).ok().unwrap();
+            app.track_render = Some(TrackRenderJob {
+                project_generation: app.doc.generation,
+                source,
+                dependencies,
+                tempo: app.project.tempo_map(),
+                signature: app.project.signature_map(),
+                mode: TrackRenderMode::Bounce,
+                result,
+            });
+            app.poll_track_render(1.0);
+            let printed = app.selected_track_id.unwrap();
+            assert_ne!(printed, key);
+            assert!(app.project.track(key).unwrap().muted);
+            let expected = if originally_muted { key } else { printed };
+            check(&app.project, expected);
+            let saved: Project =
+                serde_json::from_str(&app.project.to_json_pretty().unwrap()).unwrap();
+            check(&saved, expected);
+            assert!(app.perform_undo(2.0));
+            assert!(app.project.track(printed).is_none());
+            check(&app.project, key);
+            assert!(app.perform_redo(3.0));
+            check(&app.project, expected);
+        }
     }
 
     #[test]

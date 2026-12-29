@@ -277,6 +277,87 @@ fn raising_silent_prefader_tap_keeps_independent_cue() {
     assert!(pre["mix"]["peak_amplitude"].as_f64().unwrap() > 0.01);
 }
 #[test]
+fn send_aliases_require_one_unambiguous_destination_and_mix_setting() {
+    let mut host = empty();
+    let source = host.project.add_track("Ribbon keys").unwrap();
+    let left = host.project.add_return_track("Linen room").unwrap();
+    let right = host.project.add_return_track("Copper room").unwrap();
+    let before = host.project.clone();
+    for (sends, expected) in [
+        (
+            json!([{"return":"Linen room","return_id":right,"level":0.8}]),
+            "different tracks",
+        ),
+        (
+            json!([{"return":"Linen room","level":0.2},{"return_id":left,"level":0.8}]),
+            "conflicting send settings",
+        ),
+        (
+            json!([{"return":left,"level":0.4,"pre_fader":true},{"return":"Linen room","level":0.4},{"return_id":left,"level":0.4,"pre_fader":false}]),
+            "conflicting send settings",
+        ),
+        (
+            json!([{"return":"Linen room","return_id":9999,"level":0.8}]),
+            "not found",
+        ),
+    ] {
+        let args = json!({"track":source,"sends":sends});
+        let direct = result(&mut host, "set_track_mix", args.clone());
+        assert_eq!(direct["isError"], true, "{direct}");
+        assert!(
+            direct["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains(expected),
+            "{direct}"
+        );
+        for dry in [false, true] {
+            let batch = result(
+                &mut host,
+                "batch",
+                json!({"dry_run":dry,"actions":[
+                {"tool":"set_track_mix","args":{"track":source,"name":"Unwanted rename"}},
+                {"tool":"set_track_mix","args":args}]}),
+            );
+            assert_eq!(batch["isError"], true, "{batch}");
+            assert!(
+                batch["content"][0]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains(expected),
+                "{batch}"
+            );
+            assert!(host.batch_preview().is_none());
+        }
+        assert_eq!(host.project, before);
+        assert_eq!(host.edits.undo_len(), 0);
+    }
+    let ok = rpc(
+        &mut host,
+        "set_track_mix",
+        json!({"track":source,"sends":[
+            {"return":"Linen room","return_id":left,"level":0.4,"pre_fader":true},
+            {"return_id":left,"level":0.4},
+            {"return_id":right,"level":0.6}
+        ]}),
+    );
+    assert_eq!(ok["sends"].as_array().unwrap().len(), 2);
+    let sends = &host.project.track(source).unwrap().sends;
+    assert!(
+        sends
+            .iter()
+            .any(|s| s.return_id == left && s.pre_fader && s.level == 0.4)
+    );
+    assert!(
+        sends
+            .iter()
+            .any(|s| s.return_id == right && !s.pre_fader && s.level == 0.6)
+    );
+    rpc(&mut host, "undo", json!({}));
+    assert!(host.project.track(source).unwrap().sends.is_empty());
+}
+
+#[test]
 fn clear_sends_with_active_automation() {
     let mut h = TestHost::default();
     h.project.tracks.clear();
