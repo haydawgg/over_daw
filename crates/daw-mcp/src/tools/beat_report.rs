@@ -246,6 +246,7 @@ fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut EventBudget) -> Vec<Part<
         empty,
         is_rack,
     } = rack_pitches(t);
+    let sampled_drum = crate::plugins::sampled_drum_class(t);
     let mut pitched = Vec::new();
     let (ws, we) = (grid.begin(), grid.end());
     let mut events = Vec::new();
@@ -298,7 +299,7 @@ fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut EventBudget) -> Vec<Part<
                 attack: start >= ws,
                 choke: pad.map_or(0, |i| chokes[i]),
                 open_hat: pad.is_some_and(|i| open_hats[i]),
-                rack_drum: pad.and_then(|i| classes[i]),
+                rack_drum: sampled_drum.or_else(|| pad.and_then(|i| classes[i])),
                 pitch: note.unwrap_or(n.pitch),
                 velocity: n.velocity,
                 start,
@@ -672,6 +673,10 @@ fn part_stats(p: &Part) -> Value {
             json!(ev.iter().map(|e| e.velocity).collect::<HashSet<_>>().len());
     }
     if p.role == Role::Drums && !ev.is_empty() {
+        if let Some(class) = crate::plugins::sampled_drum_class(p.track) {
+            s["role_evidence"] = json!({"kind":"single_root_one_shot_sample_metadata","class":class,
+                "audio_verified":false});
+        }
         let lanes = ev.iter().map(|e| e.drum()).collect::<BTreeSet<_>>();
         let attacks = ev.iter().filter(|e| e.attack).count();
         let off = ev

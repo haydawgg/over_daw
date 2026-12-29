@@ -521,6 +521,36 @@ it carries the `beat_report` of the version it rendered, and its `loudness`
 verdict says whether the mix is too quiet or too loud, and how to fix it (see
 the beat playbook).
 
+**Large sessions: bus-first, then drill down.** A bounce always measures the
+actual Master. The optional stem analysis is a bounded diagnostic page, not an
+all-track verdict. Auto scope uses top-level group/return taps when a project
+has more than 16 sources and suitable buses. These are isolated bus taps
+including their own processing, not separate contributions to the processed
+Master; never add their peaks or infer masking between a bus and its member.
+`bus_routes` gives possible render dependencies (including detector-only
+sources) for selecting the next page. `stem_scope:"tracks"` requests source
+pages; `stem_track_ids:[id,...]` requests exact source/group/return IDs in
+order. Set `stem_limit:1..16` and, for a stable unedited session, `stem_offset`.
+Read `stem_coverage` for the selected, measured, failed and pending IDs,
+`next_offset`, total eligible sources and unmeasured source IDs. After edits
+prefer explicit IDs and fresh bounces; do not combine stale measurements.
+When the 45-second optional-analysis deadline is reached after a verified
+Master, the complete Master WAV is still published and coverage says
+`budget_exhausted`. Request a smaller page of pending IDs. `partial` continues
+to mean omitted media in the Master, not unmeasured stems. `stem_render_mode:
+"full_graph"` requests the conservative full graph for comparison. Auto
+can prune independent, irrelevant instrument rows in isolated diagnostic
+renders; it still renders the song prefix to preserve DSP history, and falls
+back for complex plug-ins, automation dependencies, VCA, solo and auto tails.
+Nothing is cached across edited projects.
+
+A loaded unsliced Sampler one-shot triggered only on its root key may be
+recognized as drums from matching percussion sample/track metadata (or an
+explicit drum folder). The lane comes from the sample role, not a General MIDI
+drum number assigned to the root key. Ambiguous, sliced, gated or repitched
+samples remain pitched/unknown. This is metadata evidence, not listening or
+audio classification.
+
 The reported maxima use complete windows: 400 ms for momentary loudness
 and 3 s for short-term loudness. Each is `null` when the render is too
 short for its window or has no reportable signal.
@@ -615,6 +645,6 @@ including when used together in a dry-run batch for one review and Undo.
 ### Critique a render, revise one thing, and A/B it
 
 1. Call `bounce_and_analyze` with `{"range":"loop","musical_review":true,"analyze_tracks":true}` (or use `"song"`). The original stays untouched. A loop's listening cues refer to that loop; its legacy beat-report MIDI checklist is labeled whole-project.
-2. Read `musical_review.cues`. A cue identifies tracks, absolute song times and ticks, a measured observation, and a question. Kick/bass alignment, actual rack choke groups and shared phrase onsets/pitches describe the **score**, not sound quality. Isolated dry stems can show simultaneous low-frequency energy, or level balance that changes under a mono 180 Hz–7 kHz monitor filter. With simple gain routes, cue windows must fit simultaneous possible Master paths; a block crossing a closed gain boundary is skipped. The raw stem peak/RMS still measures the isolated stem. Check `route_filter_mode`: active downstream bus/master processing or a dense route scan retains conservative whole-window evidence because effects may preserve signal over a gain boundary. Neither the filtered nor conservative cues prove masking, reconstruct the processed Master, or simulate a specific speaker. Check coverage: at most 16 source stems, first three minutes of audio, bounded event/section scan; no audio claim on an unmeasured stem. Nothing is uploaded or sent to an audio model.
+2. Read `musical_review.cues`. A cue identifies tracks, absolute song times and ticks, a measured observation, and a question. Kick/bass alignment, actual rack choke groups and shared phrase onsets/pitches describe the **score**, not sound quality. Isolated dry stems can show simultaneous low-frequency energy, or level balance that changes under a mono 180 Hz–7 kHz monitor filter. With simple gain routes, cue windows must fit simultaneous possible Master paths; a block crossing a closed gain boundary is skipped. The raw stem peak/RMS still measures the isolated stem. Check `route_filter_mode`: active downstream bus/master processing or a dense route scan retains conservative whole-window evidence because effects may preserve signal over a gain boundary. Neither the filtered nor conservative cues prove masking, reconstruct the processed Master, or simulate a specific speaker. Check coverage: at most 16 diagnostic stems per page, first three minutes of listening-cue audio, bounded event/section scan; use explicit source pages for large mixes; no audio claim on an unmeasured stem. Nothing is uploaded or sent to an audio model.
 3. Preserve intentional pocket and familiar hooks. Pick **one** listening question; stage the smallest edit with `batch(dry_run:true)`. Take the cue's `audition` arguments, add that batch's `preview_id`, and call `audition_preview`. For a previously locked combination, omit start and bars to keep its protected range. The desktop offers the equivalent **Listening notes → Prepare A/B here** inside Co-Producer when a proposal is staged.
 4. Once status is ready, switch `original` / `proposed` at matched level in the same phrase. Ask the listener which works, including “no preference.” Discard an unconvincing idea. Only apply an approved, current preview; re-bounce the same settings to see what changed. Applying is one Undo step. A measurement is not a substitute for listening.

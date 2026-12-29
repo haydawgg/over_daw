@@ -894,6 +894,17 @@ pub fn sampler_sample_ref(state: &[u8]) -> Option<SampleRef> {
     parse_sampler_ref(extra).map(|(sample, _)| sample)
 }
 
+/// A single, unsliced sampler source. Sliced samples can map many keys
+/// to different material and must not be inferred as a fixed drum voice.
+#[must_use]
+pub fn sampler_unsliced_ref(state: &[u8]) -> Option<SampleRef> {
+    let (_, Some(extra)) = split_state(state)? else {
+        return None;
+    };
+    let (reference, trailing) = parse_sampler_ref(extra)?;
+    trailing.is_empty().then_some(reference)
+}
+
 /// Drum rack pad metadata with referenced pads' frame counts filled in
 /// (the reference form stores no PCM, so the rack alone reports 0).
 #[must_use]

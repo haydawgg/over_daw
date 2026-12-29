@@ -733,7 +733,12 @@ pub fn tool_definitions() -> Vec<Value> {
                     "true_peak_ceiling_dbtp":{"type":"number","minimum":-24,"maximum":0,"default":0,"description":"Report headroom against this reconstruction ceiling. Does not apply limiting or change audio."},
                     "allow_missing_media": { "type":"boolean", "default": false, "description": "Explicitly allow an incomplete mix. Inspect partial, omissions and stem_coverage; by default missing media aborts without publishing a WAV." },
                     "musical_review": { "type": "boolean", "default": false, "description": "Return bounded, timecoded listening cues (score timing, chokes, phrase returns and measured stem competition/mono translation). These are hypotheses for preview, not an automatic judgment; raw audio stays local." },
-                    "analyze_tracks": { "type": "boolean", "default": true, "description": "Inspect up to 16 source tracks for silence and headroom." }
+                    "analyze_tracks": { "type": "boolean", "default": true, "description": "Measure a bounded diagnostic page. Large grouped sessions default to top-level buses; request tracks or explicit IDs to inspect individual sources." },
+                    "stem_scope": { "type": "string", "enum": ["auto","tracks","buses"], "default": "auto", "description": "Auto uses top-level group/return taps on large grouped projects, otherwise source tracks. Bus taps omit Master processing." },
+                    "stem_track_ids": { "type": "array", "minItems":1, "maxItems":128,"items":{"type":"integer","minimum":1}, "description":"Explicit source, group or return IDs, in requested order. Use pending_ids from the previous page to target unmeasured tracks." },
+                    "stem_offset":{"type":"integer","minimum":0,"maximum":128,"default":0,"description":"Offset within the current ordered scope or explicit IDs; next_offset is returned. If edits reorder the scope, use explicit IDs."},
+                    "stem_limit":{"type":"integer","minimum":1,"maximum":16,"default":16,"description":"Maximum targeted stems in this call. A verified Master can survive optional stem budget exhaustion; check stem_coverage status and pending_ids."},
+                    "stem_render_mode":{"type":"string","enum":["auto","full_graph"],"default":"auto","description":"Auto may remove unrelated instrument rows for independent built-in stem renders; full_graph requests the conservative original graph. Both preserve song-prefix history."}
                 }
             }
         }),

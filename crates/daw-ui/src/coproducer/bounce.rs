@@ -294,9 +294,20 @@ pub(super) fn draw_report(ui: &mut egui::Ui, report: &Value) {
         let coverage = &report["stem_coverage"];
         if coverage["enabled"] == true {
             ui.small(format!(
-                "Tracks measured {} of {} · {} skipped · {} failed",
+                "{} measured {} of {} · {} skipped · {} failed",
+                match coverage["scope"].as_str() {
+                    Some("buses") => "Bus taps",
+                    Some("selected") => "Selected taps",
+                    _ => "Tracks",
+                },
                 coverage["measured"], coverage["eligible"], coverage["skipped"], coverage["failed"]
             ));
+            if coverage["status"] == "budget_exhausted" {
+                ui.weak("Master rendered. Optional stem analysis reached its time budget; unmeasured tracks are not silent.");
+            }
+            if let Some(next) = coverage["next_offset"].as_u64() {
+                ui.small(format!("Next diagnostic page: offset {next} (or request the reported pending IDs)."));
+            }
         } else {
             ui.small("Track analysis was off for this bounce.");
         }

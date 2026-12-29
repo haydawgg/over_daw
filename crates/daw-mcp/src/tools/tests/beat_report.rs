@@ -47,6 +47,111 @@ fn a_held_note_is_not_a_new_attack_and_gate_changes_are_musical_changes() {
     assert!(!codes(&varied, "warn").contains("static_part"));
 }
 
+#[test]
+fn sampled_one_shot_drums_use_loaded_root_key_and_percussion_identity() {
+    let mut h = empty();
+    let d = tempfile::tempdir().unwrap();
+    let wav = d.path().join("Original kick.wav");
+    let tone: Vec<_> = (0..4800)
+        .map(|i| {
+            let t = i as f32 / 48_000.;
+            0.4 * (t * 65. * std::f32::consts::TAU).sin() * (-t * 44.).exp()
+        })
+        .collect();
+    write_test_stereo_wav(&wav, 48_000, &tone, &tone);
+    let t = run(
+        &mut h,
+        "create_track",
+        json!({"name":"Main kick", "folder":"Drums", "plugin":"sampler"}),
+    )["track_id"]
+        .as_u64()
+        .unwrap();
+    run(
+        &mut h,
+        "search_samples",
+        json!({"folder":d.path(),"query":"Original kick","describe":false}),
+    );
+    let preview = run(
+        &mut h,
+        "load_sampler_instrument",
+        json!({"track_id":t,"sample_path":wav,"root_note":60,"play_mode":"one_shot"}),
+    );
+    run(
+        &mut h,
+        "apply_preview",
+        json!({"preview_id":preview["preview_id"]}),
+    );
+    // The sampler's root key is C4, not MIDI kick 36 or hand percussion 60.
+    let c = h
+        .project
+        .add_clip(t, "Native sampler pattern", 0, 3840)
+        .unwrap();
+    for st in [0, 960, 1920, 2880] {
+        h.project.add_note(t, c, 60, 90, st, 180).unwrap();
+    }
+    let report = run(&mut h, "beat_report", json!({}));
+    assert_eq!(report["parts"][0]["role"], "drums", "{report}");
+    assert_eq!(report["parts"][0]["lanes"], json!(["kick"]), "{report}");
+    assert_eq!(report["parts"][0]["notes"], 4);
+    assert_eq!(report["parts"][0]["role_evidence"]["audio_verified"], false);
+    assert!(
+        !report["findings"]
+            .to_string()
+            .contains("No drum part was found")
+    );
+    // A musician repitching the same sample into a melodic line is not a fixed drum lane.
+    h.project.add_note(t, c, 67, 90, 480, 120).unwrap();
+    assert_ne!(
+        run(&mut h, "beat_report", json!({}))["parts"][0]["role"],
+        "drums"
+    );
+    let clip = h.project.clip_mut(t, c).unwrap();
+    clip.notes.retain(|n| n.pitch == 60);
+    assert!(crate::plugins::is_drum_track(h.project.track(t).unwrap()));
+    let cfg = h
+        .project
+        .track_mut(t)
+        .unwrap()
+        .clap_instrument
+        .as_mut()
+        .unwrap();
+    cfg.state_blob =
+        crate::plugins::update_builtin_state_blob(&cfg.plugin_id, &cfg.state_blob, &[(5, 0.)])
+            .unwrap()
+            .into();
+    assert!(!crate::plugins::is_drum_track(h.project.track(t).unwrap()));
+    let cfg = h
+        .project
+        .track_mut(t)
+        .unwrap()
+        .clap_instrument
+        .as_mut()
+        .unwrap();
+    cfg.state_blob =
+        crate::plugins::update_builtin_state_blob(&cfg.plugin_id, &cfg.state_blob, &[(5, 1.)])
+            .unwrap()
+            .into();
+    cfg.state_blob = daw_engine::sample_refs::pack_sampler_ref_state(
+        &cfg.state_blob,
+        &daw_engine::sample_refs::SampleRef::whole("Piano.wav"),
+        None,
+    )
+    .into();
+    assert!(!crate::plugins::is_drum_track(h.project.track(t).unwrap()));
+    let hat = d.path().join("Open hat percussion.wav");
+    std::fs::copy(&wav, &hat).unwrap();
+    let tr = h.project.track_mut(t).unwrap();
+    tr.name = "Open hat".into();
+    let cfg = tr.clap_instrument.as_mut().unwrap();
+    cfg.state_blob = daw_engine::sample_refs::pack_sampler_ref_state(
+        &cfg.state_blob,
+        &daw_engine::sample_refs::SampleRef::whole(hat.to_string_lossy().into_owned()),
+        None,
+    )
+    .into();
+    assert_eq!(crate::plugins::sampled_drum_class(tr), Some("hats"));
+}
+
 /// A 16-bar C major loop with every beginner mistake beat_report knows.
 pub(super) fn robotic_loop() -> TestHost {
     let mut h = empty();
