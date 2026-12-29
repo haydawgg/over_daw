@@ -316,7 +316,10 @@ fn make_part<'a>(t: &'a Track, grid: &Grid, mut events: Vec<Ev>, pitched_rack: b
     for c in t
         .playback_audio_clips()
         .iter()
-        .filter(|c| !c.muted && !pitched_rack)
+        // Like the audio renderer, an exactly zero-gain clip contributes
+        // nothing, even when its media remains on the timeline. MIDI on the
+        // same track is still handled independently above.
+        .filter(|c| !c.muted && c.gain > 0.0 && !pitched_rack)
     {
         let (s, e) = (c.start_tick, c.start_tick.saturating_add(c.length_ticks));
         if s >= we || e <= ws {
@@ -336,13 +339,35 @@ fn make_part<'a>(t: &'a Track, grid: &Grid, mut events: Vec<Ev>, pitched_rack: b
             } else {
                 into
             };
-            // The same file at the same source position sounds the same,
-            // whichever clip copy carries it.
+            // A file and source position alone do not identify the audio
+            // edit in this bar. Clip gain, audible extent and active fade
+            // geometry can differentiate an otherwise repeated placement.
+            // Encode fades relative to the occupied window, but ignore a
+            // fade already finished outside it (IDs/names are irrelevant).
+            // This is edit metadata, not a waveform or perceptual claim.
+            let first = s.max(bs);
+            let last = e.min(be);
+            let in_elapsed = c.fade_in_offset_ticks.saturating_add(first - s);
+            let out_elapsed = c.fade_out_offset_ticks.saturating_add(e - last);
+            let fade_in = (in_elapsed < c.fade_in_ticks).then_some((
+                c.fade_in_ticks,
+                in_elapsed,
+                c.fade_in_curve.label(),
+            ));
+            let fade_out = (out_elapsed < c.fade_out_ticks).then_some((
+                c.fade_out_ticks,
+                out_elapsed,
+                c.fade_out_curve.label(),
+            ));
             audio[bar].push((
                 c.file_path.as_str(),
                 source,
-                s.saturating_sub(bs),
+                first - bs,
+                last - bs,
                 c.offset_secs.to_bits(),
+                c.gain.to_bits(),
+                fade_in,
+                fade_out,
             ));
         }
     }
@@ -594,7 +619,7 @@ pub(super) fn full_report(p: &Project, a: &Map<String, Value>) -> Result<Value, 
         "skipped":skipped,
         "partial":partial,
         "events_truncated":budget.truncated,
-        "basis":"MIDI, drum patterns and audio clip placement with a possible audible Master path in this window. No audio is decoded and plug-in sound is unknown. Thresholds are genre-neutral heuristics: fix warnings or say why they stay. See overdaw://guide/beats.",
+        "basis":"MIDI, drum patterns and audio clip placement, gain, occupied span and active fades with a possible audible Master path in this window. Zero-gain audio clips are excluded. No audio is decoded and plug-in sound is unknown. Thresholds are genre-neutral heuristics: fix warnings or say why they stay. See overdaw://guide/beats.",
     }))
 }
 

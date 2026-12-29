@@ -706,3 +706,145 @@ fn beat_report_tracks_routed_group_mute_and_solo_not_only_child_mute() {
     assert_eq!(soloed["parts"].as_array().unwrap().len(), 1, "{soloed}");
     assert!(!codes(&soloed, "warn").contains("inaudible_low_notes"));
 }
+
+#[test]
+fn beat_report_distinguishes_audio_gain_fade_and_occupied_span() {
+    let mut h = empty();
+    let layer = h.project.add_track("Audio figure").unwrap();
+    let lead = h.project.add_track("Answer").unwrap();
+    let phrase = h.project.add_clip(lead, "Reply", 0, 8 * 3840).unwrap();
+    let mut clips = Vec::new();
+    for bar in 0..8 {
+        clips.push(
+            h.project
+                .add_audio_clip(layer, "Figure", "figure.wav", bar * 3840, 3840)
+                .unwrap(),
+        );
+        h.project
+            .add_note(lead, phrase, 67, 80, bar * 3840 + 220, 490)
+            .unwrap();
+    }
+    let baseline = h.project.clone();
+    let plain = run(&mut h, "beat_report", json!({}));
+    assert!(codes(&plain, "warn").contains("unchanging_loop"));
+    for patch in [
+        json!({"operation":"gain","gain":0.28}),
+        json!({"operation":"fade","fade_out":{"ticks":1920}}),
+        json!({"operation":"resize","length":{"ticks":2400}}),
+        json!({"operation":"stretch","length":{"ticks":3000}}),
+    ] {
+        let mut args = patch;
+        args["track"] = json!(layer);
+        args["clip_id"] = json!(clips[3]);
+        let preview = run(
+            &mut h,
+            "batch",
+            json!({"dry_run":true,"actions":[{"tool":"edit_audio_clips","args":args}]}),
+        );
+        assert!(
+            preview["beat_check"]["resolved_codes"]
+                .to_string()
+                .contains("unchanging_loop"),
+            "{args}: {preview}"
+        );
+        assert_eq!(h.project, baseline);
+        run(
+            &mut h,
+            "apply_preview",
+            json!({"preview_id":preview["preview_id"]}),
+        );
+        let report = run(&mut h, "beat_report", json!({}));
+        assert!(
+            !codes(&report, "warn").contains("unchanging_loop"),
+            "{args}: {report}"
+        );
+        run(&mut h, "undo", json!({}));
+        assert_eq!(h.project, baseline);
+    }
+}
+
+#[test]
+fn beat_report_zero_gain_audio_matches_the_equivalent_muted_arrangement() {
+    let mut h = empty();
+    let layer = h.project.add_track("Audio wash").unwrap();
+    let bass = h.project.add_track("Bass").unwrap();
+    let phrase = h.project.add_clip(bass, "Pulse", 0, 16 * 3840).unwrap();
+    let mut clips = Vec::new();
+    for bar in 0..16 {
+        clips.push(
+            h.project
+                .add_audio_clip(layer, "Wash", "wash.wav", bar * 3840, 3840)
+                .unwrap(),
+        );
+        h.project
+            .add_note(bass, phrase, 43, 76, bar * 3840 + 280, 2240)
+            .unwrap();
+    }
+    let baseline = h.project.clone();
+    let plain = run(&mut h, "beat_report", json!({}));
+    assert!(codes(&plain, "warn").contains("flat_arrangement"));
+    let drops = [4, 5, 6, 7, 12, 13, 14, 15];
+    for i in drops {
+        h.project.audio_clip_mut(layer, clips[i]).unwrap().muted = true;
+    }
+    let muted = run(&mut h, "beat_report", json!({}));
+    h.project = baseline.clone();
+    let actions = drops.iter().map(|&i|json!({"tool":"edit_audio_clips","args":{"track":layer,"clip_id":clips[i],"operation":"gain","gain":0}})).collect::<Vec<_>>();
+    let preview = run(&mut h, "batch", json!({"dry_run":true,"actions":actions}));
+    assert!(
+        preview["beat_check"]["resolved_codes"]
+            .to_string()
+            .contains("flat_arrangement"),
+        "{preview}"
+    );
+    assert_eq!(h.project, baseline);
+    run(
+        &mut h,
+        "apply_preview",
+        json!({"preview_id":preview["preview_id"]}),
+    );
+    let zero = run(&mut h, "beat_report", json!({}));
+    assert_eq!(zero, muted);
+    assert_eq!(
+        zero["parts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["track_id"] == layer)
+            .unwrap()["bars_active"],
+        8
+    );
+    run(&mut h, "undo", json!({}));
+    assert_eq!(h.project, baseline);
+}
+
+#[test]
+fn beat_report_keeps_repetition_for_equivalent_audio_and_ignores_silent_layers_only() {
+    let mut h = empty();
+    let layer = h.project.add_track("Sound and notes").unwrap();
+    let phrase = h.project.add_clip(layer, "Notes", 0, 8 * 3840).unwrap();
+    for bar in 0..8 {
+        let cid = h
+            .project
+            .add_audio_clip(layer, format!("Copy {bar}"), "figure.wav", bar * 3840, 3840)
+            .unwrap();
+        // Even a historical sliced fade has no effect after its original
+        // entrance ends. Do not give each copy a fake variation.
+        let c = h.project.audio_clip_mut(layer, cid).unwrap();
+        c.fade_in_ticks = 120 + bar;
+        c.fade_in_offset_ticks = 240;
+        c.fade_in_sliced = true;
+        h.project
+            .add_note(layer, phrase, 67, 80, bar * 3840 + 220, 490)
+            .unwrap();
+    }
+    let repeated = run(&mut h, "beat_report", json!({}));
+    assert!(codes(&repeated, "warn").contains("unchanging_loop"));
+    for c in &mut h.project.track_mut(layer).unwrap().audio_clips {
+        c.gain = 0.;
+    }
+    let zero = run(&mut h, "beat_report", json!({}));
+    assert_eq!(zero["parts"][0]["notes"], 8);
+    assert_eq!(zero["parts"][0]["bars_active"], 8);
+    assert!(codes(&zero, "warn").contains("unchanging_loop"));
+}
