@@ -229,7 +229,66 @@ fn motif(source: &Window, target: &Window, meter: &SignatureMap) -> Option<Value
 /// hardware output is not in the bounce, and a pre-fader send survives a zero
 /// source fader. Traverse each bus at most once (including malformed cycles).
 pub fn master_path(p: &Project, source: &Track) -> bool {
-    if p.master_volume <= 0. && !p.master_volume_automation.is_active() {
+    master_path_span(p, source, None)
+}
+
+/// The same possible-route calculation restricted to a render's musical
+/// range. An enabled fader/send lane takes precedence over its static knob;
+/// monotonic segment interpolation cannot open a level between two zero
+/// endpoints. Include the endpoint held by the stopped transport's tail.
+fn level_may_open(
+    lane: &daw_core::AutomationLane,
+    fallback: f32,
+    during: Option<[u64; 2]>,
+) -> bool {
+    if !lane.is_active() {
+        return fallback > 0.;
+    }
+    let Some([start, end]) = during else {
+        return true;
+    };
+    lane.value_at(start).is_some_and(|v| v > 0.)
+        || lane.value_at(end).is_some_and(|v| v > 0.)
+        || lane
+            .points
+            .iter()
+            .any(|v| (start..=end).contains(&v.tick) && v.value > 0.)
+}
+
+fn fader_may_open(p: &Project, t: &Track, during: Option<[u64; 2]>) -> bool {
+    level_may_open(&t.volume_automation, t.volume, during)
+        && t.vca
+            .and_then(|id| p.track(id))
+            .is_none_or(|v| !v.muted && level_may_open(&v.volume_automation, v.volume, during))
+}
+
+fn send_may_open(t: &Track, ret: u64, level: f32, during: Option<[u64; 2]>) -> bool {
+    t.send_automation
+        .iter()
+        .find(|a| a.return_id == ret && a.lane.is_active())
+        .map_or(level > 0., |a| level_may_open(&a.lane, level, during))
+}
+
+pub(crate) fn master_path_during(p: &Project, source: &Track, during: [u64; 2]) -> bool {
+    master_path_span(p, source, Some(during))
+}
+
+pub(crate) fn fader_may_open_during(p: &Project, source: &Track, during: [u64; 2]) -> bool {
+    fader_may_open(p, source, Some(during))
+}
+
+pub(crate) fn pre_fader_master_path_during(p: &Project, source: &Track, during: [u64; 2]) -> bool {
+    source.routing().3.into_iter().any(|(ret, level, pre)| {
+        ret != 0
+            && pre
+            && send_may_open(source, ret, level, Some(during))
+            && p.track(ret)
+                .is_some_and(|t| master_path_during(p, t, during))
+    })
+}
+
+fn master_path_span(p: &Project, source: &Track, during: Option<[u64; 2]>) -> bool {
+    if !level_may_open(&p.master_volume_automation, p.master_volume, during) {
         return false;
     }
     let mut pending = vec![source.id];
@@ -241,13 +300,10 @@ pub fn master_path(p: &Project, source: &Track) -> bool {
         let Some(t) = p.track(id) else {
             continue;
         };
-        if t.muted {
+        if t.muted || t.vca.and_then(|v| p.track(v)).is_some_and(|v| v.muted) {
             continue;
         }
-        let post = (t.volume > 0. || t.volume_automation.is_active())
-            && t.vca
-                .and_then(|v| p.track(v))
-                .is_none_or(|v| !v.muted && (v.volume > 0. || v.volume_automation.is_active()));
+        let post = fader_may_open(p, t, during);
         if post && t.hardware_output.is_none() {
             if let Some(bus) = t.output_bus {
                 pending.push(bus);
@@ -256,13 +312,7 @@ pub fn master_path(p: &Project, source: &Track) -> bool {
             }
         }
         for (ret, level, pre) in t.routing().3 {
-            if ret != 0
-                && (pre || post)
-                && (level > 0.
-                    || t.send_automation
-                        .iter()
-                        .any(|a| a.return_id == ret && a.lane.is_active()))
-            {
+            if ret != 0 && (pre || post) && send_may_open(t, ret, level, during) {
                 pending.push(ret);
             }
         }

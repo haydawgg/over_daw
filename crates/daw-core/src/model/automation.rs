@@ -118,9 +118,15 @@ impl AutomationLane {
             {
                 continue;
             }
-            let mut stack = vec![(tick, self.points[i].tick, 0)];
-            while let Some((a, b, depth)) = stack.pop() {
-                if b - a <= 1 || depth >= 10 {
+            // A fixed recursion depth leaves very long, steep ramps with
+            // sizable errors near a cut even when most of the tail needs
+            // little refinement. Stop at actual tick resolution instead;
+            // bound generated points per cut to keep even extreme spans safe.
+            const MAX_REFINEMENTS_PER_CUT: usize = 4096;
+            let mut refinements = 0;
+            let mut stack = vec![(tick, self.points[i].tick)];
+            while let Some((a, b)) = stack.pop() {
+                if b - a <= 1 || refinements >= MAX_REFINEMENTS_PER_CUT {
                     continue;
                 }
                 let mid = a + (b - a) / 2;
@@ -131,7 +137,8 @@ impl AutomationLane {
                     > 1e-5 * (vb - va).abs().max(1.)
                 {
                     cuts.push(mid);
-                    stack.extend([(a, mid, depth + 1), (mid, b, depth + 1)]);
+                    refinements += 1;
+                    stack.extend([(a, mid), (mid, b)]);
                 }
             }
         }

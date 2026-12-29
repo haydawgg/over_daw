@@ -669,3 +669,40 @@ fn a_fast_neighbor_only_chokes_a_hat_if_the_rack_really_groups_both_pads() {
     let hats = c.iter().find(|c| c["code"] == "short_hat_choke").unwrap();
     assert_eq!(hats["range_ticks"], json!([1920, 1938]));
 }
+
+#[test]
+fn beat_report_tracks_routed_group_mute_and_solo_not_only_child_mute() {
+    let mut h = empty();
+    let main = h.project.add_track("Active melodic").unwrap();
+    let group = h.project.add_group_track("Parked").unwrap();
+    let scratch = h.project.add_track("Audition draft").unwrap();
+    assert!(h.project.set_output_bus(scratch, Some(group)));
+    let clip = h.project.add_clip(scratch, "Rejected", 0, 3840).unwrap();
+    h.project.add_note(scratch, clip, 20, 90, 0, 480).unwrap();
+    let clip = h.project.add_clip(main, "Selected", 0, 3840).unwrap();
+    h.project.add_note(main, clip, 64, 80, 0, 480).unwrap();
+    h.project.track_mut(group).unwrap().muted = true;
+    let masked = run(&mut h, "beat_report", json!({}));
+    assert_eq!(masked["parts"].as_array().unwrap().len(), 1, "{masked}");
+    assert!(!codes(&masked, "warn").contains("inaudible_low_notes"));
+    // A route change without touching the children's notes changes what
+    // the report sees. Preview check must not reuse the muted report.
+    let staged = run(
+        &mut h,
+        "batch",
+        json!({"dry_run":true,"actions":[
+            {"tool":"set_track_mix","args":{"track":scratch,"output_bus":null}}
+        ]}),
+    );
+    assert!(
+        staged["beat_check"]["introduced_codes"]
+            .to_string()
+            .contains("inaudible_low_notes"),
+        "{staged}"
+    );
+    h.project.track_mut(group).unwrap().muted = false;
+    h.project.track_mut(main).unwrap().solo = true;
+    let soloed = run(&mut h, "beat_report", json!({}));
+    assert_eq!(soloed["parts"].as_array().unwrap().len(), 1, "{soloed}");
+    assert!(!codes(&soloed, "warn").contains("inaudible_low_notes"));
+}

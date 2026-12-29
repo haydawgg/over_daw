@@ -39,6 +39,9 @@ use crate::plugins::{
 
 mod arrangement;
 pub use arrangement::master_path;
+pub(crate) use arrangement::{
+    fader_may_open_during, master_path_during, pre_fader_master_path_during,
+};
 mod beat_report;
 pub(crate) use beat_report::review::score_cues;
 pub(crate) use beat_report::{WARNING_CODES, for_bounce as beat_report_for_bounce};

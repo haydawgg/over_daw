@@ -383,7 +383,7 @@ fn bounce_with_stem_renderer(
     // tracks that reach it: not muted, not silenced by solo, routed to Master.
     let any_solo = project.tracks.iter().any(|t| t.solo && !t.is_return());
     let audible = |track: &daw_core::Track| {
-        crate::tools::master_path(project, track)
+        crate::tools::master_path_during(project, track, [start_tick, end_tick])
             && (!any_solo || daw_core::Track::solo_audible(track, &project.tracks))
     };
     let mut eligible: Vec<&daw_core::Track> = project
@@ -492,28 +492,15 @@ fn bounce_with_stem_renderer(
             let (peak_amp, rms_amp) = peak_and_rms(&stem_audio);
             let peak = stem_summary.peak_amplitude.max(peak_amp);
             let dry_silent = peak < SILENCE_PEAK_THRESHOLD;
-            let has_live_send_to_master = track.sends.iter().any(|s| {
-                s.level > 0.0
-                    && s.pre_fader
-                    && project
-                        .track(s.return_id)
-                        .is_some_and(|ret| crate::tools::master_path(project, ret))
-            }) || track.send_automation.iter().any(|lane| {
-                lane.lane.is_active()
-                    && track
-                        .sends
-                        .iter()
-                        .any(|s| s.return_id == lane.return_id && s.pre_fader)
-                    && project
-                        .track(lane.return_id)
-                        .is_some_and(|ret| crate::tools::master_path(project, ret))
-            });
             let wet_only = is_audible
                 && has_content_in_range
                 && dry_silent
-                && track.volume <= 0.0
-                && !track.volume_automation.is_active()
-                && has_live_send_to_master;
+                && !crate::tools::fader_may_open_during(project, track, [start_tick, end_tick])
+                && crate::tools::pre_fader_master_path_during(
+                    project,
+                    track,
+                    [start_tick, end_tick],
+                );
             track_reports.push(TrackAnalysisDto {
                 track_id: track.id,
                 name: track.name.clone(),
@@ -598,7 +585,7 @@ fn bounce_with_stem_renderer(
             ));
         } else if tr.wet_only {
             diagnostics.push(format!(
-                "Track {:?} (id {}) is wet-only (volume 0 with active pre-fader send to a return); its isolated dry stem is silent.",
+                "Track {:?} (id {}) has a possible wet-only path (effective fader closed with active pre-fader send to a return); its isolated dry stem is silent.",
                 tr.name, tr.track_id
             ));
         }
@@ -1547,6 +1534,66 @@ mod tests {
         );
         assert!(render(1., "invalid.wav").unwrap_err().contains("ceiling"));
         assert!(!dir.path().join("invalid.wav").exists());
+    }
+
+    #[test]
+    fn automated_dry_and_send_levels_do_not_mislabel_wet_only_stems() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut project = short_loop();
+        let wet = project.add_track("Automated reflection").unwrap();
+        let clip = project.add_clip(wet, "Wet note", 0, 480).unwrap();
+        project.add_note(wet, clip, 64, 95, 120, 240).unwrap();
+        let ret = project.add_return_track("Room").unwrap();
+        let zero = daw_core::AutomationLane {
+            enabled: true,
+            points: vec![
+                daw_core::AutomationPoint {
+                    tick: 0,
+                    value: 0.0,
+                    curve: 0.0,
+                },
+                daw_core::AutomationPoint {
+                    tick: 480,
+                    value: 0.0,
+                    curve: 0.0,
+                },
+            ],
+        };
+        project.track_mut(wet).unwrap().volume = 0.0;
+        project.track_mut(wet).unwrap().volume_automation = zero.clone();
+        assert!(project.set_send_level_and_tap(wet, ret, 0.8, Some(true)));
+        let render = |p: &Project, file: &str| {
+            let path = dir.path().join(file);
+            let args = json!({"output_path":path,"range":"loop","tail_secs":0.0,"format":"pcm16"});
+            let report = bounce_and_analyze_project(p, None, args.as_object().unwrap()).unwrap();
+            let bell = report["tracks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["track_id"] == wet)
+                .unwrap()
+                .clone();
+            (bell, fs::read(path).unwrap())
+        };
+        let (reflected, mix) = render(&project, "wet.wav");
+        assert_eq!(reflected["wet_only"], true, "{reflected}");
+        assert_eq!(reflected["silent_warning"], false, "{reflected}");
+        project.track_mut(wet).unwrap().volume_automation.enabled = false;
+        project
+            .track_mut(wet)
+            .unwrap()
+            .send_automation
+            .push(daw_core::SendLane {
+                return_id: ret,
+                lane: zero,
+            });
+        let (closed, closed_mix) = render(&project, "closed.wav");
+        assert_eq!(closed["wet_only"], false, "{closed}");
+        assert_eq!(closed["audible_in_mix"], false, "{closed}");
+        project.track_mut(wet).unwrap().muted = true;
+        let (_, muted_mix) = render(&project, "muted.wav");
+        assert_eq!(closed_mix, muted_mix);
+        assert_ne!(mix, muted_mix);
     }
 
     #[test]

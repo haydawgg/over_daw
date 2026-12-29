@@ -429,6 +429,11 @@ fn limit_bars(f: &mut Value) {
     }
 }
 
+fn report_track_audible(p: &Project, t: &Track, grid: &Grid, solo: bool) -> bool {
+    crate::tools::master_path_during(p, t, [grid.begin(), grid.end()])
+        && (!solo || Track::solo_audible(t, &p.tracks))
+}
+
 // Apply display limits only after counting and comparing findings.
 pub(super) fn full_report(p: &Project, a: &Map<String, Value>) -> Result<Value, String> {
     let only = a
@@ -440,9 +445,14 @@ pub(super) fn full_report(p: &Project, a: &Map<String, Value>) -> Result<Value, 
     let mut budget = EventBudget::default();
     let mut parts = Vec::new();
     if grid.count() > 0 {
+        let solo = p.tracks.iter().any(|t| t.solo && !t.is_return());
         for t in &p.tracks {
             if t.muted {
                 skipped.push(json!({"track_id":t.id,"track":t.name,"reason":"muted"}));
+                continue;
+            }
+            if !report_track_audible(p, t, &grid, solo) {
+                skipped.push(json!({"track_id":t.id,"track":t.name,"reason":"no audible Master route or solo masks track in this window"}));
                 continue;
             }
             parts.extend(
@@ -584,7 +594,7 @@ pub(super) fn full_report(p: &Project, a: &Map<String, Value>) -> Result<Value, 
         "skipped":skipped,
         "partial":partial,
         "events_truncated":budget.truncated,
-        "basis":"Unmuted MIDI, drum patterns and audio clip placement. No audio is decoded and plug-in sound is unknown. Thresholds are genre-neutral heuristics: fix warnings or say why they stay. See overdaw://guide/beats.",
+        "basis":"MIDI, drum patterns and audio clip placement with a possible audible Master path in this window. No audio is decoded and plug-in sound is unknown. Thresholds are genre-neutral heuristics: fix warnings or say why they stay. See overdaw://guide/beats.",
     }))
 }
 
@@ -1078,9 +1088,37 @@ fn lint_missing_parts(r: &mut Report, parts: &[Part]) {
     }
 }
 
+fn audible_routes_changed(before: &Project, after: &Project) -> bool {
+    if before.master_volume == after.master_volume
+        && before.master_volume_automation == after.master_volume_automation
+        && before.tracks.iter().zip(&after.tracks).all(|(a, b)| {
+            a.solo == b.solo
+                && a.routing() == b.routing()
+                && a.vca == b.vca
+                && a.volume == b.volume
+                && a.volume_automation == b.volume_automation
+                && a.send_automation == b.send_automation
+        })
+    {
+        return false;
+    }
+    let mask = |p: &Project| {
+        let Ok((grid, _)) = window(p, &Map::new()) else {
+            return Vec::new();
+        };
+        let solo = p.tracks.iter().any(|t| t.solo && !t.is_return());
+        p.tracks
+            .iter()
+            .map(|t| report_track_audible(p, t, &grid, solo))
+            .collect::<Vec<_>>()
+    };
+    mask(before) != mask(after)
+}
+
 /// Everything `beat_report` reads: the music (see [`music_changed`]), section
-/// markers, and which effects sidechain from where. Volume, pan and plug-in
-/// settings are not among them.
+/// markers, audible routing, and which effects sidechain from where.
+/// Pure level/pan/plug-in tweaks that leave the audible set unchanged
+/// do not require a new score report.
 pub(super) fn beat_inputs_changed(before: &Project, after: &Project) -> bool {
     let sidechains = |t: &Track| {
         t.clap_effects
@@ -1098,8 +1136,8 @@ pub(super) fn beat_inputs_changed(before: &Project, after: &Project) -> bool {
             .any(|(a, b)| sidechains(a) != sidechains(b))
 }
 
-/// The music itself: bar layout, and each track's name, clips, mute and
-/// freeze state and instrument.
+/// The music itself: bar layout, each track's name, clips, mute/freeze
+/// state and instrument, and which parts can reach the Master.
 pub(super) fn music_changed(before: &Project, after: &Project) -> bool {
     before.tracks.len() != after.tracks.len()
         || before.transport.time_signature != after.transport.time_signature
@@ -1132,6 +1170,7 @@ pub(super) fn music_changed(before: &Project, after: &Project) -> bool {
                 || a.clap_instrument.as_ref().map(|c| &c.plugin_id)
                     != b.clap_instrument.as_ref().map(|c| &c.plugin_id)
         })
+        || audible_routes_changed(before, after)
 }
 
 /// Compact before/after lint delta for a staged preview, so a model sees what
@@ -1228,7 +1267,7 @@ pub(super) struct DrumOnsets {
     pub hits: Vec<(&'static str, usize, u64)>,
 }
 
-/// Drum onsets of unmuted drum parts across the whole song.
+/// Drum onsets of potentially audible drum parts across the whole song.
 pub(super) fn drum_onsets(p: &Project) -> DrumOnsets {
     let (grid, _) = window(p, &Map::new()).unwrap_or((
         Grid {
@@ -1239,7 +1278,12 @@ pub(super) fn drum_onsets(p: &Project) -> DrumOnsets {
     ));
     let mut budget = EventBudget::default();
     let mut hits = Vec::new();
-    for t in p.tracks.iter().filter(|t| !t.muted && !t.is_frozen()) {
+    let solo = p.tracks.iter().any(|t| t.solo && !t.is_return());
+    for t in p
+        .tracks
+        .iter()
+        .filter(|t| !t.is_frozen() && report_track_audible(p, t, &grid, solo))
+    {
         for part in collect(t, &grid, &mut budget) {
             if part.role != Role::Drums {
                 continue;
@@ -1260,7 +1304,7 @@ pub(super) fn drum_onsets(p: &Project) -> DrumOnsets {
     }
 }
 
-/// One unmuted part of the song, for arrangement and melody checks.
+/// One potentially audible part of the song, for arrangement and melody checks.
 pub(super) struct PartShape {
     pub name: String,
     /// "drums", "bass" or "melodic".
@@ -1279,14 +1323,19 @@ pub(super) struct PartShape {
     pub bar_low: Vec<Option<u8>>,
 }
 
-/// Every unmuted, unfrozen part across the whole song.
+/// Every potentially audible, unfrozen part across the whole song.
 pub(super) fn song_shape(p: &Project) -> Vec<PartShape> {
     let Ok((grid, _)) = window(p, &Map::new()) else {
         return Vec::new();
     };
     let mut budget = EventBudget::default();
     let mut shapes = Vec::new();
-    for t in p.tracks.iter().filter(|t| !t.muted && !t.is_frozen()) {
+    let solo = p.tracks.iter().any(|t| t.solo && !t.is_return());
+    for t in p
+        .tracks
+        .iter()
+        .filter(|t| !t.is_frozen() && report_track_audible(p, t, &grid, solo))
+    {
         for part in collect(t, &grid, &mut budget) {
             if part.bars.iter().all(|&b| b == 0) {
                 continue;
