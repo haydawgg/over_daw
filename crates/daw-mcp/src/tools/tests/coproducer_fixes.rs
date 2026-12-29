@@ -680,3 +680,163 @@ fn harmony_automation_respects_window_boundaries_send_taps_and_external_midi() {
         "external MIDI bypasses audio fader"
     );
 }
+
+fn level_points(points: &[(u64, f32)]) -> daw_core::AutomationLane {
+    let mut lane = daw_core::AutomationLane {
+        enabled: true,
+        ..Default::default()
+    };
+    for &(tick, value) in points {
+        lane.insert_point(tick, value);
+    }
+    lane
+}
+
+fn time_local_harmony_fixture(routed: bool) -> (TestHost, u64, u64) {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    let bed = h.project.add_track("Bed").unwrap();
+    let draft = h.project.add_track("Draft and return").unwrap();
+    let dest = h.project.add_track("Response").unwrap();
+    let c = h.project.add_clip(bed, "Progression", 0, 15360).unwrap();
+    for (i, pitches) in [[50, 53, 57], [46, 50, 53], [43, 46, 50], [45, 48, 52]]
+        .into_iter()
+        .enumerate()
+    {
+        for pitch in pitches {
+            h.project
+                .add_note(bed, c, pitch, 90, i as u64 * 3840 + 120, 2800)
+                .unwrap();
+        }
+    }
+    let c = h.project.add_clip(draft, "Draft", 0, 11520).unwrap();
+    for i in 0..3 {
+        for pitch in [66, 70, 73, 78, 82, 85, 90, 94, 97] {
+            h.project
+                .add_note(draft, c, pitch, 80, i * 3840 + 60, 2600)
+                .unwrap();
+        }
+    }
+    let audible = h.project.add_clip(draft, "Return", 11520, 3840).unwrap();
+    h.project
+        .add_note(draft, audible, 69, 90, 360, 900)
+        .unwrap();
+    if routed {
+        let bus = h.project.add_group_track("Draft bus").unwrap();
+        assert!(h.project.set_output_bus(draft, Some(bus)));
+        h.project.track_mut(bus).unwrap().volume_automation =
+            level_points(&[(0, 0.), (7260, 0.), (7500, 0.6)]);
+        h.project.track_mut(draft).unwrap().volume_automation =
+            level_points(&[(0, 0.5), (6840, 0.5), (7140, 0.), (11040, 0.), (11280, 0.5)]);
+    } else {
+        h.project.track_mut(draft).unwrap().volume_automation =
+            level_points(&[(0, 0.), (11040, 0.), (11280, 0.5)]);
+    }
+    (h, draft, dest)
+}
+
+fn assert_time_local_harmony_matches_control(routed: bool) {
+    let (mut h, draft, dest) = time_local_harmony_fixture(routed);
+    let read = json!({"bars":4});
+    let sketch = json!({"track":dest,"bars":4,"density":4,"role":"counter_melody","seed":41});
+    let a = call(&mut h, "analyze_harmony", read.clone());
+    let s = call(&mut h, "suggest_phrase_contour", sketch.clone());
+    h.project.track_mut(draft).unwrap().clips[0].muted = true;
+    let b = call(&mut h, "analyze_harmony", read);
+    let control = call(&mut h, "suggest_phrase_contour", sketch);
+    assert_eq!(a["key_estimate"], b["key_estimate"]);
+    assert_eq!(a["segments"], b["segments"]);
+    assert_eq!(s["candidates"], control["candidates"]);
+    assert!(
+        a["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|s| s["notes"].as_array().unwrap())
+            .any(|n| n["track"] == draft)
+    );
+    assert_eq!(a["partial"], false);
+}
+
+#[test]
+fn harmony_and_phrase_sketch_exclude_draft_notes_behind_a_locally_closed_fader() {
+    assert_time_local_harmony_matches_control(false);
+}
+
+#[test]
+fn harmony_and_phrase_sketch_require_source_and_bus_routes_to_coincide() {
+    assert_time_local_harmony_matches_control(true);
+}
+
+#[test]
+fn harmony_clips_sustained_evidence_to_route_windows_but_preserves_pre_fader_and_midi() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    let t = h.project.add_track("Held chord").unwrap();
+    let ret = h.project.add_return_track("Pre send").unwrap();
+    let c = h.project.add_clip(t, "Chord", 0, 3840).unwrap();
+    for pitch in [60, 64, 67] {
+        h.project.add_note(t, c, pitch, 90, 0, 3840).unwrap();
+    }
+    h.project.track_mut(t).unwrap().volume_automation =
+        level_points(&[(0, 0.), (960, 0.), (1440, 0.5), (1920, 0.5), (2400, 0.)]);
+    let spans = |h: &mut TestHost| {
+        call(h, "analyze_harmony", json!({}))["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                (
+                    s["start_tick"].as_u64().unwrap(),
+                    s["end_tick"].as_u64().unwrap(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(spans(&mut h), [(961, 2400)]);
+    assert!(h.project.set_send_level_and_tap(t, ret, 0.5, Some(true)));
+    h.project
+        .track_mut(t)
+        .unwrap()
+        .send_automation
+        .push(daw_core::SendLane {
+            return_id: ret,
+            lane: level_points(&[(0, 0.), (240, 0.), (480, 0.5), (720, 0.)]),
+        });
+    assert_eq!(spans(&mut h), [(241, 720), (961, 2400)]);
+    h.project.master_volume_automation =
+        level_points(&[(0, 0.), (600, 0.), (900, 0.75), (1800, 0.75), (2000, 0.)]);
+    assert_eq!(spans(&mut h), [(601, 720), (961, 2000)]);
+    h.project.track_mut(t).unwrap().midi_output_port = Some("External instrument".into());
+    assert_eq!(spans(&mut h), [(0, 3840)]);
+}
+
+#[test]
+fn harmony_limits_dense_route_sweeps_and_requires_explicit_key_for_sketches() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    let t = h.project.add_track("Rapid fader cuts").unwrap();
+    let dst = h.project.add_track("Response").unwrap();
+    let c = h.project.add_clip(t, "Chord", 0, 3840).unwrap();
+    for pitch in [60, 64, 67] {
+        h.project.add_note(t, c, pitch, 90, 0, 3840).unwrap();
+    }
+    let points = (0..600)
+        .map(|i| (i * 4, if i % 2 == 0 { 0. } else { 0.8 }))
+        .collect::<Vec<_>>();
+    h.project.track_mut(t).unwrap().volume_automation = level_points(&points);
+    let report = call(&mut h, "analyze_harmony", json!({}));
+    assert_eq!(report["partial"], true);
+    assert_eq!(report["segments"][0]["chord"], "C major");
+    let err = call_tool_with_discovery(&mut h, "suggest_phrase_contour", &json!({"track":dst}))
+        .unwrap_err();
+    assert!(err.contains("work-limited"), "{err}");
+    assert!(
+        call(
+            &mut h,
+            "suggest_phrase_contour",
+            json!({"track":dst,"key":"C","mode":"major"})
+        )["candidates"]
+            .is_array()
+    );
+}

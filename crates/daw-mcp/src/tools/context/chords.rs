@@ -1,7 +1,7 @@
 //! Half-open sounding intervals. Chord labels describe pitch sets, never correctness.
 use super::*;
 use crate::tools::arrangement::{level_may_open, send_may_open};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 const SHAPES: &[(&str, &[u8])] = &[
     ("major", &[0, 4, 7]),
@@ -103,25 +103,32 @@ fn segment(notes: &[&Note], notes_total: usize, weight: &[f64; 12], from: u64, t
         "notes":evidence,"notes_total":notes_total})
 }
 
-/// Find tracks with a possible path to a destination within this musical
-/// window. Walk backwards so shared group/return paths are visited once,
-/// even with many parallel sends. This is conservative route evidence, not
-/// sample or note-local playback analysis.
-fn audible_tracks(p: &Project, during: [u64; 2]) -> HashSet<u64> {
+/// Apply the static mute/VCA-mute/solo gates once, regardless of how many
+/// automation intervals the musical evidence has to inspect.
+fn eligible_tracks(p: &Project) -> Vec<&Track> {
     let any_solo = p.tracks.iter().any(|t| t.solo && !t.is_return());
+    p.tracks
+        .iter()
+        .filter_map(|t| {
+            let vca = t.vca.and_then(|id| p.track(id)).filter(|bus| bus.is_vca());
+            (!t.muted
+                && !t.is_vca()
+                && !vca.is_some_and(|v| v.muted)
+                && (!any_solo || t.is_return() || Track::solo_audible(t, &p.tracks)))
+            .then_some(&**t)
+        })
+        .collect()
+}
+
+/// Find tracks with a possible path to a destination within one interval.
+/// Walk backwards so shared group/return paths are visited once. The result
+/// is MIDI-gate route evidence, not sample or plug-in playback analysis.
+fn audible_tracks(p: &Project, eligible: &[&Track], during: [u64; 2]) -> HashSet<u64> {
     let mut sources = HashMap::<u64, Vec<u64>>::new();
     let mut sinks = Vec::new();
     let mut external_midi = Vec::new();
     let master_open = level_may_open(&p.master_volume_automation, p.master_volume, Some(during));
-    for t in &p.tracks {
-        let vca = t.vca.and_then(|id| p.track(id)).filter(|bus| bus.is_vca());
-        if t.muted
-            || t.is_vca()
-            || vca.is_some_and(|v| v.muted)
-            || (!t.is_return() && any_solo && !Track::solo_audible(t, &p.tracks))
-        {
-            continue;
-        }
+    for &t in eligible {
         // Hardware MIDI uses mute/VCA-mute/solo gates, not the audio fader.
         if t.midi_output_port.is_some() {
             external_midi.push(t.id);
@@ -152,6 +159,70 @@ fn audible_tracks(p: &Project, during: [u64; 2]) -> HashSet<u64> {
     audible
 }
 
+type RouteSpans = HashMap<u64, Vec<(u64, u64)>>;
+
+/// Partition only at positive/zero gain transitions: nonzero gain changes
+/// do not change whether there is a potential route. A monotonic ramp from
+/// zero first admits a positive integer tick after its zero endpoint; a
+/// ramp to zero closes at its zero endpoint. Held zero spans stay closed.
+/// Evaluate every gain gate in the same interval (including VCA, return,
+/// send and master), rather than connecting individually open disjoint times.
+fn route_spans(p: &Project, start: u64, end: u64) -> (RouteSpans, bool) {
+    const MAX_ROUTE_CUTS: usize = 256;
+    const MAX_ROUTE_WORK: usize = 2_000_000;
+    let eligible = eligible_tracks(p);
+    let mut cuts = BTreeSet::from([start, end]);
+    let mut point_count = 0usize;
+    let lanes = std::iter::once(&p.master_volume_automation).chain(p.tracks.iter().flat_map(|t| {
+        std::iter::once(&t.volume_automation).chain(t.send_automation.iter().map(|send| &send.lane))
+    }));
+    for lane in lanes.filter(|lane| lane.is_active()) {
+        point_count = point_count.saturating_add(lane.points.len());
+        for pair in lane.points.windows(2) {
+            let [a, b] = pair else { unreachable!() };
+            let cut = match (a.value > 0., b.value > 0.) {
+                (false, true) => a.tick.saturating_add(1),
+                (true, false) => b.tick,
+                _ => continue,
+            };
+            if start < cut && cut < end {
+                cuts.insert(cut);
+                if cuts.len() > MAX_ROUTE_CUTS {
+                    break;
+                }
+            }
+        }
+        if cuts.len() > MAX_ROUTE_CUTS {
+            break;
+        }
+    }
+    // Avoid multiplying a very dense arrangement's graph/automation scan by
+    // hundreds of intervals. Preserve conservative window evidence and mark
+    // it partial; automatic phrases already refuse partial key estimates.
+    let graph_work = point_count.saturating_add(p.tracks.len().saturating_mul(p.tracks.len()));
+    let count = cuts.len() - 1;
+    let partial = count > 1
+        && (cuts.len() > MAX_ROUTE_CUTS || graph_work.saturating_mul(count) > MAX_ROUTE_WORK);
+    let cuts: Vec<_> = if partial {
+        vec![start, end]
+    } else {
+        cuts.into_iter().collect()
+    };
+    let mut routes = RouteSpans::new();
+    for pair in cuts.windows(2) {
+        let (from, to) = (pair[0], pair[1]);
+        for id in audible_tracks(p, &eligible, [from, to - 1]) {
+            let spans = routes.entry(id).or_default();
+            if let Some(last) = spans.last_mut().filter(|last| last.1 == from) {
+                last.1 = to;
+            } else {
+                spans.push((from, to));
+            }
+        }
+    }
+    (routes, partial)
+}
+
 pub(in crate::tools) fn harmony(p: &Project, a: &Map<String, Value>) -> Result<Value, String> {
     let tid = a
         .get("track")
@@ -168,16 +239,18 @@ pub(in crate::tools) fn harmony(p: &Project, a: &Map<String, Value>) -> Result<V
         return Err("end must fall inside the requested bar window after start".into());
     }
     let mut notes = Vec::new();
-    let mut partial = false;
     let mut remaining = 50_000_u64;
-    // The musical selection is half-open; the next section's first tick
-    // is not evidence for notes in this range.
-    let audible = audible_tracks(p, [start, end - 1]);
+    // A note's written gate contributes evidence only where its route may
+    // open. Tails, fractional ticks and rendered loudness are not inferred.
+    let (routes, mut partial) = route_spans(p, start, end);
     'tracks: for t in p
         .tracks
         .iter()
-        .filter(|t| !t.is_frozen() && tid.is_none_or(|id| id == t.id) && audible.contains(&t.id))
+        .filter(|t| !t.is_frozen() && tid.is_none_or(|id| id == t.id))
     {
+        let Some(spans) = routes.get(&t.id) else {
+            continue;
+        };
         let rack = beat_report::rack_pitches(t);
         let drums = crate::plugins::is_drum_track(t);
         for c in t.clips.iter().filter(|c| {
@@ -224,15 +297,27 @@ pub(in crate::tools) fn harmony(p: &Project, a: &Map<String, Value>) -> Result<V
                 } else {
                     n.pitch
                 };
-                notes.push(Note {
-                    track: t.id,
-                    clip: c.id,
-                    id: n.id,
-                    pitch,
-                    start: c.start_tick.saturating_add(x).max(start),
-                    end: c.start_tick.saturating_add(y).min(end),
-                    passing: false,
-                });
+                let from = c.start_tick.saturating_add(x).max(start);
+                let to = c.start_tick.saturating_add(y).min(end);
+                let i = spans.partition_point(|&(_, end)| end <= from);
+                for &(a, b) in spans[i..].iter().take_while(|&&(a, _)| a < to) {
+                    if notes.len() >= 50_000 {
+                        partial = true;
+                        break 'tracks;
+                    }
+                    let (from, to) = (from.max(a), to.min(b));
+                    if from < to {
+                        notes.push(Note {
+                            track: t.id,
+                            clip: c.id,
+                            id: n.id,
+                            pitch,
+                            start: from,
+                            end: to,
+                            passing: false,
+                        });
+                    }
+                }
             }
             let line = &mut notes[first..];
             line.sort_by_key(|n| n.start);
@@ -314,6 +399,6 @@ pub(in crate::tools) fn harmony(p: &Project, a: &Map<String, Value>) -> Result<V
     Ok(
         json!({"key_estimate":estimate(&weights,false),"bars":bars.iter().map(|(bar,w)|json!({"bar":bar,"triad":estimate(w,true)})).collect::<Vec<_>>(),
     "segments":segments,"partial":partial,"start_tick":start,"end_tick":end,
-    "basis":"MIDI gates and named rack pitches. Mute, solo and possible audio/MIDI routes in this window, including active fader, VCA, send and master gain automation. A route that may open is not evidence of its exact note-local gain; hardware availability is not measured. No rendered audio, plug-in parameter, pedal or tuning analysis. Inversion 0 means root, null means unknown or non-chord bass. Tension and passing motion are possibilities, not errors."}),
+    "basis":"MIDI gates and named rack pitches. Mute, solo and possible audio/MIDI routes in this window, including active fader, VCA, send and master gain automation during written note gates. Possible gain routes describe integer-tick intervals, not loudness or exact audibility; partial results can fall back to whole-window routes. Hardware availability, effect and instrument tails, rendered audio, plug-in parameters, pedal and tuning are not measured. Inversion 0 means root, null means unknown or non-chord bass. Tension and passing motion are possibilities, not errors."}),
     )
 }
