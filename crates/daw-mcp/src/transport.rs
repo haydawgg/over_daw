@@ -182,7 +182,7 @@ impl Drop for LiveHttpServer {
         // Wake the blocked accept so the loop sees `stop`. If the wake-up
         // cannot connect, leave the thread to exit at its next connection
         // rather than hang the caller.
-        let woke = TcpStream::connect_timeout(&self.addr, Duration::from_secs(1)).is_ok();
+        let woke = connect_loopback(self.addr, Duration::from_secs(1)).is_ok();
         if let Some(join) = self.join.take()
             && woke
         {
@@ -917,6 +917,37 @@ fn tool_or_rpc_error(id: Value, method: &str, msg: impl Into<String>) -> JsonRpc
     }
 }
 
+/// Connects to a loopback server, retrying while the system has no free local
+/// port to connect from. Windows can pick one that a connection closed a moment
+/// ago still holds, and refuses it at once ("Only one usage of each socket
+/// address"); macOS and Linux report an unavailable address. Nothing has been
+/// sent at that point, so trying again is safe.
+fn connect_loopback(addr: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    retry_local_port(timeout, |left| TcpStream::connect_timeout(&addr, left))
+}
+
+fn retry_local_port<T>(
+    timeout: Duration,
+    mut connect: impl FnMut(Duration) -> io::Result<T>,
+) -> io::Result<T> {
+    const PAUSE: Duration = Duration::from_millis(5);
+    let deadline = Instant::now() + timeout;
+    let mut left = timeout;
+    loop {
+        let result = connect(left);
+        let port_taken = matches!(&result, Err(e) if matches!(
+            e.kind(),
+            io::ErrorKind::AddrInUse | io::ErrorKind::AddrNotAvailable
+        ));
+        left = deadline.saturating_duration_since(Instant::now());
+        if !port_taken || left <= PAUSE {
+            return result;
+        }
+        thread::sleep(PAUSE);
+        left -= PAUSE;
+    }
+}
+
 struct PostFailure {
     error: io::Error,
     /// Whether the TCP connection was established, so bytes may have reached the server.
@@ -935,7 +966,7 @@ fn post_mcp_http_staged(
 ) -> Result<(u16, Vec<u8>), PostFailure> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let mut stream =
-        TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|error| PostFailure {
+        connect_loopback(addr, Duration::from_secs(2)).map_err(|error| PostFailure {
             error,
             connected: false,
         })?;
@@ -962,20 +993,53 @@ fn post_mcp_http_body(
     stream.write_all(body)?;
     stream.flush()?;
 
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw)?;
-    let sep = raw
-        .windows(4)
-        .position(|w| w == b"\r\n\r\n")
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP response"))?;
-    let header_str = String::from_utf8_lossy(&raw[..sep]);
-    let status = header_str
-        .lines()
-        .next()
-        .and_then(|line| line.split_whitespace().nth(1))
+    read_http_response(BufReader::new(stream))
+}
+
+/// Reads one response and stops at its last byte. Waiting for the connection to
+/// close instead can lose a finished reply: Windows sometimes ends a loopback
+/// connection with a reset, which would report an applied edit as a failure.
+fn read_http_response(mut reader: impl BufRead) -> io::Result<(u16, Vec<u8>)> {
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let status = line
+        .split_whitespace()
+        .nth(1)
         .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing HTTP status code"))?;
-    Ok((status, raw[sep + 4..].to_vec()))
+        .ok_or_else(|| invalid("missing HTTP status code"))?;
+    let mut length = None;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return Err(invalid("malformed HTTP response"));
+        }
+        let header = line.trim_end();
+        if header.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':')
+            && name.eq_ignore_ascii_case("content-length")
+        {
+            let value = value.trim().parse::<u64>();
+            length = Some(value.map_err(|_| invalid("invalid Content-Length"))?);
+        }
+    }
+    let mut body = Vec::new();
+    match length {
+        Some(length) => {
+            if reader.take(length).read_to_end(&mut body)? as u64 != length {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "HTTP response ended early",
+                ));
+            }
+        }
+        None => {
+            reader.read_to_end(&mut body)?;
+        }
+    }
+    Ok((status, body))
 }
 
 #[cfg(test)]
@@ -1251,6 +1315,75 @@ mod tests {
         }
         drop(first);
         assert!(read_discovery_file(&path).is_err());
+    }
+
+    /// Yields its bytes, then fails as a connection the other side reset.
+    struct ResetAfter(&'static [u8]);
+
+    impl Read for ResetAfter {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            if self.0.is_empty() {
+                return Err(io::ErrorKind::ConnectionReset.into());
+            }
+            // Short reads, as a socket may give.
+            let n = self.0.len().min(out.len()).min(7);
+            out[..n].copy_from_slice(&self.0[..n]);
+            self.0 = &self.0[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn a_finished_reply_survives_a_connection_reset() {
+        let read = |bytes| read_http_response(BufReader::new(ResetAfter(bytes)));
+        let (status, body) =
+            read(b"HTTP/1.1 200 OK\r\ncontent-length: 11\r\n\r\n{\"ok\":true}").unwrap();
+        assert_eq!((status, body.as_slice()), (200, &b"{\"ok\":true}"[..]));
+        let (status, body) = read(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\n\r\n").unwrap();
+        assert_eq!((status, body.len()), (202, 0));
+        // A reply that really was cut off is still an error.
+        for cut in [
+            &b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\""[..],
+            b"HTTP/1.1 200 OK\r\nContent-",
+            b"HTTP/1.1 200 OK\r\n\r\n{}",
+        ] {
+            assert_eq!(
+                read(cut).unwrap_err().kind(),
+                io::ErrorKind::ConnectionReset
+            );
+        }
+        let ended = &b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{"[..];
+        assert_eq!(
+            read_http_response(ended).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn connecting_retries_only_when_the_local_port_is_taken() {
+        let attempts = |kind: io::ErrorKind, failures: u32, timeout| {
+            let mut calls = 0;
+            let result = retry_local_port(timeout, |_| {
+                calls += 1;
+                if calls <= failures {
+                    Err(io::Error::from(kind))
+                } else {
+                    Ok(())
+                }
+            });
+            (calls, result.map_err(|e| e.kind()))
+        };
+        let long = Duration::from_secs(60);
+        for kind in [io::ErrorKind::AddrInUse, io::ErrorKind::AddrNotAvailable] {
+            assert_eq!(attempts(kind, 3, long), (4, Ok(())));
+            // It gives up at the caller's time limit with the real error.
+            let (_, result) = attempts(kind, u32::MAX, Duration::from_millis(40));
+            assert_eq!(result, Err(kind));
+        }
+        // A closed app is still reported at once.
+        for kind in [io::ErrorKind::ConnectionRefused, io::ErrorKind::TimedOut] {
+            assert_eq!(attempts(kind, 3, long), (1, Err(kind)));
+        }
     }
 
     #[test]

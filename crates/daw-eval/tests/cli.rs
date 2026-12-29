@@ -246,6 +246,59 @@ fn serve_keeps_a_song_that_is_already_there() {
 }
 
 #[test]
+fn serve_reports_cannot_replace_the_starting_song_when_forking() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("Original.overdaw.json");
+    let variant = dir.path().join("Variation.overdaw.json");
+    let source_path = source.to_str().unwrap();
+    let variant_path = variant.to_str().unwrap();
+    let mut song = daw_core::Project::demo_4bar();
+    song.name = "Cedar After Rain".into();
+    song.save_to_file(&source).unwrap();
+    let original = std::fs::read(&source).unwrap();
+    for flag in ["--session", "--log"] {
+        let (ok, _, error) = eval(&[
+            "serve",
+            "--start",
+            source_path,
+            "--project",
+            variant_path,
+            flag,
+            source_path,
+        ]);
+        assert!(
+            !ok && error.contains(flag) && error.contains("--start"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&source).unwrap(), original);
+        assert!(
+            !variant.exists(),
+            "refusal must not leave a partial variation"
+        );
+    }
+    let summary = dir.path().join("session.json");
+    let log = dir.path().join("calls.jsonl");
+    let (ok, _, error) = eval(&[
+        "serve",
+        "--start",
+        source_path,
+        "--project",
+        variant_path,
+        "--session",
+        summary.to_str().unwrap(),
+        "--log",
+        log.to_str().unwrap(),
+    ]);
+    assert!(ok, "{error}");
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+    assert_eq!(
+        daw_core::Project::load_from_file(&variant).unwrap().name,
+        song.name
+    );
+    assert!(summary.is_file() && log.is_file());
+}
+
+#[test]
 fn cases_help_and_mistakes() {
     let (ok, list, _) = eval(&["cases"]);
     assert!(

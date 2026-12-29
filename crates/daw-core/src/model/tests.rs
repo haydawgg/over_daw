@@ -3480,6 +3480,96 @@ fn looped_trim_allocates_globally_unique_ids() {
 }
 
 #[test]
+fn partial_audio_take_matches_slicing_the_selected_pass() {
+    // A partial selection must play the same phrase as auditioning that take
+    // whole: neither pitch nor a warp pin on the discarded file can move it.
+    for (pitch, warped, same_file) in [
+        (0, false, false),
+        (12, false, false),
+        (-12, false, true),
+        (0, true, false),
+        (0, true, true),
+    ] {
+        let mut project = Project::demo_4bar();
+        project.transport.bpm = 120.0;
+        let track = project.tracks[0].id;
+        let id = project
+            .add_audio_clip(track, "Tines", "first.wav", 0, 3840)
+            .unwrap();
+        let clip = project.audio_clip_mut(track, id).unwrap();
+        clip.source_window_secs = Some(2.0);
+        clip.pitch_semitones = pitch;
+        clip.stretch_mode = StretchMode::Repitch;
+        if warped {
+            clip.warp_markers = vec![WarpMarker {
+                offset_ticks: 1920,
+                source_secs: 1.5,
+            }];
+        }
+        clip.takes = [
+            "first.wav",
+            if same_file { "first.wav" } else { "second.wav" },
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, file)| AudioTake {
+            name: format!("Pass {i}"),
+            file_path: (*file).into(),
+            offset_secs: i as f64 * 8.0,
+            recording_gaps: vec![],
+            recording_errors: 0,
+        })
+        .collect();
+        let (lo, hi) = (1920, 2880);
+        let mut reference = project.clone();
+        assert!(reference.set_audio_clip_take(track, id, 1));
+        let rhs = reference.split_audio_clip(track, id, lo).unwrap()[1];
+        reference.split_audio_clip(track, rhs, hi).unwrap();
+        assert!(project.comp_audio_take_range(track, id, 1, lo, hi));
+        let comp = project
+            .track(track)
+            .unwrap()
+            .audio_clips
+            .iter()
+            .find(|c| c.start_tick == lo)
+            .unwrap();
+        if warped && !same_file {
+            // The original pass is still on its own source cursor when muted,
+            // and the unselected alternate on the right hasn't inherited A's pin.
+            assert_eq!(comp.takes[0].offset_secs, 1.5);
+            let right = project
+                .track(track)
+                .unwrap()
+                .audio_clips
+                .iter()
+                .find(|c| c.start_tick == hi)
+                .unwrap();
+            assert_eq!(right.takes[1].offset_secs, 8.0 + 1.5);
+        }
+        let expected = reference.audio_clip(track, rhs).unwrap();
+        assert_eq!(
+            (comp.active_take, &comp.file_path),
+            (expected.active_take, &expected.file_path)
+        );
+        assert_eq!(
+            (
+                comp.offset_secs,
+                comp.source_window_secs,
+                comp.follow_tempo,
+                &comp.warp_markers
+            ),
+            (
+                expected.offset_secs,
+                expected.source_window_secs,
+                expected.follow_tempo,
+                &expected.warp_markers
+            ),
+            "pitch={pitch} warped={warped} same_file={same_file}"
+        );
+    }
+}
+
+#[test]
 fn comping_a_looped_take_keeps_warp_pins_aligned() {
     // Audit #21: the manual field copy did not shift pins with a
     // same-file take's offset.

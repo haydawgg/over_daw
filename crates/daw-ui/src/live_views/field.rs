@@ -20,6 +20,8 @@ pub(super) struct Source {
     pub(super) under_vca: Option<String>,
 }
 
+pub(super) const FIELD_HINT: &str = "Left–right: pan · height: level · click overlaps to cycle · drag or use arrows · Shift for fine steps";
+
 impl DawApp {
     pub(super) fn field_sources(&self) -> Vec<Source> {
         let tick = self.transport.playhead_tick;
@@ -180,7 +182,14 @@ impl DawApp {
         edits: &mut FrameEdits,
     ) {
         let source = self.field_source(sources);
-        let h = (height - 18.).max(140.);
+        // Leave the hint its real height: it wraps in a narrow plot.
+        let hint = ui.painter().layout(
+            FIELD_HINT.to_owned(),
+            FontId::proportional(12.),
+            MUTED,
+            ui.available_width(),
+        );
+        let h = (height - hint.size().y - ui.spacing().item_spacing.y).max(140.);
         let (outer, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), h), egui::Sense::click_and_drag());
         let painter = ui.painter_at(outer);
@@ -352,13 +361,7 @@ impl DawApp {
                 "Stereo field: arrow keys adjust selected source pan and level",
             )
         });
-        ui.label(
-            RichText::new(
-                "Left–right: pan · height: level · click overlaps to cycle · drag or use arrows · Shift for fine steps",
-            )
-            .size(12.0)
-            .color(MUTED),
-        );
+        ui.label(hint);
     }
 
     fn field_controls(

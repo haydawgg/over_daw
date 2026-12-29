@@ -233,10 +233,9 @@ pub trait Kernel: Send + Sized + 'static {
         false
     }
     /// Raw MIDI controller change from the host (0..=127). Delivered for
-    /// CC 64 on kernels that opt into [`Self::handles_sustain`], for the
-    /// standard performance CCs (1, 7, 10, 11) on every kernel, and as
-    /// CC 121 when the host resets all controllers / notes (so kernels
-    /// with internal pedal state, e.g. GmPlayer, can clear it).
+    /// channel controllers (0..=119), except CC 64 on kernels that rely
+    /// on the framework's sustain handling. Also receives CC 121 when
+    /// the host resets all controllers or notes.
     fn control_change(&mut self, _cc: u8, _value: u8) {}
     /// Patch selection for instruments with a MIDI program table.
     fn program_change(&mut self, _program: u8) {}
@@ -1248,10 +1247,10 @@ fn handle_event<K: Kernel>(
                         kernel.control_change(121, 0);
                         (0..128).for_each(|key| kernel.note_off_with_id(key, None));
                     }
-                    0xB0 if matches!(data1, 0 | 1 | 7 | 10 | 11 | 32) => {
-                        // Bank select and standard performance controllers
-                        // (mod, volume, pan, expression): forward to the kernel
-                        // instead of dropping them on the floor.
+                    0xB0 if data1 < 120 => {
+                        // Let the instrument interpret the complete controller
+                        // stream in order, including RPN selection and Data
+                        // Entry. Unsupported CCs are a no-op at the receiver.
                         kernel.control_change(data1, data2 & 0x7F);
                     }
                     _ => {}
@@ -1415,6 +1414,81 @@ mod tests {
             changed == reference,
             "the stale host patch overrode the MIDI program"
         );
+    }
+
+    #[test]
+    fn gm_rpn_pitch_bend_range_reaches_the_soundfont() {
+        use crate::gm_player::{GmPlayer, SOUNDFONT_MAGIC};
+        use clack_plugin::events::{Event, event_types::MidiEvent};
+
+        // The shared fixture uses a 150 Hz sine loop at key 60 (not the OS's
+        // installed GM bank). Compare the dry sound, the default wheel range,
+        // and the octave range requested by the same score via RPN 0.
+        let file = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../daw-engine/tests/fixtures/two-banks.sf2"
+        );
+        let mut extra = SOUNDFONT_MAGIC.to_vec();
+        extra.extend_from_slice(&(file.len() as u32).to_le_bytes());
+        extra.extend_from_slice(file.as_bytes());
+        let frequency = |range: Option<u8>, bent: bool| {
+            let mut gm = GmPlayer::new(48_000., 256);
+            gm.load_extra(&extra);
+            let shared = SharedParams::new(GmPlayer::INFO.params);
+            let mut params = [0.0; MAX_PARAMS];
+            let mut effective = params;
+            gm.sync_params(&params);
+            let mut damper = false;
+            let mut sustained = [None; 128];
+            let channels = range.into_iter().flat_map(|n| {
+                [
+                    [0xb0, 101, 0],
+                    [0xb0, 100, 0],
+                    [0xb0, 6, n],
+                    [0xb0, 101, 127],
+                    [0xb0, 100, 127],
+                ]
+            });
+            let mut prev = 0.0;
+            let mut crossings = 0;
+            assert_no_alloc::assert_no_alloc(|| {
+                for data in channels
+                    .chain(bent.then_some([0xe0, 127, 127]))
+                    .chain([[0x90, 60, 115]])
+                {
+                    handle_event(
+                        &mut gm,
+                        &shared,
+                        &mut params,
+                        &mut [0.0; MAX_PARAMS],
+                        &mut effective,
+                        &mut damper,
+                        &mut sustained,
+                        MidiEvent::new(0, 0, data).as_unknown(),
+                    );
+                }
+                for block in 0..104 {
+                    let mut left = [0.; 256];
+                    gm.render(&params, &mut left, &mut [0.; 256]);
+                    for sample in left {
+                        if block >= 8 && prev <= 0.0 && sample > 0.0 {
+                            crossings += 1;
+                        }
+                        prev = sample;
+                    }
+                }
+            });
+            crossings as f32 * 48_000.0 / (96.0 * 256.0)
+        };
+        let unbent = frequency(None, false);
+        let standard = frequency(None, true);
+        let octave = frequency(Some(12), true);
+        assert!((unbent - 150.).abs() < 3.0, "fixture: {unbent} Hz");
+        assert!(
+            (standard - 168.4).abs() < 3.0,
+            "default two semitones: {standard} Hz"
+        );
+        assert!((octave - 300.).abs() < 3.0, "RPN octave: {octave} Hz");
     }
 
     #[test]

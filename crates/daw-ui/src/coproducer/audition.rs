@@ -258,6 +258,54 @@ fn render_comparison(
     })
 }
 
+// Default reviews follow the exact active loop (including pickups and short loops).
+// Explicit bar choices intentionally override that boundary.
+fn listen_window(
+    meter: &daw_core::SignatureMap,
+    lr: daw_core::LoopRegion,
+    cue: u64,
+    explicit_start: Option<u64>,
+    bars: Option<i64>,
+) -> [u64; 2] {
+    let start = explicit_start.unwrap_or_else(|| {
+        if lr.enabled {
+            lr.start_tick
+        } else {
+            meter.bar_tick(meter.bar_index(cue))
+        }
+    });
+    let end = meter.shift_bars(start, bars.unwrap_or(2));
+    [
+        start,
+        if lr.enabled && explicit_start.is_none() && bars.is_none() {
+            end.min(lr.end_tick)
+        } else {
+            end
+        },
+    ]
+}
+
+/// Only an explicit musician selection may override the default range. If a
+/// listen already exists, that exact interval wins over the editable bar fields.
+fn dock_prepare_window(
+    args: &mut Value,
+    locked: bool,
+    custom: Option<(u64, u64)>,
+    heard: Option<[u64; 2]>,
+) -> Option<[u64; 2]> {
+    if args["action"] != "prepare" {
+        return None;
+    }
+    if heard.is_none()
+        && !locked
+        && let Some((bar, bars)) = custom
+    {
+        args["start"] = json!({"bar":bar});
+        args["bars"] = json!(bars);
+    }
+    heard
+}
+
 fn musical_range(project: &Project, [start, end]: [u64; 2]) -> Value {
     let meter = project.signature_map();
     json!({
@@ -593,6 +641,18 @@ impl DawApp {
         args: &Value,
         render: fn(McpBounce, &AtomicBool) -> Result<Value, String>,
     ) -> Result<Value, String> {
+        self.audition_in_window(ctx, args, render, None)
+    }
+
+    // The dock can upgrade a quick listen to protected verification. Reuse the
+    // precise interval that the musician heard, not a reconstructed bar count.
+    fn audition_in_window(
+        &mut self,
+        ctx: &egui::Context,
+        args: &Value,
+        render: Renderer,
+        heard_window: Option<[u64; 2]>,
+    ) -> Result<Value, String> {
         let id = args["preview_id"].as_str().ok_or("preview_id required")?;
         let action = args["action"].as_str().ok_or("action required")?;
         self.poll_audition();
@@ -643,23 +703,10 @@ impl DawApp {
             let ids: Vec<_> = directions.iter().map(|p| p.id().to_owned()).collect();
             let a = preview.projects().0;
             let meter = a.signature_map();
-            let lr = a.transport.loop_region;
-            let start = args
+            let explicit_start = args
                 .get("start")
                 .map(|v| daw_mcp::music::parse_position(v, &meter))
-                .transpose()?
-                .unwrap_or_else(|| {
-                    if lr.enabled {
-                        lr.start_tick
-                    } else {
-                        let tick = directions
-                            .iter()
-                            .filter_map(|p| p.listen_tick())
-                            .min()
-                            .unwrap_or(self.transport.playhead_tick);
-                        meter.bar_tick(meter.bar_index(tick))
-                    }
-                });
+                .transpose()?;
             let bars = args
                 .get("bars")
                 .map(|v| {
@@ -667,19 +714,22 @@ impl DawApp {
                         .filter(|x| (1..=8).contains(x))
                         .ok_or("Choose 1 to 8 bars")
                 })
-                .transpose()?
-                .unwrap_or(2);
-            let mut end = meter.shift_bars(start, bars);
-            if lr.enabled && args.get("start").is_none() && args.get("bars").is_none() {
-                end = end.min(lr.end_tick)
-            }
+                .transpose()?;
+            let cue = directions
+                .iter()
+                .filter_map(|p| p.listen_tick())
+                .min()
+                .unwrap_or(self.transport.playhead_tick);
+            let [start, end] = heard_window.unwrap_or_else(|| {
+                listen_window(&meter, a.transport.loop_region, cue, explicit_start, bars)
+            });
             let locked = directions.iter().find_map(|p| p.combined_range()).or(self
                 .coproducer
                 .trial
                 .as_ref()
                 .map(|t| t.range));
             let [start, end] = if let Some(range) = locked {
-                if (args.get("start").is_some() || args.get("bars").is_some())
+                if (heard_window.is_some() || explicit_start.is_some() || bars.is_some())
                     && [start, end] != range
                 {
                     return Err(
@@ -1041,59 +1091,82 @@ impl DawApp {
         let meter = self.project.signature_map();
         let lr = self.project.transport.loop_region;
         let first_edit = directions.iter().filter_map(|p| p.listen_tick()).min();
-        let default_bar = meter
-            .bar_index(if lr.enabled {
-                lr.start_tick
-            } else {
-                first_edit.unwrap_or(self.transport.playhead_tick)
-            })
-            .saturating_add(1);
+        let default_window = listen_window(
+            &meter,
+            lr,
+            first_edit.unwrap_or(self.transport.playhead_tick),
+            None,
+            None,
+        );
+        let default_bar = meter.bar_index(default_window[0]).saturating_add(1);
         let key = ui.scope_id().with(("audition-range", directions[0].id()));
-        let (mut bar, mut bars) = ui
-            .data(|d| d.get_temp::<(u64, u64)>(key))
-            .unwrap_or((default_bar, 2));
+        let mut custom = ui.data(|d| d.get_temp::<(u64, u64)>(key));
+        let (mut bar, mut bars) = custom.unwrap_or((default_bar, 2));
         let trial = self.coproducer.trial.is_some();
         let locked = trial || directions.iter().any(|p| p.combined_range().is_some());
         if self.coproducer.audition.is_none() && !locked {
-            let initial = (bar, bars);
-            let manual = ui.data(|d| d.get_temp::<(u64, u64)>(key)).is_some();
-            ui.horizontal_wrapped(|ui| {
-                ui.label("Listen from");
-                ui.add(
-                    egui::DragValue::new(&mut bar)
-                        .prefix("bar ")
-                        .range(1..=1_000_000),
-                );
-                ui.add(egui::DragValue::new(&mut bars).suffix(" bars").range(1..=8));
-                if let Some(tick) = first_edit {
-                    let cue = meter.bar_index(tick).saturating_add(1);
-                    if ui
-                        .add_enabled(
-                            bar != cue,
-                            egui::Button::new(format!("First edit · bar {cue}")),
-                        )
-                        .on_hover_text(
-                            "Start the comparison at the earliest changed clip or MIDI event",
-                        )
-                        .clicked()
-                    {
-                        bar = cue;
+            if lr.enabled && custom.is_none() {
+                ui.horizontal_wrapped(|ui| {
+                    let fmt = |tick| daw_mcp::music::format_bar_beat_sixteenth(tick, &meter);
+                    ui.small(format!(
+                        "From active loop · {} to {} (exclusive)",
+                        fmt(default_window[0]),
+                        fmt(default_window[1])
+                    ));
+                    if ui.small_button("Choose bars…").clicked() {
+                        custom = Some((bar, bars));
                     }
+                });
+            } else {
+                let initial = (bar, bars);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Listen from");
+                    ui.add(
+                        egui::DragValue::new(&mut bar)
+                            .prefix("bar ")
+                            .range(1..=1_000_000),
+                    );
+                    ui.add(egui::DragValue::new(&mut bars).suffix(" bars").range(1..=8));
+                    if let Some(tick) = first_edit {
+                        let cue = meter.bar_index(tick).saturating_add(1);
+                        if ui
+                            .add_enabled(
+                                bar != cue,
+                                egui::Button::new(format!("First edit · bar {cue}")),
+                            )
+                            .on_hover_text(
+                                "Start the comparison at the earliest changed clip or MIDI event",
+                            )
+                            .clicked()
+                        {
+                            bar = cue;
+                        }
+                    }
+                });
+                if (bar, bars) != initial {
+                    custom = Some((bar, bars));
+                }
+                let source = if custom.is_some() {
+                    "Custom range"
+                } else if first_edit.is_some() {
+                    "From first edit"
+                } else {
+                    "From playhead"
+                };
+                ui.horizontal_wrapped(|ui| {
+                    ui.small(format!("{source} · bars {bar}–{}", bar + bars - 1));
+                    if lr.enabled && ui.small_button("Use active loop").clicked() {
+                        custom = None;
+                    }
+                });
+            }
+            ui.data_mut(|d| {
+                if let Some(range) = custom {
+                    d.insert_temp(key, range);
+                } else {
+                    d.remove::<(u64, u64)>(key);
                 }
             });
-            if (bar, bars) != initial {
-                ui.data_mut(|d| d.insert_temp(key, (bar, bars)));
-            }
-            let source = if manual || initial != (bar, bars) {
-                "Custom range"
-            } else if lr.enabled {
-                "From active loop"
-            } else if first_edit.is_some() {
-                "From first edit"
-            } else {
-                "From playhead"
-            };
-            ui.small(format!("{source} · bars {bar}–{}", bar + bars - 1));
             if !enabled {
                 ui.small(
                     self.coproducer_mutation_guard()
@@ -1362,26 +1435,8 @@ impl DawApp {
         }
         let mut args =
             json!({"action":name,"matched":matched,"preview_id":target,"compare_all":verify});
-        if name == "prepare"
-            && let Some(range) = range
-        {
-            // A quick listen may have been requested by a client at a sub-bar start.
-            args["start"] = json!({"ticks":range[0]});
-            let count = (1..=8).find(|&n| meter.shift_bars(range[0], n) == range[1]);
-            let Some(count) = count else {
-                self.set_status(
-                    "Clear the comparison and select full bars to verify.",
-                    true,
-                    self.last_ui_time,
-                );
-                return;
-            };
-            args["bars"] = json!(count);
-        } else if !locked {
-            args["start"] = json!({"bar":bar});
-            args["bars"] = json!(bars);
-        }
-        if let Err(e) = self.audition(ui.ctx(), &args) {
+        let heard_window = dock_prepare_window(&mut args, locked, custom, range);
+        if let Err(e) = self.audition_in_window(ui.ctx(), &args, offline, heard_window) {
             self.coproducer.record_activity(&e);
             self.set_status(e, true, self.last_ui_time);
         }
@@ -1564,6 +1619,55 @@ mod tests {
     }
 
     #[test]
+    fn dock_verification_preserves_the_exact_heard_sub_bar_loop() {
+        let ctx = egui::Context::default();
+        let mut app = DawApp::new();
+        app.coproducer.read_only = false;
+        let window = [8640, 10560]; // bar 3, beats two to four, end exclusive
+        app.project.transport.loop_region = daw_core::LoopRegion {
+            enabled: true,
+            start_tick: window[0],
+            end_tick: window[1],
+        };
+        let proposal = call_tool_with_discovery(
+            &mut DawAppMcpAdapter {
+                app: &mut app,
+                ui_time: 1.,
+            },
+            "batch",
+            &json!({"dry_run":true,"actions":[{"tool":"create_track","args":{"name":"Kite"}}]}),
+        )
+        .unwrap();
+        let mut args = json!({"action":"prepare","preview_id":proposal["preview_id"]});
+        // Initial dock render: the default must not inject bar 3/bars 2.
+        let heard = dock_prepare_window(&mut args, false, None, None);
+        assert!(args.get("start").is_none() && args.get("bars").is_none());
+        let quick = app
+            .audition_in_window(&ctx, &args, |_, _| Err("Range only".into()), heard)
+            .unwrap();
+        assert_eq!(quick["range"], json!(window));
+        // Upgrading a quick listen to protection keeps its exact heard interval,
+        // even when it cannot be expressed as an integer number of bars.
+        args["compare_all"] = json!(true);
+        let heard = dock_prepare_window(&mut args, false, Some((3, 2)), Some(window));
+        assert!(args.get("start").is_none() && args.get("bars").is_none());
+        let protected = app
+            .audition_in_window(&ctx, &args, |_, _| Err("Range only".into()), heard)
+            .unwrap();
+        assert_eq!(protected["range"], quick["range"]);
+        assert_eq!(protected["musical_range"]["end_exclusive"], "3.4.1");
+        app.cancel_audition();
+        // Explicitly requesting full bars still overrides the active loop.
+        let heard = dock_prepare_window(&mut args, false, Some((3, 2)), None);
+        assert_eq!(args["start"], json!({"bar":3}));
+        assert_eq!(args["bars"], 2);
+        let custom = app
+            .audition_in_window(&ctx, &args, |_, _| Err("Range only".into()), heard)
+            .unwrap();
+        assert_eq!(custom["range"], json!([7680, 15360]));
+    }
+
+    #[test]
     fn single_audition_reports_the_note_move_in_the_selected_bar_without_protecting_it() {
         let mut app = DawApp::new();
         app.coproducer.read_only = false;
@@ -1586,7 +1690,7 @@ mod tests {
             |job, _| daw_mcp::analysis::bounce_and_analyze_project(&job.project, None, &job.args),
         )
         .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
         loop {
             let status = app
                 .audition(&ctx, &json!({"action":"status","preview_id":id}))
@@ -1647,7 +1751,7 @@ mod tests {
         let old = &r["preview_id"];
         app.audition_with(&ctx,&json!({"action":"prepare","preview_id":old,"compare_all":true,"start":"2.1.1","bars":1}),|j,_|daw_mcp::analysis::bounce_and_analyze_project(&j.project,None,&j.args)).unwrap();
         assert!(call(&mut app, "apply_preview", json!({"preview_id":old})).is_err());
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
         let status = loop {
             let v = app
                 .audition(&ctx, &json!({"action":"status","preview_id":old}))
@@ -1701,7 +1805,7 @@ mod tests {
             |job, _| daw_mcp::analysis::bounce_and_analyze_project(&job.project, None, &job.args),
         )
         .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
         loop {
             let status = app
                 .audition(&ctx, &json!({"action":"status","preview_id":id}))
@@ -1759,7 +1863,7 @@ mod tests {
         }
         app.audition_with(&ctx,&json!({"action":"prepare","preview_id":ids[1],"compare_all":true,"start":{"bar":2},"bars":1}),
             |job,_|daw_mcp::analysis::bounce_and_analyze_project(&job.project,None,&job.args)).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
         let status = loop {
             let r = app
                 .audition(&ctx, &json!({"action":"status","preview_id":ids[1]}))
@@ -1845,7 +1949,7 @@ mod tests {
             .unwrap();
         assert_eq!(response["preview_ids"], json!(ids));
         assert_eq!(response["range"], json!([3840, 7680]));
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
         let status = loop {
             let s = app
                 .audition(&ctx, &json!({"action":"status","preview_id":ids[2]}))

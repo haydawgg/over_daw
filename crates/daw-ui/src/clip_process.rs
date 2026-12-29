@@ -1023,11 +1023,14 @@ mod tests {
 
     #[test]
     fn frozen_stale_completion_deletes_rendered_file() {
+        // Another copy of this suite may be running against the same folder.
+        let name = format!("FrozenStale {}", std::process::id());
+        let prefix = format!("{name} Reverse ");
         let mut app = crate::DawApp::new();
         let track = app.project.tracks[0].id;
         let id = app
             .project
-            .add_audio_clip(track, "FrozenStale", "take.wav", 0, 960)
+            .add_audio_clip(track, &name, "take.wav", 0, 960)
             .unwrap();
         app.audio_cache.insert("take.wav", source(2_000));
         let dir = crate::recording::recordings_dir(None);
@@ -1041,7 +1044,7 @@ mod tests {
                     let ours = path
                         .file_name()
                         .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.starts_with("FrozenStale Reverse "));
+                        .is_some_and(|name| name.starts_with(&prefix));
                     if ours && path.extension().is_some_and(|ext| ext == "wav") {
                         names.insert(path);
                     }

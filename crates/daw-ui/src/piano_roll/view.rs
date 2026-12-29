@@ -739,6 +739,10 @@ impl PianoRollView {
                     .map_or(&[], |c| c.notes.as_slice()),
                 &mut out,
             );
+            // The gutter painted over the left half of hits on the first beat.
+            let mut reach = gutter_rect;
+            reach.min.x = reach.max.x - paint::EDGE_HIT_REACH;
+            ui.painter_at(reach).extend(self.edge_hits.drain(..));
         }
 
         ui.add_space(4.0);

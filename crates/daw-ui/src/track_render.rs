@@ -681,6 +681,27 @@ mod tests {
     }
 
     #[test]
+    fn freeze_keeps_post_fader_send_automation_live() {
+        check_bounce_mix("freeze-send", TrackRenderMode::Freeze, |source, ret| {
+            let mut lane = daw_core::AutomationLane::default();
+            lane.enabled = true;
+            lane.insert_point(0, 0.8);
+            lane.insert_point(1920, 0.0);
+            lane.insert_point(3840, 0.6);
+            // No static send entry: the envelope alone opens this return.
+            source.send_automation.push(daw_core::SendLane {
+                return_id: ret,
+                lane,
+            });
+            source.volume_automation.enabled = true;
+            source.volume_automation.insert_point(0, 0.72);
+            source.volume_automation.insert_point(2880, 0.35);
+            source.pan_automation.enabled = true;
+            source.pan_automation.insert_point(0, -0.2);
+        });
+    }
+
+    #[test]
     fn bounce_in_place_keeps_vca_gain_exactly_once() {
         check_bounce_mix("vca", TrackRenderMode::BounceInPlace, |source, ret| {
             source.set_send(ret, 1.0);

@@ -386,3 +386,22 @@ fn inspector_reveals_hidden_devices_from_tracks_only() {
         assert!(has_text(&w, "4-Bar Synth Groove"));
     }
 }
+
+/// 1080p at 150% with the Library docked once gave Devices half of a short
+/// pane, which pushed the velocity lane out of the clip editor.
+#[test]
+fn a_short_pane_keeps_notes_and_velocity_above_the_strip() {
+    let mut w = with_strip(1280., 672.);
+    w.app.samples.open = true;
+    w.settle();
+    let divider = node(&w, "Resize Devices strip", Role::Splitter);
+    let strip = w.app.device_chain.strip_rect.expect("strip shown");
+    let (grid, _) = w.app.piano_roll.last_viewport.expect("note grid");
+    // The lane sits 4 to 8 points under the grid and is at least 20 tall.
+    assert!(grid.height() >= 48., "{grid:?}");
+    assert!(
+        grid.bottom() + 28. <= divider.top() + 0.5,
+        "{grid:?} {divider:?}"
+    );
+    assert!(strip.height() >= 80., "{strip:?}");
+}

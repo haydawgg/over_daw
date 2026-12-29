@@ -281,11 +281,10 @@ fn serial_tail_frames(
                     // the static fader is zero and no TrackSend exists.
                     let (_, output_bus, _, sends) = track.routing();
                     let returns = sends.into_iter().filter_map(|(id, level, _)| {
-                        let automated = !track.is_frozen()
-                            && track
-                                .send_automation
-                                .iter()
-                                .any(|send| send.return_id == id && send.lane.is_active());
+                        let automated = track
+                            .send_automation
+                            .iter()
+                            .any(|send| send.return_id == id && send.lane.is_active());
                         (id != 0 && (level > 0.0 || automated)).then_some(id)
                     });
                     output_bus
@@ -320,20 +319,49 @@ fn mounted_tail_frames(
     cap: u64,
     mut chains: std::collections::HashMap<u64, u64>,
     mut reported: impl FnMut(u64, &mut LoadedClapPlugin) -> u32,
-) -> u64 {
-    let mut master = 0;
+) -> (u64, u64) {
+    // The sampler's advertised tail must cover every possible input key and
+    // bend, even when this song never plays its slowest note. Keep that safe
+    // render budget, but distinguish it from silence requested by the user
+    // or budgeted by other processors. Only the sampler-only excess is trimmable.
+    let is_sampler = |p: &LoadedClapPlugin| {
+        p.plugin_id == daw_plugins::SAMPLER_ID
+            && crate::clap_host::is_builtin_bundle(Path::new(&p.bundle_path))
+    };
+    let mut other = plugins
+        .iter()
+        .any(|(_, _, p)| is_sampler(p))
+        .then(|| chains.clone());
+    let (mut master, mut other_master) = (0, 0);
     for (id, _, plugin) in plugins {
         let amount = reported(*id, plugin);
-        let chain = if *id == daw_core::MASTER_BUS_ID {
+        let at_master = *id == daw_core::MASTER_BUS_ID;
+        let chain = if at_master {
             &mut master
         } else {
             chains.entry(*id).or_insert(0)
         };
         *chain = add_plugin_tail(*chain, amount, cap);
+        if !is_sampler(plugin)
+            && let Some(other) = &mut other
+        {
+            let chain = if at_master {
+                &mut other_master
+            } else {
+                other.entry(*id).or_insert(0)
+            };
+            *chain = add_plugin_tail(*chain, amount, cap);
+        }
     }
-    serial_tail_frames(tracks, &chains, cap)
+    let full = serial_tail_frames(tracks, &chains, cap)
         .saturating_add(master)
-        .min(cap)
+        .min(cap);
+    let floor = other.map_or(full, |other| {
+        serial_tail_frames(tracks, &other, cap)
+            .saturating_add(other_master)
+            .min(cap)
+    });
+    (full, floor)
 }
 
 impl Default for ExportConfig {
@@ -1628,14 +1656,17 @@ fn render_to_wav_inner(
     // Estimate on activation for initial progress and validate the final range
     // again when the processor has seen the song's actual parameter values.
     let mut tail_frames = configured_tail_frames;
+    let mut keep_tail = configured_tail_frames;
     if config.auto_plugin_tail {
-        tail_frames = tail_frames.max(mounted_tail_frames(
+        let (full, floor) = mounted_tail_frames(
             &render_project.tracks,
             offline.plugins,
             max_auto_tail_frames,
             Default::default(),
             |_, plugin| plugin.tail_frames(),
-        ));
+        );
+        tail_frames = tail_frames.max(full);
+        keep_tail = keep_tail.max(floor);
     }
     if song_frames.saturating_add(tail_frames) > max_wav_frames {
         return Err(ExportError::RangeTooLarge);
@@ -1708,7 +1739,7 @@ fn render_to_wav_inner(
                             &master_ids
                         };
                         let sources = engine.pending_synth_tails(ids);
-                        let actual = mounted_tail_frames(
+                        let (actual, floor) = mounted_tail_frames(
                             &render_project.tracks,
                             mounted_claps,
                             max_auto_tail_frames,
@@ -1720,6 +1751,7 @@ fn render_to_wav_inner(
                             },
                         );
                         tail_frames = tail_frames.max(actual);
+                        keep_tail = keep_tail.max(floor);
                         let total_frames = song_frames.saturating_add(tail_frames);
                         if total_frames > max_wav_frames {
                             return Err(ExportError::RangeTooLarge);
@@ -1785,7 +1817,20 @@ fn render_to_wav_inner(
                     options.progress_done,
                     options.progress_rendered,
                     excerpt.as_deref_mut(),
+                    (!playing && tail_frames > keep_tail)
+                        .then_some(song_frames.saturating_add(keep_tail)),
                 )?;
+            }
+            if tail_frames > keep_tail {
+                if let Some(total) = options.progress_total {
+                    total.store(frames_written, Ordering::Relaxed);
+                }
+                if let Some(capture) = excerpt.as_deref_mut() {
+                    let kept = frames_written
+                        .min(capture.end)
+                        .saturating_sub(capture.start);
+                    capture.samples.truncate(kept.saturating_mul(2) as usize);
+                }
             }
             if let Some(w) = writer.take() {
                 w.finalize()?;
@@ -2241,6 +2286,35 @@ fn normalization_gain_from(peak: f32, integrated: Option<f32>, config: ExportCon
     }
 }
 
+/// Defers only a run of *exact* trailing digital zeroes and only beyond a
+/// known floor. A later nonzero frame flushes all preceding silence, however
+/// long the gap. Work on float input, before dither, normalization or encoding:
+/// quiet notes are never mistaken for silence. Memory is constant.
+#[derive(Default)]
+struct SilentSuffix {
+    pending_frames: u64,
+}
+
+impl SilentSuffix {
+    fn split<'a>(&mut self, stereo: &'a [f32], written: u64, floor: u64) -> (u64, &'a [f32]) {
+        let frames = stereo.len() / 2;
+        let keep = floor
+            .saturating_sub(written.saturating_add(self.pending_frames))
+            .min(frames as u64) as usize;
+        let last = stereo[keep * 2..]
+            .chunks_exact(2)
+            .rposition(|f| f[0].to_bits() != 0 || f[1].to_bits() != 0);
+        let end = keep + last.map_or(0, |i| i + 1);
+        let flush = if end > 0 {
+            std::mem::take(&mut self.pending_frames)
+        } else {
+            0
+        };
+        self.pending_frames += (frames - end) as u64;
+        (flush, &stereo[..end * 2])
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_frames_to_wav(
     mut render: impl FnMut(&mut [f32]) -> Result<(), ExportError>,
@@ -2260,7 +2334,9 @@ fn render_frames_to_wav(
     progress_done: Option<&AtomicU64>,
     progress_rendered: Option<&AtomicU64>,
     mut excerpt: Option<&mut Excerpt>,
+    silence_floor: Option<u64>,
 ) -> Result<(), ExportError> {
+    let mut suffix = SilentSuffix::default();
     let mut remaining = total_frames;
     while remaining > 0 {
         let chunk = remaining.min(EXPORT_CHUNK_FRAMES as u64) as usize;
@@ -2282,10 +2358,11 @@ fn render_frames_to_wav(
             }
         };
         if let Some(capture) = excerpt.as_deref_mut() {
-            let first = capture.start.saturating_sub(*frames_written);
+            let offset = frames_written.saturating_add(suffix.pending_frames);
+            let first = capture.start.saturating_sub(offset);
             let last = capture
                 .end
-                .saturating_sub(*frames_written)
+                .saturating_sub(offset)
                 .min((written.len() / 2) as u64);
             if first < last {
                 capture.samples.extend(
@@ -2296,7 +2373,11 @@ fn render_frames_to_wav(
                 );
             }
         }
-        for &sample in written {
+        let (flush, written) = silence_floor.map_or((0, written), |floor| {
+            suffix.split(written, *frames_written, floor)
+        });
+        for sample in std::iter::repeat_n(0.0, (flush * 2) as usize).chain(written.iter().copied())
+        {
             let clean = clean_sample(sample);
             *peak_amplitude = peak_amplitude.max((clean * gain).abs());
             if let Some(stage) = collect.as_mut() {
@@ -2324,7 +2405,7 @@ fn render_frames_to_wav(
             }
         }
 
-        *frames_written = frames_written.saturating_add(chunk as u64 - skip);
+        *frames_written = frames_written.saturating_add(flush + (written.len() / 2) as u64);
         if let Some(done) = progress_done {
             done.store(*frames_written, Ordering::Relaxed);
         }
