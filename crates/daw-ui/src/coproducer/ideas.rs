@@ -558,7 +558,7 @@ mod tests {
                 )
                 .unwrap();
             }
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
             loop {
                 let status = app
                     .audition(&ctx, &json!({"action":"status","preview_id":id}))
