@@ -49,6 +49,15 @@ can't see what an agent is doing outside the app.
    under the same render rules. Recheck full-mix auditions separately. Access to editing tools is not approval to
    change the song.
 
+**A lost reply does not mean an edit failed.** The live stdio bridge returns
+`outcome_unknown` with `retry_safe: false` if an established connection loses
+or corrupts the completion reply. The operation may have already executed;
+never replay a mutation, Apply, Undo or render solely because that reply was
+lost. Inspect `get_overdaw_context` and `get_session_overview` in the same
+project and reconcile the result; for a bounce inspect `get_last_bounce`.
+`request_not_sent` means the current connection attempt failed before it
+could submit the request, not that an earlier attempt was cancelled.
+
 **Check access first.** Read `access.mode` from `get_overdaw_context` along
 with the current write blocker. In `read_only`, inspect the song. In
 `propose_only`, use `batch` with `dry_run:true` and `keep_previous:true`.
