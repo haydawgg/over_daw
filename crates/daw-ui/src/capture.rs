@@ -88,6 +88,8 @@ pub(crate) enum Scenario {
     DevicesUnder,
     /// Sound Field with the demo playing, its tracks spread out.
     FieldClash,
+    /// The piano roll with its Shape row open.
+    Shape,
 }
 
 pub(crate) struct Capture {
@@ -141,6 +143,7 @@ impl Capture {
             Ok("vocal-take") => Scenario::VocalTake,
             Ok("devices-under") => Scenario::DevicesUnder,
             Ok("field-clash") => Scenario::FieldClash,
+            Ok("shape") => Scenario::Shape,
             _ => Scenario::Demo,
         };
         Some(Self {
@@ -679,6 +682,11 @@ impl DawApp {
                 self.sync_project_to_engine(false, None);
                 self.open_live_view(crate::live_views::View::Field);
                 self.toggle_play_or_finish_recording(0.0);
+            }
+            Scenario::Shape => {
+                self.bottom_tab = BottomTab::PianoRoll;
+                self.piano_roll.show_shape = true;
+                self.piano_roll.scale = Some((0, crate::piano_roll::ScaleKind::Major));
             }
             Scenario::Empty | Scenario::Start | Scenario::Demo => {}
         }

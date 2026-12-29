@@ -450,6 +450,18 @@ impl PianoRollView {
                             "Edit the selected note's pitch, position, length, and velocity as numbers",
                         );
                     });
+                if ui
+                    .add_enabled(
+                        has_notes,
+                        Button::new("Shape")
+                            .small()
+                            .toggled(self.show_shape, role::ACCENT, OnStyle::Tint)
+                            .tooltip("Voice, strum, flam and loosen notes. Play the song to hear it as you drag"),
+                    )
+                    .clicked()
+                {
+                    self.show_shape = !self.show_shape;
+                }
                 theme::menu_button(ui, Button::new("Notes").small(), |ui| {
                     self.draw_notes_menu(
                         ui, project, track_id, clip_id, editor_focus, playhead_tick, snap_step,
@@ -461,6 +473,11 @@ impl PianoRollView {
 
         if self.show_note_editor {
             self.draw_note_editor(ui, project, track_id, clip_id, editor_focus, &mut out);
+        }
+        if self.show_shape && has_notes {
+            self.draw_shape_row(ui, project, (track_id, clip_id), editor_focus, &mut out);
+        } else {
+            self.shape = None;
         }
         ui.add_space(4.0);
 
