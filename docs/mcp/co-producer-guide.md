@@ -348,6 +348,16 @@ the musician wants to change that state. This is active-playback state for the
 track, not a replay of arbitrary MIDI messages or a guarantee about alternate
 takes, third-party effect tails, or shared external MIDI receivers.
 
+Copying or duplicating a section may likewise create one-tick **MIDI state
+at section copy** and **MIDI state at section copy resume** clips. These
+carry the source's explicitly known receiver setup into its new reprise,
+and reinstate the original destination's observed setup after the inserted
+music. The following authored boundary commands still win. Pending-only
+bank changes do not unnecessarily retrigger the program; an unknown
+receiver/bank state is not guessed. Respect these controller-only clips
+when editing the resulting arrangement. This is not a guarantee that
+arbitrary ringing notes, effects or hardware state can be reconstructed.
+
 A ripple deletion also retains the held value of a mixer or plug-in automation
 lane when all its equal-valued breakpoints would otherwise disappear with the
 section. Removing a verse should not silently reset the surviving mix to its

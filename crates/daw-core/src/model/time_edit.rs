@@ -619,6 +619,30 @@ impl Project {
 
         // Snapshot the section (IDs are placeholders, reassigned on insert).
         let mut midi_copies: Vec<(usize, Clip)> = Vec::new();
+        // Carry the known receiver state at the two copy seams, not just
+        // the contents of clips intersecting the copied musical range.
+        let mut state_work = MAX_COMPILED_CONTROL_EVENTS;
+        let mut midi_state_copies = Vec::new();
+        for track in &self.tracks {
+            let (entry, resume) = control_time::copy_time_setups(
+                track,
+                start_tick,
+                end_tick,
+                dest_tick,
+                &mut state_work,
+            );
+            if !entry.is_empty() {
+                midi_state_copies.push((track.id, dest_tick, "MIDI state at section copy", entry));
+            }
+            if !resume.is_empty() {
+                midi_state_copies.push((
+                    track.id,
+                    dest_tick.saturating_add(len),
+                    "MIDI state at section copy resume",
+                    resume,
+                ));
+            }
+        }
         let mut audio_copies: Vec<(usize, AudioClip)> = Vec::new();
         // The baked file cannot play copies made from the source range.
         // insert_time separately drops freezes straddling the destination.
@@ -866,6 +890,23 @@ impl Project {
                 }
             }
             self.tracks[index].clips.push(copy);
+        }
+        for (track_id, tick, name, mut points) in midi_state_copies {
+            if let Some(id) = self.add_clip(track_id, name, tick, 1) {
+                for point in &mut points {
+                    point.id = self.allocate_id();
+                }
+                let track = self.track_mut(track_id).expect("Setup track exists");
+                let mut clip = track.clips.pop().expect("New setup clip");
+                debug_assert_eq!(clip.id, id);
+                clip.control_events = points;
+                let insert = track
+                    .clips
+                    .iter()
+                    .position(|c| c.start_tick >= tick)
+                    .unwrap_or(track.clips.len());
+                track.clips.insert(insert, clip);
+            }
         }
         for (index, mut copy) in audio_copies {
             copy.id = self.allocate_id();

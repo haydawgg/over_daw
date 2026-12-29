@@ -7967,3 +7967,159 @@ fn a_warp_slice_without_interior_pins_retains_the_linear_stretch() {
             < 1e-10
     );
 }
+
+#[test]
+fn copied_section_carries_known_selected_pending_bank_and_restores_destination_patch() {
+    use MidiControlKind::{ControlChange as C, ProgramChange as P};
+    let mut p = Project::demo_4bar();
+    let t = p.tracks[0].id;
+    p.track_mut(t).unwrap().clips.clear();
+    p.track_mut(t).unwrap().midi_output_channel = 2;
+    let clips: Vec<_> = (0..5)
+        .map(|i| {
+            let c = p.add_clip(t, "Independent phrase", i * 960, 960).unwrap();
+            p.add_note(t, c, 60 + i as u8, 80, 120, 300).unwrap();
+            c
+        })
+        .collect();
+    for (c, tick, kind, value, ch) in [
+        (clips[0], 0, C(0), 0, None),
+        (clips[0], 0, P, 0, Some(2)),
+        (clips[1], 0, C(0), 1, Some(2)),
+        (clips[1], 0, P, 0, None),
+        (clips[1], 70, C(0), 0, Some(2)),
+        (clips[3], 0, P, 0, None),
+    ] {
+        p.add_control_point_with_channel(t, c, kind, tick, value, ch)
+            .unwrap();
+    }
+    assert!(p.copy_time_to(1920, 2880, 3840));
+    let seq = p.compile_sequence();
+    let at = |tick| {
+        seq.control_events
+            .iter()
+            .filter(|e| e.track_id == t && e.tick == tick)
+            .map(|e| (e.kind, e.value, e.channel.unwrap_or(2)))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(at(3840), [(C(0), 1, 2), (P, 0, 2), (C(0), 0, 2)]);
+    assert_eq!(at(4800), [(C(0), 0, 2), (P, 0, 2)]);
+    assert_eq!(
+        p.track(t)
+            .unwrap()
+            .clips
+            .iter()
+            .map(|c| c.notes.len())
+            .sum::<usize>(),
+        6
+    );
+    let reload = Project::from_json(&p.to_json_pretty().unwrap()).unwrap();
+    assert_eq!(reload.compile_sequence().control_events, seq.control_events);
+}
+
+#[test]
+fn copied_section_preserves_inherited_bend_and_restores_destination_neutral() {
+    use MidiControlKind::{ControlChange as C, PitchBend as B};
+    let mut p = Project::demo_4bar();
+    let t = p.tracks[0].id;
+    p.track_mut(t).unwrap().clips.clear();
+    p.track_mut(t).unwrap().midi_output_channel = 3;
+    let clips: Vec<_> = (0..4)
+        .map(|i| {
+            let c = p.add_clip(t, "Independent phrase", i * 960, 960).unwrap();
+            p.add_note(t, c, 69, 80, 120, 300).unwrap();
+            c
+        })
+        .collect();
+    p.add_control_point(t, clips[0], B, 0, 4096).unwrap();
+    p.add_control_point(t, clips[0], C(96), 1, 127).unwrap();
+    p.add_control_point(t, clips[0], C(1), 20, 12).unwrap();
+    p.add_control_point_with_channel(t, clips[2], B, 0, 0, Some(3))
+        .unwrap();
+    p.add_control_point(t, clips[2], C(1), 20, 55).unwrap();
+    p.add_control_point(t, clips[3], C(1), 0, 33).unwrap();
+    assert!(p.copy_time_to(960, 1920, 2880));
+    let seq = p.compile_sequence();
+    let at = |tick| {
+        seq.control_events
+            .iter()
+            .filter(|e| e.track_id == t && e.tick == tick)
+            .map(|e| (e.kind, e.value))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(at(2880), [(C(1), 12), (B, 4096)]);
+    assert_eq!(at(3840), [(C(1), 33), (B, 0)]);
+    assert_eq!(
+        seq.control_events
+            .iter()
+            .filter(|e| e.track_id == t && e.kind == C(96))
+            .count(),
+        1
+    );
+    assert_eq!(
+        p.track(t)
+            .unwrap()
+            .clips
+            .iter()
+            .map(|c| c.notes.len())
+            .sum::<usize>(),
+        5
+    );
+}
+
+#[test]
+fn copying_midi_context_does_not_invent_unknown_resume_or_replay_pending_only_programs() {
+    use MidiControlKind::{ControlChange as C, PitchBend as B, ProgramChange as P};
+    let mut p = Project::demo_4bar();
+    let t = p.tracks[0].id;
+    p.track_mut(t).unwrap().clips.clear();
+    let clips: Vec<_> = (0..4)
+        .map(|i| {
+            let c = p.add_clip(t, "Phrase", i * 960, 960).unwrap();
+            p.add_note(t, c, 60, 80, 120, 300).unwrap();
+            c
+        })
+        .collect();
+    p.add_control_point(t, clips[1], B, 0, 4096).unwrap();
+    p.add_control_point(t, clips[1], C(0), 0, 1).unwrap();
+    p.add_control_point(t, clips[1], P, 0, 7).unwrap();
+    // The original first clip's initial receiver state has not been authored.
+    // Do not add a new bend or bank latch at song zero that cannot be undone
+    // when that first clip is displaced by the copied phrase.
+    assert!(p.copy_time_to(1920, 2880, 0));
+    let seq = p.compile_sequence();
+    assert!(
+        seq.control_events
+            .iter()
+            .all(|e| e.track_id != t || e.tick >= 1920)
+    );
+
+    let mut p = Project::demo_4bar();
+    let t = p.tracks[0].id;
+    p.track_mut(t).unwrap().clips.clear();
+    let clips: Vec<_> = (0..5)
+        .map(|i| {
+            let c = p.add_clip(t, "Phrase", i * 960, 960).unwrap();
+            p.add_note(t, c, 60, 80, 120, 300).unwrap();
+            c
+        })
+        .collect();
+    p.add_control_point(t, clips[0], C(0), 0, 0).unwrap();
+    p.add_control_point(t, clips[0], P, 0, 7).unwrap();
+    p.add_control_point(t, clips[1], C(0), 0, 1).unwrap();
+    p.add_control_point(t, clips[3], C(0), 0, 0).unwrap();
+    // Same selected patch, only a different pending bank. The copied note
+    // must retain its program and the following authored PC must latch 0.
+    p.add_control_point(t, clips[4], P, 0, 8).unwrap();
+    assert!(p.copy_time_to(1920, 2880, 3840));
+    let seq = p.compile_sequence();
+    let at = |tick| {
+        seq.control_events
+            .iter()
+            .filter(|e| e.track_id == t && e.tick == tick)
+            .map(|e| (e.kind, e.value))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(at(3840), [(C(0), 1)]);
+    assert_eq!(at(4800), [(C(0), 0), (P, 8)]);
+}

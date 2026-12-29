@@ -8,7 +8,7 @@
 
 use super::comp_expression::neutral;
 use super::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// Which notes a transform moved, and where from.
 pub(super) enum Moved {
@@ -285,6 +285,283 @@ fn sort(clip: &mut Clip) {
     clip.control_events.sort_by_key(|p| p.dispatch_key());
 }
 
+/// Only explicitly observed, repeatable channel-wide expression. RPN,
+/// NRPN, trigger messages and per-key pressure are not safe join state.
+fn safe_expression(kind: MidiControlKind) -> bool {
+    matches!(
+        kind,
+        MidiControlKind::PitchBend
+            | MidiControlKind::ChannelPressure
+            | MidiControlKind::ControlChange(1 | 7 | 10 | 11 | 64 | 66 | 67 | 74)
+    )
+}
+
+/// Difference between two known receiver contexts, ordered just before
+/// authored events on the destination boundary. Do not guess an unknown
+/// bank selector (or unknown expression value), or resend a Program Change
+/// merely to restore a pending bank. Histories are in playback order.
+fn copy_join_setup(
+    track_channel: u8,
+    current: &[MidiControlPoint],
+    desired: &[MidiControlPoint],
+    authored: &[MidiControlPoint],
+    channels: &BTreeSet<u8>,
+) -> Vec<MidiControlPoint> {
+    use super::clip::bank_prefix;
+    use MidiControlKind::{ControlChange as C, ProgramChange as P};
+    let channel = |p: &MidiControlPoint| p.channel.unwrap_or(track_channel);
+    let key = |p: &MidiControlPoint| (channel(p), p.kind.order_key());
+    let authored_keys: BTreeSet<_> = authored.iter().map(key).collect();
+    let old_banks = bank_prefix(current, &[], track_channel);
+    let new_banks = bank_prefix(desired, &[], track_channel);
+    let mut setup = Vec::new();
+    let selected = |state: &[(MidiControlKind, i16)]| {
+        state
+            .iter()
+            .position(|p| p.0 == P)
+            .map(|i| state[..=i].to_vec())
+            .unwrap_or_default()
+    };
+    for &ch in channels {
+        let signature = |points: &[MidiControlPoint]| {
+            points
+                .iter()
+                .filter(|p| channel(p) == ch)
+                .map(|p| (p.kind, p.value))
+                .collect::<Vec<_>>()
+        };
+        let old = signature(&old_banks);
+        let new = signature(&new_banks);
+        if old == new {
+            continue;
+        }
+        let (old_selected, new_selected) = (selected(&old), selected(&new));
+        // If a destination previously set a bank component which was never
+        // observed at the source's latched program, replaying the old PC
+        // would select an unknown patch. Preserve only observed pending
+        // selectors in that case. An authored PC at the boundary must win.
+        let observed_selection = [C(0), C(32)].into_iter().all(|kind| {
+            !old.iter().any(|p| p.0 == kind) || new_selected.iter().any(|p| p.0 == kind)
+        });
+        if !new_selected.is_empty()
+            && old_selected != new_selected
+            && observed_selection
+            && !authored_keys.contains(&(ch, P.order_key()))
+        {
+            setup.extend(new_banks.iter().filter(|p| channel(p) == ch).copied());
+        } else {
+            for kind in [C(0), C(32)] {
+                if let Some(p) = new_banks
+                    .iter()
+                    .rev()
+                    .find(|p| channel(p) == ch && p.kind == kind)
+                    && old.iter().rev().find(|p| p.0 == kind).map(|p| p.1) != Some(p.value)
+                {
+                    setup.push(*p);
+                }
+            }
+        }
+    }
+    let previous: BTreeMap<_, _> = current
+        .iter()
+        .filter(|p| safe_expression(p.kind))
+        .map(|p| (key(p), p.value))
+        .collect();
+    let target: BTreeMap<_, _> = desired
+        .iter()
+        .filter(|p| safe_expression(p.kind) && channels.contains(&channel(p)))
+        .map(|p| (key(p), *p))
+        .collect();
+    for (k, p) in target {
+        if !authored_keys.contains(&k) && previous.get(&k).copied() != Some(p.value) {
+            setup.push(p);
+        }
+    }
+    for p in &mut setup {
+        p.tick = 0;
+    }
+    setup.sort_by_key(|p| p.dispatch_key());
+    setup
+}
+
+/// A new synthesized entry must not create a state change we cannot
+/// restore at the original destination. Unknown original receiver setup is
+/// not a licence to invent a default program, bank or expression value.
+fn protect_unknown_resume(
+    track_channel: u8,
+    entry: &mut Vec<MidiControlPoint>,
+    current: &[MidiControlPoint],
+    authored: &[MidiControlPoint],
+    resume_channels: &BTreeSet<u8>,
+) {
+    use super::clip::bank_prefix;
+    use MidiControlKind::{ControlChange as C, ProgramChange as P};
+    let channel = |p: &MidiControlPoint| p.channel.unwrap_or(track_channel);
+    let key = |p: &MidiControlPoint| (channel(p), p.kind.order_key());
+    let known = current
+        .iter()
+        .chain(authored)
+        .map(key)
+        .collect::<BTreeSet<_>>();
+    let banks = bank_prefix(current, &[], track_channel);
+    let mut unsafe_banks = BTreeSet::new();
+    for &ch in resume_channels {
+        let selected = banks
+            .iter()
+            .filter(|p| channel(p) == ch)
+            .take_while(|p| p.kind != P)
+            .map(|p| p.kind)
+            .collect::<Vec<_>>();
+        let has_program =
+            |points: &[MidiControlPoint]| points.iter().any(|p| channel(p) == ch && p.kind == P);
+        let entry_program = has_program(entry);
+        let authored_program = has_program(authored);
+        if entry_program && !has_program(&banks) && !authored_program {
+            unsafe_banks.insert(ch);
+        }
+        for kind in [C(0), C(32)] {
+            if !entry.iter().any(|p| channel(p) == ch && p.kind == kind) {
+                continue;
+            }
+            let authored_selector = authored.iter().any(|p| channel(p) == ch && p.kind == kind);
+            if !known.contains(&(ch, kind.order_key()))
+                || (entry_program && !authored_program && !selected.contains(&kind))
+                || (authored_program
+                    && !authored_selector
+                    && !banks.iter().any(|p| channel(p) == ch && p.kind == kind))
+            {
+                unsafe_banks.insert(ch);
+            }
+        }
+    }
+    entry.retain(|p| {
+        !resume_channels.contains(&channel(p))
+            || if p.kind.is_bank_program() {
+                !unsafe_banks.contains(&channel(p))
+            } else {
+                known.contains(&key(p))
+            }
+    });
+}
+
+/// The inserted copy must hear the source's known state and the displaced
+/// destination must resume its own. Clip-local split chase alone misses
+/// setup placed in separate earlier clips. Work is bounded across tracks;
+/// a safe-mode over-budget song must not infer from an incomplete history.
+pub(super) fn copy_time_setups(
+    track: &Track,
+    start: u64,
+    end: u64,
+    dest: u64,
+    work: &mut usize,
+) -> (Vec<MidiControlPoint>, Vec<MidiControlPoint>) {
+    let none = || (Vec::new(), Vec::new());
+    if track.is_frozen()
+        || !track.clips.iter().any(|c| {
+            !c.muted
+                && c.control_events
+                    .iter()
+                    .any(|p| p.kind.is_bank_program() || safe_expression(p.kind))
+        })
+    {
+        return none();
+    }
+    let chan = track.midi_output_channel;
+    let channel = |p: &MidiControlPoint| p.channel.unwrap_or(chan);
+    let mut history = Vec::new();
+    let limit = end.max(dest);
+    for c in track
+        .clips
+        .iter()
+        .filter(|c| !c.muted && c.start_tick <= limit)
+    {
+        if !c
+            .control_events
+            .iter()
+            .any(|p| p.kind.is_bank_program() || safe_expression(p.kind))
+        {
+            continue;
+        }
+        for (p, local) in c.iter_control_occurrences() {
+            let Some(left) = work.checked_sub(1) else {
+                return none();
+            };
+            *work = left;
+            let tick = c.start_tick.saturating_add(local);
+            if tick <= limit && (p.kind.is_bank_program() || safe_expression(p.kind)) {
+                history.push(MidiControlPoint { tick, ..*p });
+            }
+        }
+    }
+    if history.is_empty() {
+        return none();
+    }
+    history.sort_by_key(|p| p.dispatch_key());
+    let source = history.partition_point(|p| p.tick < start);
+    let finish = history.partition_point(|p| p.tick < end);
+    let destination = history.partition_point(|p| p.tick < dest);
+    let source_edge = history.partition_point(|p| p.tick <= start);
+    let dest_edge = history.partition_point(|p| p.tick <= dest);
+    let src_span = &history[source..finish];
+    let note_channels = |from: u64, to: u64, work: &mut usize| -> Option<BTreeSet<u8>> {
+        let mut channels = BTreeSet::new();
+        for c in track.clips.iter().filter(|c| {
+            !c.muted && c.start_tick < to && c.start_tick.saturating_add(c.length_ticks) > from
+        }) {
+            for (n, _, _) in c.note_occurrences_in(
+                from.saturating_sub(c.start_tick),
+                to.saturating_sub(c.start_tick).min(c.length_ticks),
+            ) {
+                *work = work.checked_sub(1)?;
+                channels.insert(n.channel.unwrap_or(chan));
+                if channels.len() >= 16 {
+                    return Some(channels);
+                }
+            }
+        }
+        Some(channels)
+    };
+    let Some(mut source_channels) = note_channels(start, end, work) else {
+        return none();
+    };
+    source_channels.extend(src_span.iter().map(channel));
+    if source_channels.is_empty() {
+        return none();
+    }
+    let Some(mut resume_channels) = note_channels(dest, u64::MAX, work) else {
+        return none();
+    };
+    resume_channels.retain(|ch| source_channels.contains(ch));
+    let current = &history[..destination];
+    let mut entry = copy_join_setup(
+        chan,
+        current,
+        &history[..source],
+        &history[source..source_edge],
+        &source_channels,
+    );
+    protect_unknown_resume(
+        chan,
+        &mut entry,
+        current,
+        &history[destination..dest_edge],
+        &resume_channels,
+    );
+    // Project the actual entry setup and copied authored messages in their
+    // dispatch order. This also leaves an unknown/unobserved bank alone.
+    let mut projected = current.to_vec();
+    projected.extend(entry.iter().copied());
+    projected.extend(src_span.iter().copied());
+    let resume = copy_join_setup(
+        chan,
+        &projected,
+        current,
+        &history[destination..dest_edge],
+        &resume_channels,
+    );
+    (entry, resume)
+}
+
 /// Known channel-wide state which must survive a destructive ripple cut.
 /// Unlike a trim of one clip, a deleted section can contain an entire setup
 /// clip, and the next ordinary clip can depend on its latched state. Return a
@@ -300,14 +577,6 @@ pub(super) fn ripple_cut_setup(
     use std::collections::BTreeSet;
     let channel = |p: &MidiControlPoint| p.channel.unwrap_or(track.midi_output_channel);
     let key = |p: &MidiControlPoint| (channel(p), p.kind.order_key());
-    let safe_expression = |kind| {
-        matches!(
-            kind,
-            MidiControlKind::PitchBend
-                | MidiControlKind::ChannelPressure
-                | MidiControlKind::ControlChange(1 | 7 | 10 | 11 | 64 | 66 | 67 | 74)
-        )
-    };
     // A freeze wholly before/after the cut remains the playback source;
     // don't spend the active MIDI scan budget on it. A straddled freeze is
     // later invalidated by delete_time, so its source state may need care.
