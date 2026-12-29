@@ -492,6 +492,11 @@ odd or shortened bars); triplets stay straight. The explicit fixed `1/1` and
 carrying exclusive note-owned key pressure with each note. A move that clips an
 audible gate or exposes a hidden attack in a cropped repeat stays put and is
 counted in `held_at_clip_end`; valid earlier notes can still align.
+For `edit_audio_clips`, resize or trim on a warped clip keeps the remaining
+source-to-tick mapping rather than re-stretching its retained performance.
+Pins outside the new window are removed (Undo restores them); when no interior
+pins remain, the resulting linear stretch is represented by Follow Tempo.
+Use the explicit `stretch` operation for intentional new stretch on unwarped clips.
 `bounce_and_analyze` writes a new audio file and measures it. It isn't needed
 to inspect the song or list its devices, but run it on every finished beat:
 it carries the `beat_report` of the version it rendered, and its `loudness`

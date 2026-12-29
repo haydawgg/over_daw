@@ -4632,13 +4632,14 @@ fn trim_warped_non_follow_clip_past_last_marker_keeps_duration_twice() {
         Some(0.25),
         "first trim past the last marker keeps the warped duration"
     );
-    // A second left-trim on the resulting tail keeps it again
-    // (240 ticks into the tail: source 1.875, remaining 0.125s).
+    // A second left-trim on the resulting tail preserves its original
+    // source-to-tick slope: 240 of 960 ticks into a 0.25 s source window
+    // consumes 0.0625 s, not 0.125 s of natural-speed audio.
     assert_eq!(project.trim_audio_clip_start(track, id, 3_120), Some(id));
     let clip = project.audio_clip(track, id).unwrap();
     assert_eq!(
         clip.source_window_secs,
-        Some(0.125),
+        Some(0.1875),
         "second trim keeps the warped duration"
     );
 }
@@ -7802,4 +7803,167 @@ fn batched_implicit_timing_uses_the_same_note_and_repeat_protection_as_single_mo
         assert_eq!(p.quantize_notes_to(t, c, &targets), moved);
         assert_eq!(p, single);
     }
+}
+
+#[test]
+fn right_resizing_warped_audio_keeps_the_retained_source_curve_and_pins() {
+    for follow in [false, true] {
+        let mut p = Project::demo_4bar();
+        p.transport.bpm = 120.;
+        p.tempo_points = vec![TempoPoint {
+            tick: 1440,
+            bpm: 96.,
+        }];
+        let t = p.add_track("Warped sound").unwrap();
+        let c = p
+            .add_audio_clip(t, "Printed opening", "original.wav", 0, 3840)
+            .unwrap();
+        let x = p.audio_clip_mut(t, c).unwrap();
+        x.source_window_secs = Some(2.);
+        x.follow_tempo = follow;
+        x.warp_markers = vec![
+            WarpMarker {
+                offset_ticks: 960,
+                source_secs: 0.25,
+            },
+            WarpMarker {
+                offset_ticks: 2880,
+                source_secs: 1.75,
+            },
+        ];
+        let original = p.clone();
+        let expected = (0..=2400)
+            .step_by(48)
+            .map(|tick| {
+                (
+                    tick,
+                    original
+                        .audio_clip(t, c)
+                        .unwrap()
+                        .source_secs_at_tick(tick, &original.tempo_map()),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert!(p.resize_audio_clip(t, c, 2400));
+        let x = p.audio_clip(t, c).unwrap();
+        assert_eq!(x.source_window_secs, Some(1.375));
+        assert_eq!(
+            x.warp_markers,
+            [WarpMarker {
+                offset_ticks: 960,
+                source_secs: 0.25
+            }]
+        );
+        for (tick, secs) in expected {
+            assert!(
+                (x.source_secs_at_tick(tick, &p.tempo_map()) - secs).abs() < 1e-10,
+                "tick {tick}"
+            );
+        }
+        let mut split = original.clone();
+        let ids = split.split_audio_clip(t, c, 2400).unwrap();
+        assert_eq!(ids.len(), 2);
+        assert!(split.delete_audio_clip(t, ids[1]));
+        assert_eq!(p.audio_clip(t, c), split.audio_clip(t, c));
+    }
+}
+
+#[test]
+fn trimming_after_the_final_warp_pin_preserves_the_stretched_linear_source_mapping() {
+    let mut p = Project::demo_4bar();
+    p.transport.bpm = 120.;
+    let t = p.add_track("Warped sound").unwrap();
+    let c = p
+        .add_audio_clip(t, "Printed opening", "original.wav", 0, 3840)
+        .unwrap();
+    let clip = p.audio_clip_mut(t, c).unwrap();
+    clip.follow_tempo = false;
+    clip.source_window_secs = Some(2.);
+    clip.warp_markers = vec![
+        WarpMarker {
+            offset_ticks: 960,
+            source_secs: 0.2,
+        },
+        WarpMarker {
+            offset_ticks: 2880,
+            source_secs: 1.0,
+        },
+    ];
+    let original = p.clone();
+    assert_eq!(p.trim_audio_clip_start(t, c, 2880), Some(c));
+    let clip = p.audio_clip(t, c).unwrap();
+    assert_eq!(clip.offset_secs, 1.0);
+    assert_eq!(clip.source_window_secs, Some(1.0));
+    assert!(clip.warp_markers.is_empty());
+    assert!(
+        clip.follow_tempo,
+        "the remaining pinned linear segment still requires source-to-tick mapping"
+    );
+    for tick in (2880..=3840).step_by(48) {
+        assert!(
+            (clip.source_secs_at_tick(tick, &p.tempo_map())
+                - original
+                    .audio_clip(t, c)
+                    .unwrap()
+                    .source_secs_at_tick(tick, &original.tempo_map()))
+            .abs()
+                < 1e-10
+        );
+    }
+    assert_eq!(p.trim_audio_clip_start(t, c, 3360), Some(c));
+    assert_eq!(p.audio_clip(t, c).unwrap().offset_secs, 1.5);
+    assert_eq!(p.audio_clip(t, c).unwrap().source_window_secs, Some(0.5));
+}
+
+#[test]
+fn a_warp_slice_without_interior_pins_retains_the_linear_stretch() {
+    let mut p = Project::demo_4bar();
+    p.transport.bpm = 120.;
+    let t = p.add_track("Warped audio").unwrap();
+    let c = p
+        .add_audio_clip(t, "Print", "original.wav", 0, 3840)
+        .unwrap();
+    let x = p.audio_clip_mut(t, c).unwrap();
+    x.follow_tempo = false;
+    x.source_window_secs = Some(2.);
+    x.warp_markers = vec![WarpMarker {
+        offset_ticks: 1920,
+        source_secs: 1.4,
+    }];
+    let original = p.clone();
+    let ids = p.split_audio_clip(t, c, 1920).unwrap();
+    assert_eq!(ids.len(), 2);
+    for id in ids {
+        let clip = p.audio_clip(t, id).unwrap();
+        assert!(clip.warp_markers.is_empty() && clip.follow_tempo);
+        for tick in (clip.start_tick..=clip.end_tick()).step_by(96) {
+            assert!(
+                (clip.source_secs_at_tick(tick, &p.tempo_map())
+                    - original
+                        .audio_clip(t, c)
+                        .unwrap()
+                        .source_secs_at_tick(tick, &original.tempo_map()))
+                .abs()
+                    < 1e-10
+            );
+        }
+    }
+    let mut right_trim = original.clone();
+    assert!(right_trim.resize_audio_clip(t, c, 960));
+    let clip = right_trim.audio_clip(t, c).unwrap();
+    assert!(clip.warp_markers.is_empty() && clip.follow_tempo);
+    assert!((clip.source_window_secs.unwrap() - 0.7).abs() < 1e-10);
+    // A right extension extrapolates the retained last segment; Undo may
+    // restore the original authored pins, but extending does not invent them.
+    assert!(right_trim.resize_audio_clip(t, c, 1440));
+    assert!(
+        (right_trim
+            .audio_clip(t, c)
+            .unwrap()
+            .source_window_secs
+            .unwrap()
+            - 1.05)
+            .abs()
+            < 1e-10
+    );
 }

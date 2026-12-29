@@ -214,9 +214,6 @@ impl Project {
         } else {
             None
         };
-        let Some(clip) = self.audio_clip_mut(track_id, clip_id) else {
-            return false;
-        };
         let clamped = match cap {
             Some(cap) => length_ticks.max(1).min(cap),
             None => length_ticks.max(1),
@@ -224,7 +221,29 @@ impl Project {
         if clip.length_ticks == clamped {
             return false;
         }
+        // A right-edge edit is a trim/extension, not a new stretch of the
+        // existing warped performance. Measure its new source endpoint on
+        // the old curve before changing either length or visible pins.
+        let warp_end = if !clip.looped && !clip.warp_markers.is_empty() {
+            let tempo = self.tempo_map();
+            let end = clip.source_secs_at_tick(clip.start_tick.saturating_add(clamped), &tempo);
+            if !end.is_finite() || end <= clip.offset_secs {
+                return false;
+            }
+            Some(end)
+        } else {
+            None
+        };
+        let Some(clip) = self.audio_clip_mut(track_id, clip_id) else {
+            return false;
+        };
         clip.set_length_ticks(clamped);
+        if let Some(end) = warp_end {
+            clip.source_window_secs = Some(end - clip.offset_secs);
+            clip.warp_markers
+                .retain(|pin| pin.offset_ticks < clamped && pin.source_secs < end);
+            clip.preserve_linear_warp_after_slice(true);
+        }
         true
     }
 

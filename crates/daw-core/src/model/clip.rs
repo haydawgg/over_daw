@@ -1168,6 +1168,15 @@ impl AudioClip {
         self.clamp_fades();
     }
 
+    /// Once a slice has no interior warp pins, the two implicit endpoints
+    /// still define a linear source-to-tick map. Explicitly keep that map
+    /// rather than silently falling back to natural-speed playback.
+    pub(super) fn preserve_linear_warp_after_slice(&mut self, was_warped: bool) {
+        if was_warped && self.warp_markers.is_empty() {
+            self.follow_tempo = true;
+        }
+    }
+
     /// Keeps warp markers strictly increasing in both axes after a rescale
     /// that may have compressed two markers onto the same tick.
     fn dedup_warp_markers(&mut self) {

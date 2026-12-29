@@ -979,7 +979,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
                 "edit_clips"
             },
             if audio {
-                "Edit an audio clip. Linked audio moves and mutes apply to all aligned group members; other linked edits require the timeline. Mute silences the clip without removing anything. Stretch preserves source duration on unlooped clips without warp pins. Move, duplicate, trim_start and split take timeline position."
+                "Edit an audio clip. Linked audio moves and mutes apply to all aligned group members; other linked edits require the timeline. Mute silences the clip without removing anything. Stretch preserves source duration on unlooped clips without warp pins. Resize/trim of warped clips preserves the retained source-to-tick curve; a resulting pin-free linear stretch follows tempo, and Undo restores removed pins. Move, duplicate, trim_start and split take timeline position."
             } else {
                 "Edit a MIDI clip. Move, duplicate, trim_start and split take timeline position. Split returns right clip_id. Mute silences the clip without removing anything."
             },
