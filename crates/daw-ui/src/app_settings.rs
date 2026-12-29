@@ -6,8 +6,39 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// The per-user OverDAW data directory (`%LOCALAPPDATA%\OverDAW` on Windows).
+/// Unit tests get a temporary folder instead, so they can never replace the
+/// user's settings or add to their recordings.
 pub(crate) fn data_dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    return Some(test_data_dir());
+    #[cfg(not(test))]
     daw_save::data_dir()
+}
+
+/// One folder per test process. Nothing runs after the last test to remove it,
+/// so each run clears out folders that earlier runs left over a day ago.
+#[cfg(test)]
+fn test_data_dir() -> PathBuf {
+    const PREFIX: &str = "overdaw-ui-tests-";
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let temp = std::env::temp_dir();
+        for entry in std::fs::read_dir(&temp).into_iter().flatten().flatten() {
+            let old = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 24 * 60 * 60));
+            if old && entry.file_name().to_string_lossy().starts_with(PREFIX) {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+        tempfile::Builder::new()
+            .prefix(PREFIX)
+            .tempdir_in(temp)
+            .expect("test data folder")
+            .keep()
+    })
+    .clone()
 }
 
 /// Most recent projects kept in File > Open Recent.
@@ -274,6 +305,20 @@ impl AppSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tests_never_use_the_real_data_folder() {
+        let real = daw_save::data_dir().expect("user data folder");
+        let settings = AppSettings::path().unwrap();
+        let recordings = crate::recording::recordings_dir(None);
+        for path in [&settings, &recordings] {
+            assert!(!path.starts_with(&real), "{path:?}");
+            assert!(path.starts_with(std::env::temp_dir()), "{path:?}");
+        }
+        // Saving through the app lands there too.
+        crate::DawApp::new().save_settings();
+        assert!(settings.is_file());
+    }
 
     #[test]
     fn settings_round_trip_and_sanitize() {
