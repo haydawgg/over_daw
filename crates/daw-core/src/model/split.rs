@@ -739,6 +739,47 @@ mod keep_ranges_tests {
     }
 
     #[test]
+    fn repitch_terminal_span_trim_uses_the_physical_source_cursor() {
+        for (pitch, origin) in [(12, 3.25), (-12, 1.75), (0, 2.25)] {
+            let (mut project, track, id) = take();
+            project.transport.bpm = 120.;
+            project.tempo_points = vec![crate::TempoPoint {
+                tick: 1920,
+                bpm: 60.,
+            }];
+            let c = project.audio_clip_mut(track, id).unwrap();
+            c.start_tick = 0;
+            c.length_ticks = 5760;
+            c.offset_secs = 0.25;
+            c.follow_tempo = true;
+            c.source_window_secs = Some(3.);
+            c.stretch_mode = StretchMode::Repitch;
+            c.pitch_semitones = pitch;
+            c.takes = [0.25, 1.25]
+                .into_iter()
+                .map(|offset_secs| AudioTake {
+                    name: "Pass".into(),
+                    file_path: "vocal.wav".into(),
+                    offset_secs,
+                    recording_gaps: vec![],
+                    recording_errors: 0,
+                })
+                .collect();
+            let before = project.clone();
+            assert!(project.trim_audio_clip_start(track, id, 3840).is_some());
+            let clip = project.audio_clip(track, id).unwrap();
+            assert_eq!(clip.offset_secs, origin, "pitch {pitch}");
+            assert_eq!(clip.takes[1].offset_secs, origin + 1.);
+            assert_eq!(clip.source_window_secs, Some(1.));
+            let mut split = before;
+            let pieces = split.split_audio_clip(track, id, 3840).unwrap();
+            let right = split.audio_clip(track, pieces[1]).unwrap();
+            assert_eq!(right.offset_secs, origin);
+            assert_eq!(right.source_window_secs, Some(1.));
+        }
+    }
+
+    #[test]
     fn keeps_each_range_at_its_source_position() {
         let (mut project, track, clip) = take();
         let tempo = project.tempo_map();

@@ -1048,3 +1048,105 @@ fn tempo_edit_cannot_manufacture_a_microphone_link_from_unpaired_prints() {
     call(&mut h, "redo", json!({})).unwrap();
     assert_eq!(h.project.transport.bpm, 100.0);
 }
+
+/// A tempo-split offline repitch must agree with edits and direct playback,
+/// including the silence after the physical recording is exhausted.
+#[test]
+fn repitch_terminal_tempo_span_preview_split_and_eof_match_direct_audio() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("Repitch phrase.wav");
+    let tone: Vec<_> = (0..8 * 48000)
+        .map(|i| {
+            let t = f64::from(i) / 48000.;
+            (0.33 * (std::f64::consts::TAU * (112. * t + 16.5 * t * t)).sin()) as f32
+        })
+        .collect();
+    write_test_stereo_wav(&path, 48000, &tone, &tone);
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    h.project.transport.bpm = 120.;
+    h.project.tempo_points = vec![daw_core::TempoPoint {
+        tick: 1920,
+        bpm: 60.,
+    }];
+    let track = h.project.add_track("Print").unwrap();
+    let id = h
+        .project
+        .add_audio_clip(
+            track,
+            "Tempo-changing phrase",
+            path.to_string_lossy(),
+            0,
+            5760,
+        )
+        .unwrap();
+    let c = h.project.audio_clip_mut(track, id).unwrap();
+    c.follow_tempo = true;
+    c.source_window_secs = Some(3.);
+    c.stretch_mode = daw_core::StretchMode::Repitch;
+    c.offset_secs = 0.25;
+    let bounce = |h: &mut TestHost, label: &str| {
+        let out = tmp.path().join(format!("{label}.wav"));
+        call(h,"bounce_and_analyze",json!({"output_path":out,"format":"float32","sample_rate":48000,"range":"song","tail_secs":0.,"analyze_tracks":false})).unwrap();
+        daw_engine::decode_audio_file(&out)
+            .unwrap()
+            .left_slice()
+            .to_vec()
+    };
+    let compare = |a: &[f32], b: &[f32], lo: usize, hi: usize| {
+        assert_eq!(a.len(), b.len());
+        let max = a[lo..hi]
+            .iter()
+            .zip(&b[lo..hi])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0., f32::max);
+        assert!(
+            max < 2e-5,
+            "retained source has changed: {lo}..{hi}, peak {max}"
+        );
+    };
+    for pitch in [12, -12, 0] {
+        h.project.audio_clip_mut(track, id).unwrap().pitch_semitones = pitch;
+        let original = h.project.clone();
+        let before = bounce(&mut h, &format!("before-{pitch}"));
+        for operation in ["trim_start", "split"] {
+            let preview=call(&mut h,"batch",json!({"dry_run":true,"actions":[{"tool":"edit_audio_clips","args":{"operation":operation,"track":track,"clip_id":id,"position":"3840t"}}]})).unwrap();
+            assert_eq!(h.project, original);
+            call(
+                &mut h,
+                "apply_preview",
+                json!({"preview_id":preview["preview_id"]}),
+            )
+            .unwrap();
+            let after = bounce(&mut h, &format!("{pitch}-{operation}"));
+            compare(&before, &after, 145000, 239000);
+            if operation == "split" {
+                compare(&before, &after, 1000, 143000);
+            }
+            let approved = h.project.clone();
+            call(&mut h, "undo", json!({})).unwrap();
+            assert_eq!(h.project, original);
+            call(&mut h, "redo", json!({})).unwrap();
+            assert_eq!(h.project, approved);
+            h.project = Project::from_json(&h.project.to_json_pretty().unwrap()).unwrap();
+            assert_eq!(
+                bounce(&mut h, &format!("{pitch}-{operation}-reopen")),
+                after
+            );
+            call(&mut h, "undo", json!({})).unwrap();
+            assert_eq!(h.project, original);
+        }
+    }
+    let c = h.project.audio_clip_mut(track, id).unwrap();
+    c.pitch_semitones = 12;
+    c.offset_secs = 5.5;
+    let full = bounce(&mut h, "full-eof");
+    let c = h.project.audio_clip_mut(track, id).unwrap();
+    c.start_tick = 1920;
+    c.length_ticks = 3840;
+    c.offset_secs = 6.5;
+    c.source_window_secs = Some(2.);
+    let reference = bounce(&mut h, "direct-reference");
+    compare(&full, &reference, 49000, 239000);
+    assert!(reference[132000..239000].iter().all(|x| *x == 0.));
+}

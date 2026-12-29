@@ -924,15 +924,27 @@ impl AudioClip {
             self.start_tick
         };
         let cycle_end = cycle_start.saturating_add(cycle).min(self.end_tick());
-        // Follow-tempo cycles spanning tempo changes are rendered in independent
-        // offline spans. Their nominal warp coordinates are not a direct-rate cursor.
-        if self.follow_tempo
-            && tempo
-                .change_ticks_between(tick.min(cycle_start), cycle_end)
-                .next()
-                .is_some()
-        {
-            return nominal_secs;
+        // A tempo-split repitch starts each offline span at its nominal
+        // source anchor, but advances within it at the pitch-scaled rate.
+        // A cut in the *last* span removes all earlier resets, so the retained
+        // suffix can safely play from the physical cursor at the cut, rather
+        // than jumping back to nominal time. An earlier cut that keeps later
+        // reset anchors needs a richer representation; leave that mapping
+        // alone here. Duration/window coordinates must stay nominal.
+        if self.follow_tempo {
+            if let Some(last_change) = tempo.change_ticks_between(cycle_start, cycle_end).last() {
+                if tick >= last_change && tick < cycle_end {
+                    let anchor = self.offset_secs
+                        + self.source_duration_secs(tempo) * (last_change - cycle_start) as f64
+                            / cycle as f64;
+                    let pitch = 2.0_f64.powf(f64::from(self.total_pitch_semitones()) / 12.0);
+                    return anchor + (nominal_secs - anchor) * pitch;
+                }
+                return nominal_secs;
+            }
+            if tick < cycle_start && tempo.change_ticks_between(tick, cycle_end).next().is_some() {
+                return nominal_secs;
+            }
         }
         let elapsed = tempo.tick_to_seconds(tick) - tempo.tick_to_seconds(cycle_start);
         self.offset_secs + elapsed * self.direct_playback_rate(tempo, cycle_start, cycle_end, cycle)
