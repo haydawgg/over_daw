@@ -3401,6 +3401,16 @@ fn action_quantize_notes(
         .and_then(Value::as_f64)
         .unwrap_or(0.0)
         .clamp(0.0, 1.0) as f32;
+    // Bar and beat quantization must select real meter boundaries, even
+    // when a general-purpose agent supplies a swing preference. Triplets
+    // already have their own subdivisions. Keep the requested swing in the
+    // result, while explicitly reporting when it was not applied.
+    let effective_swing = if matches!(grid, Grid::Musical(d) if matches!(d, GridDivision::Bar | GridDivision::Beat) || d.is_triplet())
+    {
+        0.0
+    } else {
+        swing
+    };
     let note_ids = note_selection(track, clip_id, args)?;
 
     let meter = project.signature_map();
@@ -3421,11 +3431,21 @@ fn action_quantize_notes(
     for (nid, old_start) in &notes_snapshot {
         let abs_tick = clip_start.saturating_add(*old_start);
         let snapped_abs = match grid {
-            Grid::Fixed(step, _) => snap_tick_with_swing(abs_tick, step, swing),
+            Grid::Fixed(step, _) => snap_tick_with_swing(abs_tick, step, effective_swing),
             Grid::Musical(division) => {
-                let step = division.ticks(meter.at(abs_tick));
-                if !division.is_triplet() && swing > 0.0 {
-                    snap_tick_with_swing(abs_tick, step, swing)
+                if effective_swing > 0.0 {
+                    // Like the piano roll, restart the swing pairs at the
+                    // actual bar start. An odd-meter bar or imported partial
+                    // bar must not flip the next bar's downbeat into an offbeat.
+                    let bar = meter.bar_index(abs_tick);
+                    let base = meter.bar_tick(bar);
+                    let step = division.ticks(meter.at(abs_tick));
+                    base.saturating_add(snap_tick_with_swing(
+                        abs_tick - base,
+                        step,
+                        effective_swing,
+                    ))
+                    .min(meter.bar_tick(bar.saturating_add(1)))
                 } else {
                     meter.snap(abs_tick, division)
                 }
@@ -3453,6 +3473,7 @@ fn action_quantize_notes(
         "grid": label,
         "strength": strength,
         "swing": swing,
+        "effective_swing": effective_swing,
         "considered": notes_snapshot.len(),
         "moved": moved,
     }))

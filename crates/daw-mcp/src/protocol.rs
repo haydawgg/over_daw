@@ -697,7 +697,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "clip": { "description": "Optional clip ID or name." },
                     "grid": { "type": "string", "enum": ["bar", "beat", "1/1", "1/4", "1/8", "1/8t", "1/16", "1/16t", "1/32", "eighth", "eighth_triplet", "sixteenth", "sixteenth_triplet", "thirtysecond"], "default": "1/16", "description": "Bar and beat follow the meter. Fractions are fixed note values." },
                     "strength": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 1.0 },
-                    "swing": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0 },
+                    "swing": { "type": "number", "minimum": 0.0, "maximum": 1.0, "default": 0.0, "description": "Swing 1/8, 1/16 and 1/32 restarts at each barline. Bar, beat and triplet grids remain straight. Fixed 1/1 and 1/4 retain their absolute note-value grid. The result reports effective_swing." },
                     "note_ids": { "type": "array", "minItems":1, "items": { "type": "integer" } }
                 }
             }

@@ -482,7 +482,12 @@ written-out rolls; that lane's grid string then has 24, 32 or 12 characters
 per bar, and `edit_drum_hits` steps count on the lane's own grid.
 For a sixteenth position with a tick remainder, use `+0t` through `+239t`.
 An eighth-note triplet on beat 3 starts at `1.3.1`, `1.3.2+80t` and `1.3.3+160t`.
-For individual notes use `edit_midi_notes` or `quantize_notes`.
+For individual notes use `edit_midi_notes` or `quantize_notes`. Quantizing to
+`bar` or `beat` follows actual meter boundaries, even when `swing` is supplied.
+Swing on `1/8`, `1/16` and `1/32` subdivisions restarts at each barline (including
+odd or shortened bars); triplets stay straight. The explicit fixed `1/1` and
+`1/4` grids retain their absolute note-value behavior. The result reports
+`effective_swing` so an agent can tell whether the supplied swing was applied.
 `bounce_and_analyze` writes a new audio file and measures it. It isn't needed
 to inspect the song or list its devices, but run it on every finished beat:
 it carries the `beat_report` of the version it rendered, and its `loudness`
