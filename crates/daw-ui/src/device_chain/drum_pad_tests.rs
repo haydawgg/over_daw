@@ -116,3 +116,22 @@ fn drum_pad_decode_is_not_applied_to_a_replacement_rack() {
         assert_eq!(app.edits.undo_len(), 0);
     }
 }
+
+#[test]
+fn a_pad_takes_the_next_sample_in_its_folder_as_one_undo_step() {
+    let (mut app, track) = test_drum_rack();
+    let dir = tempfile::tempdir().unwrap();
+    let paths = ["a.wav", "b.wav"].map(|name| dir.path().join(name));
+    for path in &paths {
+        daw_engine::write_recording_wav(path, 8_000, &[0.25; 64]).unwrap();
+    }
+    app.swap_pad_sample(track, 0, true, 0.);
+    assert_eq!(pad_path(&app, track, 0), None, "nothing to swap yet");
+    app.load_drum_pad_sample(track, 0, paths[0].clone(), 0.);
+    collect_pad_decodes(&mut app);
+    let undo = app.edits.undo_len();
+    app.swap_pad_sample(track, 0, true, 0.);
+    collect_pad_decodes(&mut app);
+    assert_eq!(pad_path(&app, track, 0).as_deref(), paths[1].to_str());
+    assert_eq!(app.edits.undo_len(), undo + 1);
+}
