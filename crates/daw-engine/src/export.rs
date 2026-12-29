@@ -542,6 +542,13 @@ pub fn export_project_to_wav_with_options(
     )
 }
 
+/// The shared desktop/engine capture budget for a protected musical
+/// comparison. Eight slow bars can easily exceed thirty seconds; the
+/// desktop already bounds these excerpts to two minutes.
+pub const COMPARISON_SAMPLE_RATE: u32 = 48_000;
+pub const MAX_COMPARISON_SECS: u32 = 120;
+pub const MAX_COMPARISON_FRAMES: u64 = COMPARISON_SAMPLE_RATE as u64 * MAX_COMPARISON_SECS as u64;
+
 /// Render a full 48 kHz verification master and keep one short, interleaved
 /// stereo excerpt before quantization. Both outputs share the same DSP pass,
 /// including pre-roll, latency compensation and plug-in state.
@@ -554,7 +561,7 @@ pub fn export_comparison(
     project
         .validate_loop_budgets()
         .map_err(ExportError::LoopBudgetExceeded)?;
-    if start >= end || end - start > 48_000 * 30 {
+    if start >= end || end - start > MAX_COMPARISON_FRAMES {
         return Err(ExportError::RangeTooLarge);
     }
     let mut excerpt = Excerpt {
@@ -567,7 +574,7 @@ pub fn export_comparison(
         project,
         path,
         ExportConfig {
-            sample_rate: 48_000,
+            sample_rate: COMPARISON_SAMPLE_RATE,
             range: ExportRange::FullSong,
             format: WavFormat::Pcm16,
             tail_secs: 0.5,

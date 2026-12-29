@@ -1255,14 +1255,22 @@ impl AudioClip {
         let vis_out = self
             .fade_out_ticks
             .saturating_sub(self.fade_out_offset_ticks);
+        // A sliced fade can begin before song zero when its clip is moved
+        // to the start. The renderer extrapolates that invisible part using
+        // the initial tempo; preserve the same time here instead of losing
+        // it to saturating tick subtraction on a tempo change.
+        let before_zero =
+            |ticks: u64| ticks as f64 * 60.0 / (before.bpm_at_tick(0) * f64::from(PPQ));
         let fade_in = before.tick_to_seconds(self.start_tick.saturating_add(vis_in)) - start;
         let fade_in_off = if self.fade_in_offset_ticks > 0 {
             start
                 - before.tick_to_seconds(self.start_tick.saturating_sub(self.fade_in_offset_ticks))
+                + before_zero(self.fade_in_offset_ticks.saturating_sub(self.start_tick))
         } else {
             0.0
         };
-        let fade_out = end - before.tick_to_seconds(self.end_tick().saturating_sub(vis_out));
+        let fade_out = end - before.tick_to_seconds(self.end_tick().saturating_sub(vis_out))
+            + before_zero(vis_out.saturating_sub(self.end_tick()));
         let fade_out_off = if self.fade_out_offset_ticks > 0 {
             before.tick_to_seconds(self.end_tick().saturating_add(self.fade_out_offset_ticks)) - end
         } else {
@@ -1294,13 +1302,21 @@ impl AudioClip {
         let new_vis_in = after
             .seconds_to_tick(new_start + fade_in)
             .saturating_sub(start_tick);
+        let backwards_ticks = |anchor: u64, target_secs: f64| {
+            if target_secs < 0.0 {
+                let missing =
+                    (-target_secs * after.bpm_at_tick(0) * f64::from(PPQ) / 60.0).round() as u64;
+                anchor.saturating_add(missing)
+            } else {
+                anchor.saturating_sub(after.seconds_to_tick(target_secs))
+            }
+        };
         let new_in_off = if self.fade_in_offset_ticks > 0 {
-            start_tick.saturating_sub(after.seconds_to_tick((new_start - fade_in_off).max(0.0)))
+            backwards_ticks(start_tick, new_start - fade_in_off)
         } else {
             0
         };
-        let new_vis_out =
-            new_end.saturating_sub(after.seconds_to_tick(new_start + duration - fade_out));
+        let new_vis_out = backwards_ticks(new_end, new_start + duration - fade_out);
         let new_out_off = if self.fade_out_offset_ticks > 0 {
             after
                 .seconds_to_tick(new_start + duration + fade_out_off)

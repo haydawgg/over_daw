@@ -13,10 +13,9 @@ use daw_core::Command;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const RATE: u32 = 48000;
-/// Eight bars of 4/4 last 96 seconds at the slowest tempo a song can have.
-const MAX_SECS: u32 = 120;
-const MAX_FRAMES: usize = (RATE * MAX_SECS) as usize;
+const RATE: u32 = daw_engine::export::COMPARISON_SAMPLE_RATE;
+const MAX_SECS: u32 = daw_engine::export::MAX_COMPARISON_SECS;
+const MAX_FRAMES: usize = daw_engine::export::MAX_COMPARISON_FRAMES as usize;
 struct RenderedVersion {
     review: critique::Review,
     raw: Arc<DecodedAudio>,

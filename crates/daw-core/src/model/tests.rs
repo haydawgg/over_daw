@@ -7077,3 +7077,66 @@ fn left_trim_extension_restores_the_original_sliced_fade() {
     let reloaded = Project::from_json(&project.to_json_pretty().unwrap()).unwrap();
     assert_eq!(reloaded.audio_clip(track, clip).unwrap(), &original);
 }
+
+#[test]
+fn retiming_sliced_fade_in_at_song_origin_preserves_its_preroll() {
+    let mut p = Project::demo_4bar();
+    p.transport.bpm = 120.0;
+    let t = p.tracks[0].id;
+    let c = p
+        .add_audio_clip(t, "Entrance", "entrance.wav", 3840, 5760)
+        .unwrap();
+    p.audio_clip_mut(t, c).unwrap().fade_in_ticks = 1920;
+    assert_eq!(p.trim_audio_clip_start(t, c, 4608), Some(c));
+    assert!(p.move_audio_clip(t, c, 0));
+    let original = p.audio_clip(t, c).unwrap().clone();
+    assert_eq!(original.fade_in_offset_ticks, 768);
+    let initial = p.tempo_map();
+    p.transport.bpm = 60.0;
+    p.retime_audio_for_tempo(&initial);
+    let slow = p.audio_clip(t, c).unwrap();
+    assert_eq!((slow.fade_in_ticks, slow.fade_in_offset_ticks), (960, 384));
+    assert_eq!(slow.length_ticks, 2496);
+    let slower = p.tempo_map();
+    p.transport.bpm = 120.0;
+    p.retime_audio_for_tempo(&slower);
+    let restored = p.audio_clip(t, c).unwrap();
+    assert_eq!(
+        (restored.fade_in_ticks, restored.fade_in_offset_ticks),
+        (1920, 768)
+    );
+    assert_eq!(restored.length_ticks, original.length_ticks);
+    assert!((restored.offset_secs - original.offset_secs).abs() < 1e-12);
+}
+
+#[test]
+fn retiming_sliced_fade_out_at_song_origin_preserves_its_preroll() {
+    let mut p = Project::demo_4bar();
+    p.transport.bpm = 120.0;
+    let t = p.tracks[0].id;
+    let c = p
+        .add_audio_clip(t, "Release", "release.wav", 3840, 5760)
+        .unwrap();
+    p.audio_clip_mut(t, c).unwrap().fade_out_ticks = 1920;
+    assert_eq!(p.trim_audio_clip_start(t, c, 8832), Some(c));
+    assert!(p.move_audio_clip(t, c, 0));
+    let original = p.audio_clip(t, c).unwrap().clone();
+    assert!(original.fade_out_sliced);
+    assert_eq!(original.length_ticks, 768);
+    let initial = p.tempo_map();
+    p.transport.bpm = 60.0;
+    p.retime_audio_for_tempo(&initial);
+    let slow = p.audio_clip(t, c).unwrap();
+    assert_eq!((slow.fade_out_ticks, slow.fade_out_offset_ticks), (960, 0));
+    assert_eq!(slow.length_ticks, 384);
+    let slower = p.tempo_map();
+    p.transport.bpm = 120.0;
+    p.retime_audio_for_tempo(&slower);
+    let restored = p.audio_clip(t, c).unwrap();
+    assert_eq!(
+        (restored.fade_out_ticks, restored.fade_out_offset_ticks),
+        (1920, 0)
+    );
+    assert_eq!(restored.length_ticks, original.length_ticks);
+    assert!((restored.offset_secs - original.offset_secs).abs() < 1e-12);
+}
