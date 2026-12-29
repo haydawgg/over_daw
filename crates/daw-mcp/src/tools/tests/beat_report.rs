@@ -1402,7 +1402,7 @@ fn an_earlier_open_effect_output_cannot_recover_a_later_closed_input() {
 fn a_hundred_track_gain_edit_only_builds_audiences_when_a_gate_changes() {
     let mut h = empty();
     for k in 0..100 {
-        let id = h.project.add_track(&format!("Voice {k}")).unwrap();
+        let id = h.project.add_track(format!("Voice {k}")).unwrap();
         let clip = h.project.add_clip(id, "Attack", 0, 3840).unwrap();
         h.project
             .add_note(id, clip, 48 + (k % 25) as u8, 75, 120, 480)
