@@ -351,3 +351,47 @@ fn review_keeps_the_target_when_another_clip_is_selected() {
     assert!(!w.nodes.iter().any(|n| n.0.starts_with("Staged for ")));
     assert!(w.nodes.iter().any(|n| n.0 == "Apply to Kick · Wake"));
 }
+
+#[test]
+fn mixed_track_and_clip_review_never_promises_clip_only_approval() {
+    let mut w = Window::new(1920., 1080.);
+    w.app.project = crate::Project::from_json(include_str!(
+        "../../../../docs/live-views/glass-transit.overdaw.json"
+    ))
+    .unwrap();
+    let (track, clip) = (43, 44);
+    let n = w.app.project.clip(track, clip).unwrap().notes[0];
+    let other_track = &w.app.project.tracks[1];
+    w.app.selected_track_id = Some(other_track.id);
+    w.app.selected_clip = Some(crate::SelectedClip::Midi(other_track.clips[0].id));
+    w.settle();
+    tap(&mut w, "Co-Producer");
+    let before = w.app.project.clone();
+    let receipt = daw_mcp::tools::call_tool(
+        &mut crate::coproducer::DawAppMcpAdapter { app: &mut w.app, ui_time: 0. },
+        "batch",
+        &serde_json::json!({"dry_run":true,"actions":[
+            {"tool":"edit_midi_notes","args":{"track":track,"clip_id":clip,"note_ids":[n.id],"velocity":if n.velocity==50{70}else{50}}},
+            {"tool":"set_track_mix","args":{"track":track,"volume":0.21}}
+        ]}),
+    ).unwrap();
+    assert!(receipt["preview_id"].is_string());
+    w.settle();
+    tap(&mut w, "Review •");
+    assert!(
+        w.nodes
+            .iter()
+            .any(|n| n.0.starts_with("Includes Kick · Wake · viewing "))
+    );
+    assert!(!w.nodes.iter().any(|n| n.0.starts_with("Apply to ")));
+    assert!(w.screen.contains_rect(w.find("Apply all changes")));
+    // Still inspect the exact note without silently changing the project.
+    tap(&mut w, "Show first note change");
+    assert_eq!(w.app.selected_clip, Some(crate::SelectedClip::Midi(clip)));
+    assert!(w.screen.contains_rect(w.find("Apply all changes")));
+    tap(&mut w, "Discard");
+    assert_eq!(
+        w.app.project.track(track).unwrap(),
+        before.track(track).unwrap()
+    );
+}

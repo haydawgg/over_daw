@@ -453,24 +453,32 @@ impl Kernel for Sampler {
         // region. Report the longer of the two so auto-tail
         // freeze/export never clips either.
         let release_secs = params.get(RELEASE).copied().unwrap_or(0.25).max(0.001);
-        let mut tail = release_secs * self.sample_rate;
-        if params.get(ONE_SHOT).copied().unwrap_or(0.5) > 0.5 {
-            let frames = self.frame_count() as f32;
-            let start = params.get(START).copied().unwrap_or(0.0).clamp(0.0, 1.0) * frames;
-            let end = params.get(END).copied().unwrap_or(1.0).clamp(0.0, 1.0) * frames;
-            let rate_ratio = self.sample_rate / self.pcm_rate.max(1) as f32;
-            // Longest playback is the lowest possible key/pitch: root key 127
-            // with tune +100 cents and full downward bend (key 0). Account
-            // for pitch ratio so pitched-down one-shots are not truncated.
-            let root = params.get(ROOT_KEY).copied().unwrap_or(60.0);
+        let mut tail = f64::from(release_secs * self.sample_rate);
+        if params.get(ONE_SHOT).copied().unwrap_or(0.0) >= 0.5 {
+            let frames = self.frame_count();
+            let start = (params.get(START).copied().unwrap_or(0.0).clamp(0.0, 1.0) * frames as f32)
+                as usize;
+            let end =
+                (params.get(END).copied().unwrap_or(1.0).clamp(0.0, 1.0) * frames as f32) as usize;
+            let end = end.max((start + 1).min(frames));
+            // render() advances by (source Hz / device Hz) * pitch for each
+            // output frame. A source window therefore lasts MORE output
+            // frames when upsampling, not fewer. Use the same pitch range as
+            // the voice (there is no six-octave floor in the renderer).
+            let output_per_source =
+                f64::from(self.sample_rate.max(1.0) as u32) / f64::from(self.pcm_rate.max(1));
+            let root = params
+                .get(ROOT_KEY)
+                .copied()
+                .unwrap_or(60.0)
+                .round()
+                .clamp(0.0, 127.0);
             let tune = params.get(TUNE).copied().unwrap_or(0.0) / 100.0;
-            let min_semitones = (0.0 - root + tune - 12.0).max(-84.0);
-            let min_pitch_ratio = 2.0_f32.powf(min_semitones / 12.0).max(0.015625);
-            tail = tail.max((end - start).max(0.0) / (rate_ratio * min_pitch_ratio));
-            // Slice playback is unity-pitched; cap by the longest slice.
-            for slice in self.slices.iter().flatten() {
-                let length = slice.1.saturating_sub(slice.0) as f32;
-                tail = tail.max(length / rate_ratio.max(f32::EPSILON));
+            let slowest = (f64::from(-root + tune - 12.0) / 12.0).exp2();
+            tail = tail.max(end.saturating_sub(start) as f64 * output_per_source / slowest);
+            // A slice ignores key, tune, bend and the global Start/End window.
+            for &(start, end) in self.slices.iter().flatten() {
+                tail = tail.max(f64::from(end.saturating_sub(start)) * output_per_source);
             }
         }
         tail.ceil() as u32
@@ -668,6 +676,59 @@ mod tests {
         }
         let tail = left.iter().fold(0.0_f32, |peak, s| peak.max(s.abs()));
         assert!(tail < 1e-3, "one-shot voice never finished: {tail}");
+    }
+
+    fn assert_one_shot_tail(sampler: &mut Sampler, params: &[f32], key: u8, expected: usize) {
+        // Compare the advertised duration to a real, released one-shot at its
+        // slowest supported speed. A coherent DC sample makes its end visible.
+        sampler.sync_params(params);
+        sampler.note_on(key, 1.);
+        sampler.note_off(key);
+        let mut left = vec![0.; expected + 8];
+        let mut right = left.clone();
+        sampler.render(params, &mut left, &mut right);
+        assert!(left[expected - 2].abs() > 0.01, "actual voice ended early");
+        assert!(left[expected + 2..].iter().all(|&v| v == 0.));
+        assert_eq!(sampler.tail_frames(params) as usize, expected);
+    }
+
+    #[test]
+    fn one_shot_tail_uses_device_frames_at_the_actual_playback_speed() {
+        let mut params: Vec<f32> = PARAMS.iter().map(|s| s.default as f32).collect();
+        params[ONE_SHOT] = 1.;
+        params[RELEASE] = 0.001;
+        params[ROOT_KEY] = 0.;
+        params[START] = 0.25;
+        params[END] = 0.75;
+        for (source, device) in [(8_000u32, 48_000u32), (48_000, 8_000), (48_000, 48_000)] {
+            let samples = vec![0.35; source as usize / 10];
+            let mut sampler = Sampler::new(device as f32, 512);
+            sampler.load_extra(&pack_sample_state(source, &samples, &samples));
+            sampler.pitch_bend(-12.);
+            // Half of a 100 ms sample, played one octave down, lasts 100 ms.
+            assert_one_shot_tail(&mut sampler, &params, 0, device as usize / 10);
+
+            // A slice ignores pitch/bend and the global window. Make it
+            // longer than that narrowed window's own conservative tail.
+            params[END] = 0.25;
+            sampler.slice_base_key = 36;
+            sampler.slices = vec![Some((source / 40, source / 10))];
+            assert_one_shot_tail(&mut sampler, &params, 36, device as usize * 3 / 40);
+            params[END] = 0.75;
+        }
+    }
+
+    #[test]
+    fn one_shot_tail_covers_low_keys_without_a_render_time_pitch_floor() {
+        let mut params: Vec<f32> = PARAMS.iter().map(|s| s.default as f32).collect();
+        params[ONE_SHOT] = 1.;
+        params[RELEASE] = 0.001;
+        params[ROOT_KEY] = 84.;
+        let mut sampler = Sampler::new(48_000., 512);
+        let pcm = vec![0.35; 64];
+        sampler.load_extra(&pack_sample_state(48_000, &pcm, &pcm));
+        sampler.pitch_bend(-12.);
+        assert_one_shot_tail(&mut sampler, &params, 0, 64 * 256);
     }
 
     #[test]

@@ -101,6 +101,7 @@ impl DawApp {
             return;
         };
         let expected = preview.id().to_owned();
+        let clip_only = preview.exclusively_clip_edits();
         ui.add(
             egui::Label::new(
                 theme::heading(preview.label().trim_start_matches("Co-Producer: ")).size(20.),
@@ -177,7 +178,11 @@ impl DawApp {
                         })
                     });
                 if let Some(viewing) = viewing {
-                    let banner = format!("Staged for {name} · viewing {viewing}");
+                    let banner = if clip_only {
+                        format!("Staged for {name} · viewing {viewing}")
+                    } else {
+                        format!("Includes {name} · viewing {viewing}")
+                    };
                     egui::Frame::new()
                         .fill(theme::alpha(theme::role::SOLO, 24))
                         .inner_margin(4.)
@@ -365,7 +370,11 @@ impl DawApp {
         let blocked = self.preview_blocker(preview);
         let apply_label = if self.coproducer.memory.alternatives().is_empty() {
             if let Some((_, _, name)) = target {
-                format!("Apply to {name}")
+                if clip_only {
+                    format!("Apply to {name}")
+                } else {
+                    "Apply all changes".to_owned()
+                }
             } else {
                 "Apply".to_owned()
             }

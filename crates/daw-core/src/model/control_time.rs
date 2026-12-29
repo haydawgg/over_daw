@@ -628,6 +628,107 @@ pub(super) fn copy_time_setups(
     (entry, resume)
 }
 
+/// Move rotates two adjacent spans. At ALL THREE joins, the incoming music
+/// must hear its own channel setup, even when it lived in another clip. Use
+/// the draft *after* splitting so a generated split chase or a user's point
+/// at the seam takes precedence over any additional inferred setup.
+pub(super) fn move_time_setups(
+    original: &Track,
+    moved: &Track,
+    a: u64,
+    b: u64,
+    c: u64,
+) -> Vec<(u64, Vec<MidiControlPoint>)> {
+    let eligible = |p: &MidiControlPoint| p.kind.is_bank_program() || safe_expression(p.kind);
+    if !original
+        .clips
+        .iter()
+        .any(|clip| !clip.muted && clip.start_tick <= c && clip.control_events.iter().any(eligible))
+    {
+        return Vec::new();
+    }
+    // The caller validates the original and rotated project event budgets
+    // before enumeration. Read effective occurrences, not hidden takes or
+    // trimmed/muted points. Stable sort preserves bank/program wire order.
+    let history = |track: &Track| {
+        let mut points = Vec::new();
+        for clip in track
+            .clips
+            .iter()
+            .filter(|clip| !clip.muted && clip.start_tick <= c)
+        {
+            for (point, local) in clip.iter_control_occurrences() {
+                let tick = clip.start_tick.saturating_add(local);
+                if tick <= c && eligible(point) {
+                    points.push(MidiControlPoint { tick, ..*point });
+                }
+            }
+        }
+        points.sort_by_key(|p| p.dispatch_key());
+        points
+    };
+    let before = history(original);
+    if before.is_empty() {
+        return Vec::new();
+    }
+    let after = history(moved);
+    let chan = original.midi_output_channel;
+    let old_starts = [b, a, c];
+    let starts = [a, a + (c - b), c];
+    let mut channels: [BTreeSet<u8>; 3] = Default::default();
+    let mut observe = |t, ch| {
+        if let Some(i) = starts.partition_point(|&start| start <= t).checked_sub(1) {
+            channels[i].insert(ch);
+        }
+    };
+    for clip in moved.clips.iter().filter(|c| !c.muted) {
+        if clip.start_tick.saturating_add(clip.length_ticks) <= a {
+            continue;
+        }
+        for (note, _, t, _) in clip.iter_note_occurrences() {
+            observe(
+                clip.start_tick.saturating_add(t),
+                note.channel.unwrap_or(chan),
+            );
+        }
+        for (p, t) in clip.iter_control_occurrences() {
+            if eligible(p) {
+                observe(clip.start_tick.saturating_add(t), p.channel.unwrap_or(chan));
+            }
+        }
+    }
+    let desired = old_starts.map(|tick| &before[..before.partition_point(|p| p.tick < tick)]);
+    let edge = starts.map(|tick| {
+        &after[after.partition_point(|p| p.tick < tick)..after.partition_point(|p| p.tick <= tick)]
+    });
+    let mut projected = Vec::new();
+    let mut read = 0;
+    let mut joins = Vec::new();
+    for i in 0..3 {
+        let at = after.partition_point(|p| p.tick < starts[i]);
+        projected.extend_from_slice(&after[read..at]);
+        read = at;
+        let mut setup = copy_join_setup(chan, &projected, desired[i], edge[i], &channels[i]);
+        // Never inject setup on an in-use channel if a later seam has no
+        // observed context to restore. In particular don't manufacture bank
+        // zero, program zero, or arbitrary CC defaults at a former song start.
+        for later in i + 1..3 {
+            protect_unknown_resume(
+                chan,
+                &mut setup,
+                desired[later],
+                edge[later],
+                &channels[later],
+            );
+        }
+        if !setup.is_empty() {
+            projected.extend_from_slice(&setup);
+            joins.push((starts[i], setup));
+        }
+    }
+    joins
+}
+
 /// Known channel-wide state which must survive a destructive ripple cut.
 /// Unlike a trim of one clip, a deleted section can contain an entire setup
 /// clip, and the next ordinary clip can depend on its latched state. Return a

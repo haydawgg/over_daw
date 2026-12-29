@@ -8,6 +8,7 @@ fn write_snapshot(path: &Path, origin: Option<PathBuf>, project: Project) {
     let snapshot = RecoverySnapshot {
         origin,
         origin_modified: None,
+        origin_stamp: None,
         project,
     };
     std::fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
@@ -265,6 +266,7 @@ fn snapshots_from_a_newer_overdaw_are_left_for_that_version() {
     let mut value = serde_json::to_value(RecoverySnapshot {
         origin: None,
         origin_modified: None,
+        origin_stamp: None,
         project: Project::demo_4bar(),
     })
     .unwrap();
@@ -287,6 +289,7 @@ fn a_snapshot_knows_when_its_song_was_saved_again_after_it() {
     let snapshot = RecoverySnapshot {
         origin: Some(song.clone()),
         origin_modified: Some(recorded),
+        origin_stamp: None,
         project: Project::demo_4bar(),
     };
     assert!(!snapshot.origin_changed_on_disk());
@@ -310,7 +313,8 @@ fn written_snapshots_record_when_the_song_was_opened_not_when_they_were_written(
     let dir = tempfile::tempdir().unwrap();
     let song = dir.path().join("Song.overdaw.json");
     std::fs::write(&song, b"{}").unwrap();
-    let opened = file_modified_nanos(&song).unwrap();
+    let opened = FileStamp::read(&song).unwrap();
+    std::fs::write(&song, b"[]").unwrap();
     // Another window saves the song before this session's next snapshot.
     std::fs::File::options()
         .write(true)
@@ -324,6 +328,7 @@ fn written_snapshots_record_when_the_song_was_opened_not_when_they_were_written(
         .unwrap();
     store.reap(true).unwrap().unwrap();
     let written = read_snapshot(&dir.path().join("session-new.json")).unwrap();
-    assert_eq!(written.origin_modified, Some(opened));
+    assert_eq!(written.origin_modified, opened.modified());
+    assert_eq!(written.origin_stamp, Some(opened));
     assert!(written.origin_changed_on_disk());
 }
