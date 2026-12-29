@@ -22,6 +22,7 @@ mod control_time;
 mod instrument;
 mod note_edit;
 mod persistence;
+mod pitch_inversion;
 mod placement;
 pub use placement::{ClipPlacement, TimelineClip};
 mod production;

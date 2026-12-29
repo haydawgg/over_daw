@@ -319,7 +319,11 @@ impl Project {
     /// Mirror targeted pitches about the selection's midpoint pitch.
     /// Returns notes inverted.
     pub fn invert_notes(&mut self, track_id: u64, clip_id: u64, note_ids: &[u64]) -> usize {
-        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+        let Some(track) = self.track_mut(track_id).filter(|t| !t.is_frozen()) else {
+            return 0;
+        };
+        let channel = track.midi_output_channel;
+        let Some(clip) = track.clips.iter_mut().find(|c| c.id == clip_id) else {
             return 0;
         };
         let targeted = Self::targeted_indices(clip, note_ids);
@@ -329,10 +333,13 @@ impl Project {
         ) else {
             return 0;
         };
-        for &idx in &targeted {
-            let note = &mut clip.notes[idx];
-            note.pitch =
-                (i16::from(lo) + i16::from(hi) - i16::from(note.pitch)).clamp(0, 127) as u8;
+        let mirror = |key: u8| (i16::from(lo) + i16::from(hi) - i16::from(key)) as u8;
+        // Remap key pressure against the original voicing, before any notes swap keys.
+        if lo != hi {
+            pitch_inversion::remap_pressure(clip, &targeted, channel, mirror);
+            for &idx in &targeted {
+                clip.notes[idx].pitch = mirror(clip.notes[idx].pitch);
+            }
         }
         targeted.len()
     }
@@ -867,6 +874,12 @@ impl Project {
                 // clamped or altered by humanize.
                 continue;
             }
+            // Stored durations can run past the arrangement boundary. Keep
+            // the portion of a final pickup that was actually audible.
+            let last_keeping_gate = |end: u64| {
+                let audible = note.duration_ticks.max(1).min(end - note.start_tick);
+                end - audible
+            };
             let mut first_start = 0u64;
             let mut last_start = if clip.looped {
                 let remaining = source_end - note.start_tick;
@@ -881,18 +894,13 @@ impl Project {
                     source_end.saturating_sub(timing_ticks).max(note.start_tick)
                 }
             } else {
-                source_end.saturating_sub(1)
+                last_keeping_gate(source_end)
             };
             if tail > 0 && tail < source_end {
                 if note.start_tick < tail {
-                    // Keep hits audible in the cropped last repeat from dropping out.
-                    let remaining = tail - note.start_tick;
-                    let tail_cap = if note.duration_ticks.max(1) < remaining {
-                        tail - note.duration_ticks.max(1)
-                    } else {
-                        tail.saturating_sub(1)
-                    };
-                    last_start = last_start.min(tail_cap);
+                    // Merely retaining the attack can leave just a one-tick
+                    // click. Preserve the audible gate of the cropped copy.
+                    last_start = last_start.min(last_keeping_gate(tail));
                 } else {
                     // Keep hits after the cropped repeat from sneaking into it.
                     first_start = tail;
