@@ -566,6 +566,14 @@ impl DawApp {
         tracks: Option<&[u64]>,
     ) -> Vec<ClapStateSaveFailure> {
         let mut failures = Vec::new();
+        self.clap
+            .pending_param_state
+            .retain(|id, _| self.clap.instances.contains_key(id));
+        let queued = self
+            .audio
+            .engine
+            .as_ref()
+            .is_some_and(|engine| engine.clap_cmd_tx.pending_count() > 0);
         // Read every slot first and write back only the blobs that changed, so tracks
         // still shared with undo snapshots are not copied for nothing.
         let mut changes = Vec::new();
@@ -602,19 +610,22 @@ impl DawApp {
                     }
                     continue;
                 };
-                let result = save_if_needed(loaded, force).map(|r| {
-                    r.map_err(|e| match role {
-                        ClapPluginRole::Instrument => format!("{} instrument: {e}", track.name),
+                let Some(blob) = capture_instance(
+                    loaded,
+                    rec,
+                    &mut self.clap.pending_param_state,
+                    queued,
+                    force,
+                    &mut failures,
+                    || match role {
+                        ClapPluginRole::Instrument => format!("{} instrument", track.name),
                         ClapPluginRole::Effect(index) => {
-                            format!("{} insert {}: {e}", track.name, usize::from(index) + 1)
+                            format!("{} insert {}", track.name, usize::from(index) + 1)
                         }
-                    })
-                });
-                let Some(blob) = apply_snapshot_result(&mut failures, &cfg.plugin_id, result)
-                else {
+                    },
+                ) else {
                     continue;
                 };
-                let blob = compact_with(&cfg.plugin_id, blob, &rec.config.state_blob);
                 if cfg.state_blob.as_ref() != blob.as_slice() {
                     rec.config.state_blob = blob.into();
                     changes.push((track_index, role, rec.config.state_blob.clone()));
@@ -653,12 +664,17 @@ impl DawApp {
                 }
                 continue;
             };
-            let result = save_if_needed(loaded, force)
-                .map(|r| r.map_err(|e| format!("Master insert {}: {e}", index + 1)));
-            let Some(blob) = apply_snapshot_result(&mut failures, &cfg.plugin_id, result) else {
+            let Some(blob) = capture_instance(
+                loaded,
+                rec,
+                &mut self.clap.pending_param_state,
+                queued,
+                force,
+                &mut failures,
+                || format!("Master insert {}", index + 1),
+            ) else {
                 continue;
             };
-            let blob = compact_with(&cfg.plugin_id, blob, &rec.config.state_blob);
             if cfg.state_blob.as_ref() != blob.as_slice() {
                 rec.config.state_blob = blob.into();
                 master_changes.push((index, rec.config.state_blob.clone()));
@@ -1217,6 +1233,45 @@ impl MountBudget {
 /// undo steps never hold the plug-in's inline PCM.
 fn compact_with(plugin_id: &str, saved: Vec<u8>, reference: &[u8]) -> Vec<u8> {
     daw_engine::sample_refs::compact_saved_state(plugin_id, &saved, reference).unwrap_or(saved)
+}
+
+/// A parameter command goes through the audio queue. Its pre-edit
+/// snapshot must never be handed to a preview, export or durable save.
+fn capture_instance(
+    loaded: &mut LoadedClapPlugin,
+    rec: &MountedClapRecord,
+    pending: &mut HashMap<u64, std::sync::Arc<[u8]>>,
+    queued: bool,
+    force: bool,
+    failures: &mut Vec<ClapStateSaveFailure>,
+    label: impl FnOnce() -> String,
+) -> Option<Vec<u8>> {
+    let id = rec.instance_id;
+    let plugin = &rec.config.plugin_id;
+    let waiting = pending.contains_key(&id);
+    let result = if waiting && queued {
+        Some(Err(
+            "Parameter change still queued. Retry after audio processing.".to_owned(),
+        ))
+    } else {
+        save_if_needed(loaded, force || waiting).map(|r| r.map_err(|e| format!("{}: {e}", label())))
+    };
+    let blob = apply_snapshot_result(failures, plugin, result)?;
+    let blob = compact_with(plugin, blob, &rec.config.state_blob);
+    if pending
+        .get(&id)
+        .is_some_and(|old| old.as_ref() == blob.as_slice())
+    {
+        failures.push(ClapStateSaveFailure {
+            plugin_id: plugin.clone(),
+            error:
+                "The plug-in has not captured its new parameter state yet. Retry after processing."
+                    .into(),
+        });
+        return None;
+    }
+    pending.remove(&id);
+    Some(blob)
 }
 
 /// Saves a plug-in's state when forced or when it may have changed.

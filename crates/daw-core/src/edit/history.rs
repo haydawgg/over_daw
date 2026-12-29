@@ -44,6 +44,14 @@ impl Default for UndoHistory {
 }
 
 impl UndoHistory {
+    pub(super) fn snapshots_mut(&mut self) -> impl Iterator<Item = &mut Project> {
+        self.undo_stack
+            .iter_mut()
+            .chain(&mut self.redo_stack)
+            .map(|e| &mut e.project)
+            .chain(&mut self.gesture_start)
+    }
+
     /// Creates an empty undo/redo history retaining up to `capacity` undo entries.
     #[must_use]
     pub fn new(capacity: usize) -> Self {

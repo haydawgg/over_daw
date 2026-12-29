@@ -97,7 +97,7 @@ impl AutomationLane {
     /// Adds breakpoints at `ticks` holding the values the lane plays there now,
     /// so a later splice at those ticks cannot reshape a ramp that crosses them.
     /// Playback is unchanged: the left part of a split curve keeps its exact
-    /// shape and the right part gets the closest bend. Ticks that already hold a
+    /// shape and the right part is approximated by linear subdivisions. Ticks that already hold a
     /// point are left alone.
     pub fn anchor_at(&mut self, ticks: &[u64]) {
         if self.points.is_empty() {
@@ -105,7 +105,39 @@ impl AutomationLane {
         }
         // Values come from the lane as it was, so one anchor's fitted bend
         // cannot shift the value of the next.
-        let anchors: Vec<(u64, f32)> = ticks
+        // A single fitted power curve cannot represent the right side of a
+        // split ramp. Subdivide it against the original lane until the
+        // interpolation error is below the control precision.
+        let mut cuts = ticks.to_vec();
+        for &tick in ticks {
+            let i = self.points.partition_point(|p| p.tick < tick);
+            if i == 0
+                || i == self.points.len()
+                || self.points[i].tick == tick
+                || self.points[i - 1].curve.abs() < 1e-3
+            {
+                continue;
+            }
+            let mut stack = vec![(tick, self.points[i].tick, 0)];
+            while let Some((a, b, depth)) = stack.pop() {
+                if b - a <= 1 || depth >= 10 {
+                    continue;
+                }
+                let mid = a + (b - a) / 2;
+                let va = self.value_at(a).expect("non-empty lane");
+                let vb = self.value_at(b).expect("non-empty lane");
+                let linear = va + (vb - va) * ((mid - a) as f32 / (b - a) as f32);
+                if (linear - self.value_at(mid).expect("non-empty lane")).abs()
+                    > 1e-5 * (vb - va).abs().max(1.)
+                {
+                    cuts.push(mid);
+                    stack.extend([(a, mid, depth + 1), (mid, b, depth + 1)]);
+                }
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        let anchors: Vec<(u64, f32)> = cuts
             .iter()
             .filter_map(|&tick| Some((tick, self.value_at(tick)?)))
             .collect();
@@ -114,7 +146,7 @@ impl AutomationLane {
             if self.points.get(index).is_some_and(|p| p.tick == tick) {
                 continue;
             }
-            let curve = self.split_curve_at(tick);
+            let curve = 0.;
             self.points
                 .insert(index, AutomationPoint { tick, value, curve });
         }

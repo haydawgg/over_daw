@@ -160,6 +160,33 @@ fn timings(times: &[u32]) -> (Option<u32>, Option<u32>) {
 }
 
 impl DawApp {
+    pub(crate) fn stream_heartbeat(&self) -> (&'static str, Option<u64>) {
+        let now = daw_core::monotonic_ns();
+        let block = self
+            .latest_telemetry
+            .as_ref()
+            .filter(|s| s.block_frames > 0 && s.sample_rate > 0);
+        let age = block.map(|s| now.saturating_sub(s.published_at_ns) / 1_000_000);
+        let budget = block.map_or(0., |s| {
+            f64::from(s.block_frames) * 1000. / f64::from(s.sample_rate)
+        });
+        let state = heartbeat(
+            self.audio.host.is_some() && self.audio.engine.is_some(),
+            age,
+            now.saturating_sub(self.reliability.started_ns) / 1_000_000,
+            budget,
+        );
+        (
+            match state {
+                Heartbeat::Offline => "offline",
+                Heartbeat::Starting => "starting",
+                Heartbeat::Stalled => "stalled",
+                Heartbeat::Live => "running",
+            },
+            age,
+        )
+    }
+
     fn reliability_report(&self) -> Report {
         let host = self.audio.host.as_ref();
         let engine = self.audio.engine.as_ref();

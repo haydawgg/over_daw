@@ -575,11 +575,15 @@ mod range_duplicate_tests {
         c.gain = 0.5;
         c.takes = vec![
             daw_core::AudioTake {
+                recording_gaps: Vec::new(),
+                recording_errors: 0,
                 name: "One".into(),
                 file_path: "silent.wav".into(),
                 offset_secs: 1.,
             },
             daw_core::AudioTake {
+                recording_gaps: Vec::new(),
+                recording_errors: 0,
                 name: "Two".into(),
                 file_path: "other.wav".into(),
                 offset_secs: 5.,

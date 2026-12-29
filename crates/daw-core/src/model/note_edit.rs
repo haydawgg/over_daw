@@ -2,6 +2,34 @@
 
 use super::*;
 
+fn move_with_pressure(clip: &mut Clip, id: u64, start: u64, pitch: u8) {
+    let Some(index) = clip.notes.iter().position(|n| n.id == id) else {
+        return;
+    };
+    let original = clip.notes[index];
+    for p in &mut clip.control_events {
+        if p.kind != MidiControlKind::PolyPressure(original.pitch) || p.channel != original.channel
+        {
+            continue;
+        }
+        let owns = |n: &MidiNote| {
+            n.pitch == original.pitch
+                && n.channel == original.channel
+                && p.tick >= n.start_tick
+                && p.tick - n.start_tick < n.duration_ticks
+        };
+        if owns(&original) && !clip.notes.iter().any(|n| n.id != id && owns(n)) {
+            p.tick = start.saturating_add(p.tick - original.start_tick);
+            p.kind = MidiControlKind::PolyPressure(pitch);
+        }
+    }
+    clip.control_events
+        .sort_by_key(|p| (p.tick, p.kind.dispatch_order(), p.channel));
+    let n = &mut clip.notes[index];
+    n.start_tick = start;
+    n.pitch = pitch;
+}
+
 impl Project {
     /// Indices of notes targeted by a transform (`note_ids` empty = all).
     fn targeted_indices(clip: &Clip, note_ids: &[u64]) -> Vec<usize> {
@@ -384,8 +412,7 @@ impl Project {
         if note.start_tick == start_tick && note.pitch == pitch {
             return false;
         }
-        note.start_tick = start_tick;
-        note.pitch = pitch;
+        move_with_pressure(clip, note_id, start_tick, pitch);
         true
     }
 
@@ -424,7 +451,8 @@ impl Project {
                 return false;
             }
         }
-        note.start_tick = target;
+        let pitch = note.pitch;
+        move_with_pressure(clip, note_id, target, pitch);
         true
     }
 
@@ -760,6 +788,7 @@ impl Project {
         joined.active_take = 0;
         joined.trimmed_notes.clear();
         joined.trimmed_control_events.clear();
+        joined.trim_chase_ids.clear();
         joined.trimmed_takes.clear();
         joined.offset_ticks = 0;
         // A joined clip is no longer the earliest clip's loop: keeping its
@@ -906,6 +935,7 @@ impl Project {
         clip.notes.clear();
         clip.trimmed_notes.clear();
         clip.trimmed_control_events.clear();
+        clip.trim_chase_ids.clear();
         clip.trimmed_takes.clear();
         clip.control_events.clear();
         // Takes hold full-pattern snapshots; leaving them would resurrect

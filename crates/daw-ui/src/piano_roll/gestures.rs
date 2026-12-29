@@ -1059,50 +1059,40 @@ impl PianoRollView {
                         let mut moves = Vec::new();
                         for &(nid, orig_start, orig_pitch) in initial_positions.iter() {
                             let new_start = (orig_start as i64 + delta_ticks).max(0) as u64;
-                            // A note with no row here only moves in time.
-                            let Some(orig_row) = row_of(orig_pitch) else {
-                                if project.move_note(track_id, clip_id, nid, new_start, orig_pitch)
-                                {
-                                    out.sequence_dirty = true;
-                                }
-                                continue;
-                            };
-                            let target_row =
-                                (orig_row - delta_rows).clamp(0, row_count as i32 - 1) as usize;
-                            // Scale Lock snaps every moved note, not just
-                            // the pointer's row (identity when unlocked).
-                            let raw_pitch = self.visible_pitches[target_row];
-                            let new_pitch = match scale_lock {
-                                Some((root, kind)) => {
-                                    let snapped = nearest_scale_pitch(raw_pitch, root, kind);
-                                    if matches!(
-                                        self.pitch_view_mode,
-                                        PitchViewMode::FoldUsed | PitchViewMode::DrumKit
-                                    ) {
-                                        constrain_to_visible(snapped, &self.visible_pitches)
-                                    } else {
-                                        snapped
+                            // Resolve all destinations before remapping shared key pressure.
+                            let new_pitch = if let Some(orig_row) = row_of(orig_pitch) {
+                                let target_row =
+                                    (orig_row - delta_rows).clamp(0, row_count as i32 - 1) as usize;
+                                // Scale Lock snaps every moved note, not just
+                                // the pointer's row (identity when unlocked).
+                                let raw_pitch = self.visible_pitches[target_row];
+                                match scale_lock {
+                                    Some((root, kind)) => {
+                                        let snapped = nearest_scale_pitch(raw_pitch, root, kind);
+                                        if matches!(
+                                            self.pitch_view_mode,
+                                            PitchViewMode::FoldUsed | PitchViewMode::DrumKit
+                                        ) {
+                                            constrain_to_visible(snapped, &self.visible_pitches)
+                                        } else {
+                                            snapped
+                                        }
                                     }
+                                    None => raw_pitch,
                                 }
-                                None => raw_pitch,
+                            } else {
+                                orig_pitch
                             };
-                            let old = project
-                                .clip(track_id, clip_id)
-                                .filter(|c| !c.control_events.is_empty())
-                                .and_then(|c| c.notes.iter().find(|n| n.id == nid))
-                                .copied();
-                            if project.move_note(track_id, clip_id, nid, new_start, new_pitch) {
+                            if let Some(note) = project
+                                .clip_mut(track_id, clip_id)
+                                .and_then(|c| c.notes.iter_mut().find(|note| note.id == nid))
+                                && (note.start_tick != new_start || note.pitch != new_pitch)
+                            {
+                                let old = *note;
+                                note.start_tick = new_start;
+                                note.pitch = new_pitch;
+                                moves.push((old, *note));
                                 out.sequence_dirty = true;
-                                if let Some(note) = old {
-                                    moves.push((
-                                        note,
-                                        MidiNote {
-                                            start_tick: new_start,
-                                            pitch: new_pitch,
-                                            ..note
-                                        },
-                                    ));
-                                }
                             }
                         }
                         if let Some(clip) = project.clip_mut(track_id, clip_id) {

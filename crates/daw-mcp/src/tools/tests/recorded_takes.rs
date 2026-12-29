@@ -145,6 +145,8 @@ fn recorded_takes_audio_swipe_changes_only_the_middle_of_a_real_wav() {
         .into_iter()
         .enumerate()
         .map(|(i, offset_secs)| AudioTake {
+            recording_gaps: Vec::new(),
+            recording_errors: 0,
             name: format!("Pass {}", i + 1),
             file_path: src.to_string_lossy().into_owned(),
             offset_secs,
@@ -207,6 +209,8 @@ fn recorded_takes_linked_microphones_all_or_none_and_precise_targets() {
             .into_iter()
             .enumerate()
             .map(|(i, offset_secs)| AudioTake {
+                recording_gaps: Vec::new(),
+                recording_errors: 0,
                 name: format!("Take {}", i + 1),
                 file_path: "source.wav".into(),
                 offset_secs,

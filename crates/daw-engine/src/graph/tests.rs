@@ -4834,7 +4834,11 @@ fn two_sidechained_inserts_preserve_impulse_shape() {
 fn cross_pass_sidechain_impulse_alignment() {
     use crate::clap_host::LoadedClapPlugin;
 
-    fn render_pad_stem(source_from_group: bool, with_sidechain: bool) -> (Vec<f32>, usize) {
+    fn render_pad_stem(
+        source_from_group: bool,
+        with_sidechain: bool,
+        offline_block: Option<usize>,
+    ) -> (Vec<f32>, usize) {
         let mut project = Project::demo_4bar();
         project.transport.loop_region.enabled = false;
         project.master_volume = 1.0;
@@ -4855,6 +4859,9 @@ fn cross_pass_sidechain_impulse_alignment() {
         project.track_mut(group).unwrap().volume = if source_from_group { 1.0 } else { 0.0 };
 
         let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        if offline_block.is_some() {
+            engine.disable_clap_swap_budget();
+        }
         let mut loaded = Vec::new();
         if !source_from_group {
             // Match the cross-pass detector level: the latent group
@@ -4947,7 +4954,7 @@ fn cross_pass_sidechain_impulse_alignment() {
         engine.set_stem_taps(&[pad]);
         channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
         let mut out = vec![0.0_f32; 96_000 * 2];
-        for chunk in out.chunks_mut(128 * 2) {
+        for chunk in out.chunks_mut(offline_block.unwrap_or(128) * 2) {
             engine.render_interleaved_f32(chunk, 2);
         }
         let latency = engine.output_latency_frames();
@@ -4981,10 +4988,20 @@ fn cross_pass_sidechain_impulse_alignment() {
         panic!("no ducking detected");
     }
 
-    let (cross_ducked, cross_latency) = render_pad_stem(true, true);
-    let (cross_plain, _) = render_pad_stem(true, false);
-    let (ref_ducked, ref_latency) = render_pad_stem(false, true);
-    let (ref_plain, _) = render_pad_stem(false, false);
+    // Changing the last sub-slice must not change the offline latency or splice the tap.
+    let (full, latency) = render_pad_stem(true, true, Some(128));
+    let (partial, partial_latency) = render_pad_stem(true, true, Some(97));
+    assert_eq!(latency, partial_latency);
+    let peak_error = full
+        .iter()
+        .zip(&partial)
+        .map(|(a, b)| (a - b).abs())
+        .fold(0_f32, f32::max);
+    assert!(peak_error < 1e-5, "cross-pass partition error {peak_error}");
+    let (cross_ducked, cross_latency) = render_pad_stem(true, true, None);
+    let (cross_plain, _) = render_pad_stem(true, false, None);
+    let (ref_ducked, ref_latency) = render_pad_stem(false, true, None);
+    let (ref_plain, _) = render_pad_stem(false, false, None);
     let cross_onset = duck_onset(&cross_ducked, &cross_plain) as i64 - cross_latency as i64;
     let ref_onset = duck_onset(&ref_ducked, &ref_plain) as i64 - ref_latency as i64;
     assert!(

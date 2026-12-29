@@ -345,3 +345,28 @@ fn renders_are_deterministic() {
     let b = render(&project, &dir.join("b.wav"));
     assert!(null_diff_dbfs(&a, &b) < -140.0);
 }
+
+#[test]
+fn neutral_cross_pass_detector_nulls_against_the_dry_mix() {
+    let scratch = tempfile::tempdir().unwrap();
+    let dir = scratch.path();
+    let mut project = fixture("sidechain_from_group", dir);
+    let mut compressor = project.tracks[0].clap_effects.pop().unwrap();
+    compressor.state_blob =
+        daw_plugins::preset_state("org.overdaw.compressor", &[(1, 1.), (5, 0.), (6, 1.)])
+            .unwrap()
+            .into();
+    for bpm in [120., 112.] {
+        project.transport.bpm = bpm;
+        let dry = render(&project, &dir.join(format!("dry-{bpm}.wav")));
+        project.tracks[0].clap_effects.push(compressor);
+        let detector = render(&project, &dir.join(format!("detector-{bpm}.wav")));
+        compressor = project.tracks[0].clap_effects.pop().unwrap();
+        assert_eq!(dry.len(), detector.len());
+        let error = null_diff_dbfs(&dry, &detector);
+        assert!(
+            error < -140.,
+            "neutral detector at {bpm} BPM, peak error {error} dBFS"
+        );
+    }
+}

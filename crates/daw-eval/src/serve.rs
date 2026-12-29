@@ -56,6 +56,7 @@ impl Session {
             "previews_applied": self.previews_applied,
             "preview_apply_failed": self.apply_failed,
             "pending_preview": host.has_pending_preview(),
+            "save_pending":host.save_pending(),
             "undo_depth": host.undo_depth(),
             "by_tool": self.by_tool,
             "failed_by_tool": self.failed_by_tool,
@@ -90,7 +91,7 @@ pub fn serve(
 ) -> io::Result<Session> {
     let started = Instant::now();
     let mut session = Session::default();
-    let opened = host.project().clone();
+
     let mut log = match &outputs.log {
         Some(path) => Some(io::BufWriter::new(std::fs::File::create(path)?)),
         None => None,
@@ -124,11 +125,11 @@ pub fn serve(
             log.flush()?;
         }
     }
-    // Reading a song must not rewrite its file.
-    if *host.project() != opened {
-        report(host.save(), "save the project");
-    }
+    // Only retry an edit which was never persisted. A clean session
+    // must never overwrite changes made by another window at shutdown.
+    let saved = host.finish_save();
     write_session(host, &session, outputs);
+    saved?;
     Ok(session)
 }
 
@@ -157,7 +158,20 @@ fn one(
     let args = req.params.get("arguments").cloned();
     let revision = host.revision();
     let t0 = Instant::now();
-    let reply = handle_request(host, req).map(to_value);
+    let mut reply = handle_request(host, req).map(to_value);
+    if host.revision() != revision
+        && let Err(e) = host.save()
+    {
+        let message = format!(
+            "Edit is in memory only. Project save failed: {e}. Keep this session open and restore write access."
+        );
+        if reply.is_some() {
+            reply = Some(
+                json!({"jsonrpc":"2.0","id":id,"result":{"isError":true,"content":[{"type":"text","text":message}]}}),
+            );
+        }
+        eprintln!("{message}");
+    }
     let ms = t0.elapsed().as_millis() as u64;
     if tool.is_none() && resource.is_none() {
         return reply;
@@ -222,9 +236,7 @@ fn one(
             "write the call log",
         );
     }
-    if host.revision() != revision {
-        report(host.save(), "save the project");
-    }
+
     write_session(host, session, outputs);
     reply
 }
@@ -275,6 +287,41 @@ fn report(result: io::Result<()>, what: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conflicting_save_reports_failure_and_preserves_both_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("song.json");
+        let mut host = HeadlessHost::new(HeadlessHost::empty_project(), Some(path.clone()), vec![]);
+        std::fs::write(&path, b"replaced by another editor").unwrap();
+        let input = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_track","arguments":{"name":"Recovery"}}}"#;
+        let mut out = Vec::new();
+        let err = serve(
+            &mut host,
+            input.as_bytes(),
+            &mut out,
+            &Outputs {
+                log: None,
+                session: None,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("recovered to"));
+        let reply: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(reply["result"]["isError"], true);
+        assert_eq!(std::fs::read(&path).unwrap(), b"replaced by another editor");
+        let recovery = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|f| f.unwrap().path())
+            .find(|p| p != &path)
+            .unwrap();
+        let project = daw_core::Project::load_from_file(&recovery).unwrap();
+        assert!(project.tracks.iter().any(|t| t.name == "Recovery"));
+        std::fs::remove_file(&path).unwrap();
+        host.finish_save().unwrap();
+        assert!(!host.save_pending());
+        assert!(path.exists());
+    }
 
     #[test]
     fn serves_tools_saves_edits_and_logs_the_session() {

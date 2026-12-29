@@ -1076,11 +1076,15 @@ mod tests {
         let clip = app.project.audio_clip_mut(track, clip_id).unwrap();
         clip.takes = vec![
             daw_core::AudioTake {
+                recording_gaps: Vec::new(),
+                recording_errors: 0,
                 name: "Take 1".to_owned(),
                 file_path: "present.wav".to_owned(),
                 offset_secs: 0.0,
             },
             daw_core::AudioTake {
+                recording_gaps: Vec::new(),
+                recording_errors: 0,
                 name: "Take 2".to_owned(),
                 file_path: missing.to_string_lossy().into_owned(),
                 offset_secs: 0.2,

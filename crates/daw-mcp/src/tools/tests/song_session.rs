@@ -95,6 +95,31 @@ fn note_tick_aliases_do_not_multiply_by_ppq_and_glide_is_atomic() {
 }
 
 #[test]
+fn glide_rejects_a_note_held_from_the_previous_repeat() {
+    let mut h = empty();
+    let t = h.project.add_track("Lead").unwrap();
+    let c = h.project.add_clip(t, "Repeat", 0, 1920).unwrap();
+    let clip = h.project.clip_mut(t, c).unwrap();
+    clip.looped = true;
+    clip.loop_length_ticks = Some(960);
+    let a = h.project.add_note(t, c, 69, 90, 480, 240).unwrap();
+    h.project.add_note(t, c, 60, 90, 840, 60).unwrap();
+    for (tick, value) in [(700, 0), (800, 127)] {
+        h.project
+            .add_control_point(
+                t,
+                c,
+                daw_core::MidiControlKind::ControlChange(64),
+                tick,
+                value,
+            )
+            .unwrap();
+    }
+    let err=call(&mut h,"write_pitch_glide",json!({"track_id":t,"clip_id":c,"note_id":a,"semitones":2.0,"duration_ticks":120,"edit_all_repeats":true})).unwrap_err();
+    assert!(err.contains("previous loop"), "{err}");
+}
+
+#[test]
 fn write_pitch_glide_rejects_notes_sustained_by_cc64_and_allows_released_ones() {
     let mut h = empty();
     let t = h.project.add_track("Lead").unwrap();

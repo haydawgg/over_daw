@@ -34,6 +34,7 @@ impl TrackMixer {
             send_scratch_r: vec![0.0; MAX_BLOCK_FRAMES],
             sc_scratch_r: vec![0.0; MAX_BLOCK_FRAMES],
             master_sc_frames: 0,
+            offline_sidechains: false,
             last_render_frames: 0,
             plan: plan_cache::PlanCache::new(),
             // Sized for the longest path plus the whole master insert rack;

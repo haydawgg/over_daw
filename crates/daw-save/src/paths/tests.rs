@@ -121,6 +121,8 @@ fn saved_paths_are_relative_and_resolve_after_the_folder_moves() {
         .unwrap()
         .takes
         .push(daw_core::AudioTake {
+            recording_gaps: Vec::new(),
+            recording_errors: 0,
             name: "Take 2".into(),
             file_path: take.to_string_lossy().into_owned(),
             offset_secs: 0.,
@@ -229,6 +231,8 @@ fn save_relativization_skips_cow_clone_for_normalized_tracks() {
         .unwrap()
         .takes
         .push(daw_core::AudioTake {
+            recording_gaps: Vec::new(),
+            recording_errors: 0,
             name: "Alt".to_owned(),
             file_path: "Media/alt.wav".to_owned(),
             offset_secs: 0.0,

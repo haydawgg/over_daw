@@ -122,6 +122,11 @@ pub struct HostRuntimeStatus {
     pub metronome_enabled: bool,
     pub metronome_gain: f32,
     pub audio_online: bool,
+    pub audio_configured: bool,
+    pub stream_state: Option<&'static str>,
+    pub stream_errors: u64,
+    pub last_stream_error: Option<String>,
+    pub last_callback_age_ms: Option<u64>,
     pub active_voices: u32,
     pub peak_left: f32,
     pub peak_right: f32,
@@ -611,6 +616,8 @@ fn handle_batch(
                         .clone();
                 }
             }
+            crate::validate::validate_tool_args(tool, &tool_args)
+                .map_err(|e| batch_error(index, tool, "", &e))?;
             // Live runs report a no-op too; it used to be flagged only in dry runs,
             // so an applied action that changed nothing looked like a real edit.
             let before = project.clone();
@@ -663,6 +670,25 @@ fn handle_batch(
     )
 }
 
+/// Additional media needed for racks created before pad references
+/// stored their frame counts. Desktop decodes these on the sample worker.
+pub fn unmeasured_rack_paths(project: &Project, args: &Map<String, Value>) -> Vec<String> {
+    let Some(cfg) = resolve_track_id(project, args, "track")
+        .ok()
+        .and_then(|id| project.track(id))
+        .and_then(|t| t.clap_instrument.as_ref())
+        .filter(|c| c.plugin_id == DRUM_RACK_ID)
+    else {
+        return Vec::new();
+    };
+    let replaced = args.get("pad").and_then(|p| resolve_drum_rack_pad(p).ok());
+    daw_engine::sample_refs::unmeasured_pad_refs(&cfg.state_blob)
+        .into_iter()
+        .filter(|(i, _)| Some(*i) != replaced)
+        .map(|(_, r)| r.path)
+        .collect()
+}
+
 fn predecode_sample(
     host: &mut impl LiveHostBackend,
     tool: &str,
@@ -696,6 +722,20 @@ fn predecode_sample(
         };
         (p, MAX_PAD_FRAMES)
     };
+    if !timeline {
+        for other in unmeasured_rack_paths(host.project(), args) {
+            decode_once(host, &other, MAX_PAD_FRAMES, decoded)?;
+        }
+    }
+    decode_once(host, path, limit, decoded)
+}
+
+fn decode_once(
+    host: &mut impl LiveHostBackend,
+    path: &str,
+    limit: usize,
+    decoded: &mut HashMap<String, Arc<DecodedAudio>>,
+) -> Result<(), String> {
     if let Some(audio) = decoded.get(path) {
         if audio.frame_count() > limit {
             return Err("Sample exceeds this destination's frame limit".into());
@@ -930,6 +970,7 @@ fn build_session_overview(host: &impl LiveHostBackend) -> Value {
             "mono": project.master_mono,
             "effects": project.master_effects.iter().enumerate().map(|(idx, cfg)| json!({
                 "effect_index": idx,
+                "sidechain_track_id":cfg.sidechain_track_id,
                 "plugin_id": cfg.plugin_id,
                 "name": cfg.plugin_name,
                 "bypassed": cfg.bypassed,
@@ -948,7 +989,18 @@ fn build_session_overview(host: &impl LiveHostBackend) -> Value {
 
 fn session_warnings(runtime: &HostRuntimeStatus) -> Vec<String> {
     let mut warnings = Vec::new();
-    if !runtime.audio_online {
+    if let Some(err) = &runtime.last_stream_error {
+        warnings.push(format!(
+            "Audio stream reported {} errors. Latest error: {err}",
+            runtime.stream_errors
+        ));
+    }
+    if runtime.audio_configured && !runtime.audio_online {
+        warnings.push(format!(
+            "Audio output is configured but the stream is {}.",
+            runtime.stream_state.unwrap_or("unavailable")
+        ));
+    } else if !runtime.audio_online {
         warnings.push(
             "Audio engine is offline; transport playback will not advance until an audio device starts (project edits and offline bounce_and_analyze still work)."
                 .to_owned(),
@@ -1029,6 +1081,7 @@ fn summarize_track(track: &Track, meter: &daw_core::SignatureMap) -> Value {
         "volume": track.volume,
         "pan": track.pan,
         "muted": track.muted,
+        "phase_invert":track.phase_invert,
         "solo": track.solo,
         "frozen": track.is_frozen(),
         "output_bus": track.output_bus,
@@ -1470,21 +1523,18 @@ fn set_plugin_params(
     // Only the parameters this call changed: echoing a whole synth's table
     // back after every knob move would cost an agent hundreds of KiB.
     let after = host.list_slot_params(track_id, role)?;
-    let params: Vec<ParamDto> = edit
-        .updates
+    let params: Vec<_> = after
         .iter()
-        .filter_map(|&(target_id, target_val)| {
-            let mut dto = after.iter().find(|p| p.id == target_id)?.clone();
-            if (dto.value - target_val).abs() > 1e-6 {
-                // The plug-in has not reported the new value back yet.
-                dto.value = target_val;
-                dto.display = format!("{target_val:.4}");
-            }
-            Some(dto)
-        })
+        .filter(|p| edit.updates.iter().any(|(id, _)| *id == p.id))
         .collect();
+    let pending = edit.updates.iter().any(|(id, v)| {
+        !params
+            .iter()
+            .any(|p| p.id == *id && (p.value - v).abs() <= 1e-6)
+    });
     let mut report = edit.report();
     report["params"] = json!(params);
+    report["readback_pending"] = json!(pending);
     Ok(report)
 }
 
@@ -1492,6 +1542,18 @@ fn handle_transport(
     host: &mut impl LiveHostBackend,
     args: &Map<String, Value>,
 ) -> Result<Value, String> {
+    if [
+        args.contains_key("action") || args.contains_key("position"),
+        args.contains_key("loop_enabled"),
+        args.contains_key("metronome_enabled") || args.contains_key("metronome_gain"),
+    ]
+    .into_iter()
+    .filter(|b| *b)
+    .count()
+        > 1
+    {
+        return Err("Send transport, loop and metronome commands separately".into());
+    }
     if let Some(action) = args.get("action").and_then(Value::as_str) {
         let normalized = action.trim().to_ascii_lowercase();
         let cmd = match normalized.as_str() {
@@ -2024,7 +2086,18 @@ fn action_set_sidechain(
     args: &Map<String, Value>,
     discovered: &[DiscoveredClapPlugin],
 ) -> Result<Value, String> {
-    let track_id = resolve_track_id(project, args, "track")?;
+    if args.contains_key("source_track") == args.contains_key("source_track_id") {
+        return Err("Specify one sidechain source or explicit null to disconnect".into());
+    }
+    let track_id = if args
+        .get("track")
+        .and_then(Value::as_str)
+        .is_some_and(|s| s.eq_ignore_ascii_case("master"))
+    {
+        MASTER_BUS_ID
+    } else {
+        resolve_track_id(project, args, "track")?
+    };
     let source_id = match args
         .get("source_track")
         .or_else(|| args.get("source_track_id"))
@@ -2038,16 +2111,20 @@ fn action_set_sidechain(
         }
         _ => None,
     };
-    let track = project
-        .track_mut(track_id)
-        .ok_or_else(|| format!("track {track_id} not found"))?;
+    let effects = if track_id == MASTER_BUS_ID {
+        &mut project.master_effects
+    } else {
+        &mut project
+            .track_mut(track_id)
+            .ok_or("Unknown sidechain target")?
+            .clap_effects
+    };
     let effect_index = match args.get("effect_index").and_then(Value::as_u64) {
         Some(index) => index as usize,
         // Without an index, pick the one insert this can apply to rather than
         // silently wiring slot 0, which may be an EQ that ignores the input.
         None => {
-            let candidates: Vec<usize> = track
-                .clap_effects
+            let candidates: Vec<usize> = effects
                 .iter()
                 .enumerate()
                 .filter(|(_, cfg)| match source_id {
@@ -2075,8 +2152,7 @@ fn action_set_sidechain(
             }
         }
     };
-    let cfg = track
-        .clap_effects
+    let cfg = effects
         .get_mut(effect_index)
         .ok_or_else(|| format!("no insert effect at index {effect_index}"))?;
     if source_id.is_some() && sidechain_capable(&cfg.plugin_id, discovered) == Some(false) {
@@ -2171,8 +2247,19 @@ fn action_set_tempo_meter_loop(
             return Err("bpm must be finite".to_owned());
         }
         let before = project.tempo_map();
-        project.transport.bpm = clamp_bpm(bpm);
-        project.retime_audio_for_tempo(&before);
+        let mut trial = project.clone();
+        trial.transport.bpm = clamp_bpm(bpm);
+        trial.retime_audio_for_tempo(&before);
+        for t in project.tracks.iter().filter(|t| t.edit_group != 0) {
+            for c in &t.audio_clips {
+                if project.linked_audio_members(t.id, c.id).is_some()
+                    && trial.linked_audio_members(t.id, c.id).is_none()
+                {
+                    return Err("Tempo change would misalign linked microphones. Match Follow Tempo settings first.".into());
+                }
+            }
+        }
+        *project = trial;
     }
     if let Some(sig_val) = args.get("time_signature") {
         let sig = parse_time_signature(sig_val)?;
@@ -2311,6 +2398,18 @@ fn action_upsert_drum_pattern(
         }
         pattern.length = len_u8;
     } else if let Some(bars) = args.get("bars").and_then(Value::as_u64) {
+        let meter = project.signature_map();
+        let first = meter.bar_index(start_tick);
+        if bars > 4
+            || (0..bars).any(|i| {
+                meter
+                    .bar_tick(first + i + 1)
+                    .saturating_sub(meter.bar_tick(first + i))
+                    != 3840
+            })
+        {
+            return Err("Use explicit step length instead of bars outside full 4/4 bars".into());
+        }
         pattern.length = match bars {
             1 => 16,
             2 => 32,
@@ -3388,6 +3487,24 @@ fn action_load_drum_rack_pad(
     }
 
     let mut meta: DrumPadMeta = pad_metas(&cfg.state_blob)[pad].clone();
+    if args
+        .get("choke_group")
+        .and_then(Value::as_u64)
+        .is_some_and(|v| v > 4)
+    {
+        return Err("choke_group must be 0..4".into());
+    }
+    let start = args
+        .get("start_frac")
+        .and_then(Value::as_f64)
+        .map_or(meta.start_frac, |v| v as f32);
+    let end = args
+        .get("end_frac")
+        .and_then(Value::as_f64)
+        .map_or(meta.end_frac, |v| v as f32);
+    if start >= end {
+        return Err("Pad start_frac must be below end_frac".into());
+    }
     let tune_to = args.get("tune_to").map(|v| {
         v.as_str()
             .map(str::trim)
@@ -3418,7 +3535,17 @@ fn action_load_drum_rack_pad(
                 "sample {path_str:?} is too long for a drum pad ({frames} frames, max {MAX_PAD_FRAMES})"
             ));
         }
-        let other_frames: usize = pad_sample_frames(&cfg.state_blob)
+        let mut counts = pad_sample_frames(&cfg.state_blob);
+        for (index, reference) in daw_engine::sample_refs::unmeasured_pad_refs(&cfg.state_blob) {
+            if index != pad {
+                let audio=decoded_samples.get(&reference.path).ok_or("Cannot verify the existing drum rack sample budget. Reload the referenced pad.")?;
+                counts[index] = audio
+                    .frame_count()
+                    .saturating_sub(reference.start_frame as usize)
+                    .min(MAX_PAD_FRAMES);
+            }
+        }
+        let other_frames: usize = counts
             .iter()
             .enumerate()
             .filter(|(idx, _)| *idx != pad)
@@ -3452,8 +3579,16 @@ fn action_load_drum_rack_pad(
             tuning = json!({"detected":format_pitch(detected.round().clamp(0.0, 127.0) as u8),
                 "detected_cents":((detected - detected.round()) * 100.0).round(),"target":target,"semitones":meta.pitch_semitones});
         }
-        cfg.state_blob =
-            set_pad_sample_ref(&cfg.state_blob, pad, &meta, SampleRef::whole(path_str)).into();
+        cfg.state_blob = set_pad_sample_ref(
+            &cfg.state_blob,
+            pad,
+            &meta,
+            SampleRef {
+                frames: frames as u32,
+                ..SampleRef::whole(path_str)
+            },
+        )
+        .into();
     } else {
         if tune_to.is_some() {
             return Err("tune_to needs sample_path so the sample's pitch can be measured".into());
@@ -3472,6 +3607,7 @@ fn action_load_drum_rack_pad(
         "sample_path": ref_path,
         "sample_rate": meta.sample_rate,
         "frames": meta.frame_count,
+        "rack_frame_limit":MAX_RACK_TOTAL_FRAMES,
         "gain_db": meta.gain_db,
         "pan": meta.pan,
         "pitch_semitones": meta.pitch_semitones,
@@ -3520,7 +3656,7 @@ fn apply_pad_meta_overrides(meta: &mut DrumPadMeta, args: &Map<String, Value>) {
         meta.solo = b;
     }
     if let Some(c) = args.get("choke_group").and_then(Value::as_u64) {
-        meta.choke_group = c.min(16) as u8;
+        meta.choke_group = c as u8;
     }
 }
 
@@ -3684,6 +3820,14 @@ fn resolve_target_slot(
         .unwrap_or(if is_master { "effect" } else { "instrument" })
         .trim()
         .to_ascii_lowercase();
+    if let Some(i) = args.get("effect_index").and_then(Value::as_u64)
+        && (matches!(slot_str.as_str(), "instrument" | "inst")
+            || slot_str
+                .strip_prefix("effect:")
+                .is_some_and(|v| v.trim().parse::<u64>().ok() != Some(i)))
+    {
+        return Err("Conflicting slot and effect_index".into());
+    }
     let role = if matches!(slot_str.as_str(), "instrument" | "inst") && !is_master {
         ClapPluginRole::Instrument
     } else if let Some(idx_str) = slot_str.strip_prefix("effect:") {

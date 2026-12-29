@@ -6,8 +6,36 @@ use std::path::Path;
 fn outside(mut project: Project, [start, end]: [u64; 2]) -> Project {
     // Allocating IDs for new notes inside the selection is harmless.
     project.next_id = 0;
+    // Only strip interior points when both bounding points survive.
+    // The left value and right value/curve still govern protected audio.
+    let project_lane = |lane: &mut daw_core::AutomationLane| {
+        if lane.enabled
+            && [start, end]
+                .into_iter()
+                .all(|at| lane.points.binary_search_by_key(&at, |p| p.tick).is_ok())
+        {
+            lane.points.retain_mut(|point| {
+                if point.tick == start {
+                    point.curve = 0.;
+                }
+                point.tick <= start || point.tick >= end
+            });
+        }
+    };
+    project_lane(&mut project.master_volume_automation);
+    for param in &mut project.master_param_automation {
+        project_lane(&mut param.lane);
+    }
     let inside = |at: u64, len: u64| at >= start && at < end && at.saturating_add(len) <= end;
     for t in &mut project.tracks {
+        project_lane(&mut t.volume_automation);
+        project_lane(&mut t.pan_automation);
+        for s in &mut t.send_automation {
+            project_lane(&mut s.lane);
+        }
+        for p in &mut t.param_automation {
+            project_lane(&mut p.lane);
+        }
         t.audio_clips.retain_mut(|c| {
             if inside(c.start_tick, c.length_ticks) {
                 return false;
@@ -64,6 +92,20 @@ fn outside(mut project: Project, [start, end]: [u64; 2]) -> Project {
     project
 }
 
+// A generated MIDI variation cannot stand in for an automation edit.
+fn automation_changed(a: &Project, b: &Project) -> bool {
+    a.master_volume_automation != b.master_volume_automation
+        || a.master_param_automation != b.master_param_automation
+        || a.tracks.iter().any(|t| {
+            b.track(t.id).is_none_or(|other| {
+                t.volume_automation != other.volume_automation
+                    || t.pan_automation != other.pan_automation
+                    || t.send_automation != other.send_automation
+                    || t.param_automation != other.param_automation
+            })
+        })
+}
+
 fn compare_audio(
     original: &Path,
     proposed: &Path,
@@ -116,9 +158,14 @@ fn compare_audio_within(
                 .unwrap_or(0);
             if x != y && !(start..end).contains(&frame) {
                 return Err(format!(
-                    "Audio changes {} the selection at {:.3} s. Check note releases, effects and drum tails.",
+                    "Audio changes {} the selection at {:.3} s. {}",
                     if frame < start { "before" } else { "after" },
-                    frame as f64 / f64::from(RATE)
+                    frame as f64 / f64::from(RATE),
+                    if frame < start {
+                        "Limiter or effect lookahead can affect earlier samples. Choose an earlier review start to include them."
+                    } else {
+                        "Check note releases, effects and drum tails."
+                    }
                 ));
             }
         }
@@ -636,7 +683,10 @@ pub(super) fn verify(
         let Some(reason) = verdicts[i].blocked.clone() else {
             continue;
         };
-        if briefs[i - 1].exact || verdicts[i].intent["preserved"] == false {
+        if automation_changed(&base, &projects[i])
+            || briefs[i - 1].exact
+            || verdicts[i].intent["preserved"] == false
+        {
             continue;
         }
         // Never fabricate an unrelated MIDI edit when repairing an audio-only proposal.
@@ -744,7 +794,11 @@ pub(super) fn verify(
         .map(|p| critique::Phrase::read(p, range))
         .collect();
     for i in 2..projects.len() {
-        if briefs[i - 1].exact || verdicts[i].blocked.is_some() || verdicts[i].repair.is_some() {
+        if automation_changed(&base, &projects[i])
+            || briefs[i - 1].exact
+            || verdicts[i].blocked.is_some()
+            || verdicts[i].repair.is_some()
+        {
             continue;
         }
         let Some(goal) = briefs[i - 1]
@@ -850,6 +904,23 @@ mod tests {
             projects[2].clip(track, clip).unwrap().notes[1].start_tick,
             1120
         );
+    }
+
+    #[test]
+    fn only_pinned_automation_can_be_local_and_midi_repair_cannot_replace_it() {
+        let mut p = Project::demo_4bar();
+        let lane = &mut p.tracks[0].volume_automation;
+        lane.enabled = true;
+        for tick in [0, 3840, 6720, 7680, 11520] {
+            lane.insert_point(tick, 0.45);
+        }
+        let range = [3840, 7680];
+        let mut edit = p.clone();
+        edit.tracks[0].volume_automation.insert_point(4800, 0.1);
+        assert!(automation_changed(&p, &edit));
+        assert_eq!(outside(p.clone(), range), outside(edit.clone(), range));
+        edit.tracks[0].volume_automation.insert_point(3840, 0.2);
+        assert_ne!(outside(p, range), outside(edit, range));
     }
 
     #[test]

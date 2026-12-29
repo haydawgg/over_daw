@@ -12,6 +12,7 @@ pub(super) struct Snapshot {
     project: Project,
     /// What a first page asked for, so its later pages find it again.
     query: Option<Value>,
+    scope: (Option<u64>, Option<u64>, u64),
     /// The version a paged change list started from this cursor runs up to.
     /// Every page reads the same list even if the song changes meanwhile.
     pages_to: Option<Box<(String, Project)>>,
@@ -53,7 +54,29 @@ pub(super) fn read(
     let blocker = host.edit_blocker();
     let access = host.session_access();
     let (selected, clip) = host.selection();
-    let p = host.project().clone();
+    let mut query = Value::Object(a.clone());
+    let q = query.as_object_mut().unwrap();
+    q.remove("offset");
+    q.remove("note_offset");
+    let continuation = !a.contains_key("since")
+        && ["offset", "note_offset"]
+            .iter()
+            .any(|k| a.get(*k).and_then(Value::as_u64).unwrap_or(0) > 0);
+    let prior = if continuation {
+        host.memory()
+            .context
+            .iter()
+            .find(|s| s.query.as_ref() == Some(&query))
+            .map(|s| (s.project.clone(), s.scope))
+    } else {
+        None
+    };
+    let (p, (selected, clip, playhead)) = prior.unwrap_or_else(|| {
+        (
+            host.project().clone(),
+            (selected, clip, runtime.playhead_tick),
+        )
+    });
     let tid = if a.contains_key("track") {
         Some(resolve_track_id(&p, a, "track")?)
     } else {
@@ -68,7 +91,7 @@ pub(super) fn read(
                     .or_else(|| p.audio_clip(t, id).map(|c| c.start_tick))
             })
         })
-        .unwrap_or(runtime.playhead_tick);
+        .unwrap_or(playhead);
     let (start, end) = window(&p, a, at)?;
     let meter = p.signature_map();
     let sig = meter.at(start);
@@ -105,6 +128,7 @@ pub(super) fn read(
             cursor: target.0.clone(),
             project: target.1.clone(),
             query: None,
+            scope: (selected, clip, playhead),
             pages_to: None,
         });
         // Keep the list open after its last page too, so a page can be reread.
@@ -178,11 +202,6 @@ pub(super) fn read(
         }
         // Later pages keep the cursor of the first one. A new cursor would
         // hide an edit made between two pages from the pages already read.
-        let mut query = Value::Object(a.clone());
-        if let Some(q) = query.as_object_mut() {
-            q.remove("offset");
-            q.remove("note_offset");
-        }
         let first = (offset > 0 || note_offset > 0)
             .then(|| m.iter().position(|s| s.query.as_ref() == Some(&query)))
             .flatten()
@@ -191,6 +210,7 @@ pub(super) fn read(
             cursor: fresh,
             project: p.clone(),
             query: Some(query),
+            scope: (selected, clip, playhead),
             pages_to: None,
         });
         cursor = snapshot.cursor.clone();
@@ -205,7 +225,7 @@ pub(super) fn read(
             "key_estimate":estimate(&pitches,false),"nearby_sections":sections.iter().skip(index.saturating_sub(1)).take(3).map(|s|(s.marker_id,&s.name,s.start_tick,s.end_tick)).collect::<Vec<_>>(),
             "mix_slots":p.mixes.each_ref().map(Option::is_some)})
     };
-    result.as_object_mut().unwrap().extend(json!({"cursor":cursor,"revision":revision,"project":p.name,"bpm":p.tempo_map().bpm_at_tick(start),"meter":format!("{}/{}",sig.numerator,sig.denominator),"window_ticks":[start,end],"loop":[region.enabled,region.start_tick,region.end_tick],"selection":{"track_id":selected,"clip_id":clip},"playhead":runtime.playhead_pos,"playing":runtime.playing,"audio_online":runtime.audio_online,"access":access,"write_blocker":blocker,"pending_preview":pending}).as_object().unwrap().clone());
+    result.as_object_mut().unwrap().extend(json!({"cursor":cursor,"revision":revision,"project":p.name,"bpm":p.tempo_map().bpm_at_tick(start),"meter":format!("{}/{}",sig.numerator,sig.denominator),"window_ticks":[start,end],"loop":[region.enabled,region.start_tick,region.end_tick],"selection":{"track_id":selected,"clip_id":clip},"playhead":runtime.playhead_pos,"playing":runtime.playing,"audio_online":runtime.audio_online,"audio_configured":runtime.audio_configured,"stream_state":runtime.stream_state,"stream_errors":runtime.stream_errors,"last_stream_error":runtime.last_stream_error,"last_callback_age_ms":runtime.last_callback_age_ms,"access":access,"write_blocker":blocker,"pending_preview":pending}).as_object().unwrap().clone());
     m.truncate(SNAPSHOTS);
     Ok(result)
 }

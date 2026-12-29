@@ -268,6 +268,8 @@ fn placement_moves_a_complete_two_mic_take_to_new_tracks_and_preserves_the_mix()
         audio.takes = [0.0, 0.25]
             .into_iter()
             .map(|offset_secs| AudioTake {
+                recording_gaps: Vec::new(),
+                recording_errors: 0,
                 name: format!("take {offset_secs}"),
                 file_path: file.clone(),
                 offset_secs,

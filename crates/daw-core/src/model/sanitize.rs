@@ -1325,6 +1325,9 @@ fn repair_audio_takes(audio_clip: &mut AudioClip) {
         .retain(|take| !take.file_path.trim().is_empty());
     for take in &mut audio_clip.takes {
         take.offset_secs = sanitize_offset_secs(take.offset_secs);
+        take.recording_gaps
+            .retain(|&(a, b)| a.is_finite() && b.is_finite() && a >= 0. && b > a);
+        take.recording_gaps.truncate(4096);
     }
     if audio_clip.takes.is_empty() {
         audio_clip.active_take = 0;
@@ -1335,6 +1338,10 @@ fn repair_audio_takes(audio_clip: &mut AudioClip) {
         let active = audio_clip.active_take;
         audio_clip.takes[active].file_path = audio_clip.file_path.clone();
         audio_clip.takes[active].offset_secs = audio_clip.offset_secs;
+        audio_clip.takes[active].recording_errors = audio_clip.recording_errors;
+        audio_clip.takes[active]
+            .recording_gaps
+            .clone_from(&audio_clip.recording_gaps);
     }
 }
 

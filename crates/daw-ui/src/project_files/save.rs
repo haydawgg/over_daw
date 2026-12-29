@@ -195,8 +195,19 @@ impl DawApp {
         let source = self.doc.path.clone();
         let identity = self.project.journal_id.clone();
         let destination = path.clone();
+        let mut snapshot = self.project.clone();
+        if identity.is_some() && source.as_ref().is_some_and(|p| *p != destination) {
+            match daw_mcp::generate_session_token() {
+                Ok(id) => snapshot.journal_id = Some(id),
+                Err(err) => {
+                    self.set_status(err.to_string(), true, ui_time);
+                    return;
+                }
+            }
+        }
+        let fork_id = snapshot.journal_id.clone();
         let job = daw_save::SaveJob::start_with_preparation(
-            self.project.clone(),
+            snapshot,
             path,
             existing,
             self.files.background_saves,
@@ -208,6 +219,7 @@ impl DawApp {
                             &id,
                             &destination,
                             copy_journal,
+                            fork_id.as_deref().expect("enabled journal"),
                         )
                         .map_err(std::io::Error::other)?,
                     ),
@@ -304,6 +316,11 @@ impl DawApp {
                 self.doc.remember_recent(&path);
                 if self.doc.path.as_ref() != Some(&path) {
                     self.invalidate_coproducer_file_scope();
+                    if self.doc.path.is_some()
+                        && let Some(id) = snapshot.journal_id.as_deref()
+                    {
+                        self.edits.rebind_journal(&mut self.project, id);
+                    }
                 }
                 self.doc.path = Some(path.clone());
                 self.doc.on_disk = stamp;

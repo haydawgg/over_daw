@@ -265,7 +265,9 @@ fn portable(source: &Path, identity: &str, include: Option<&Journal>) -> Result<
     }
     daw_engine::sample_refs::remap_project_sample_paths(&mut project, remap);
     if let Some(j) = include {
-        journal::write_new_copy(source, identity, j, &path)?;
+        let new_id = daw_mcp::generate_session_token().map_err(|e| e.to_string())?;
+        journal::write_new_copy(source, identity, j, &path, &new_id)?;
+        project.journal_id = Some(new_id);
     } else {
         project.journal_id = None;
     }
@@ -375,8 +377,14 @@ mod tests {
         );
         let private = portable(&source, &id, Some(&approved)).unwrap();
         assert_ne!(private, public);
-        assert_eq!(journal::read(&private, &id).unwrap(), approved);
+        assert!(journal::read(&private, &id).is_err());
         let mut restored = Project::load_from_file(&private).unwrap();
+        assert_eq!(
+            journal::read(&private, restored.journal_id.as_ref().unwrap())
+                .unwrap()
+                .entries,
+            approved.entries
+        );
         daw_save::resolve_paths(&mut restored, &private);
         let copied = Path::new(&restored.tracks[0].audio_clips[0].file_path);
         assert!(copied.starts_with(private.parent().unwrap()));

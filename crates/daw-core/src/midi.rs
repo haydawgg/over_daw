@@ -582,7 +582,16 @@ pub fn export_project_to_midi_bytes(project: &Project) -> Result<Vec<u8>, MidiFi
             }
         }
 
-        events.sort_by_key(|&(tick, order, _)| (tick, order));
+        events.sort_by_key(|(tick, order, event)| {
+            (
+                *tick,
+                *order,
+                match event {
+                    ExportEvent::Control { kind, .. } => kind.dispatch_order(),
+                    _ => 0,
+                },
+            )
+        });
 
         let mut midi_track = Vec::with_capacity(events.len() + 2);
         midi_track.push(TrackEvent {

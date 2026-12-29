@@ -6,15 +6,26 @@ impl Project {
     /// Pins the value every automation lane plays at `ticks` with a
     /// breakpoint, on the lanes an edit of `[start, end)` could reshape, so
     /// ramps crossing the edit's edges keep their values on both sides.
-    fn anchor_automation_for_edit(&mut self, start: u64, end: u64, ticks: &[u64]) {
+    fn anchor_automation_for_edit(&mut self, start: u64, end: u64, ticks: &[u64], copying: bool) {
+        let reshaped = |lane: &AutomationLane| {
+            if copying {
+                let first = ticks.iter().min().copied().unwrap_or(start);
+                let last = ticks.iter().max().copied().unwrap_or(end);
+                lane.points
+                    .windows(2)
+                    .any(|p| p[0].value != p[1].value && p[1].tick > first && p[0].tick < last)
+            } else {
+                lane.reshaped_by_span(start, end)
+            }
+        };
         let pin = |lane: &mut AutomationLane| {
-            if lane.reshaped_by_span(start, end) {
+            if reshaped(lane) {
                 lane.anchor_at(ticks);
             }
         };
         for index in 0..self.tracks.len() {
             let track = &*self.tracks[index];
-            let reshaped = |lane: &AutomationLane| lane.reshaped_by_span(start, end);
+
             if !(reshaped(&track.volume_automation)
                 || reshaped(&track.pan_automation)
                 || track
@@ -91,7 +102,7 @@ impl Project {
         // the gap: hold its value up to the point and resume it after.
         let before = at_tick.checked_sub(1);
         let edges: Vec<u64> = before.into_iter().chain([at_tick]).collect();
-        self.anchor_automation_for_edit(at_tick, at_tick, &edges);
+        self.anchor_automation_for_edit(at_tick, at_tick, &edges, false);
         let tempo = self.tempo_map();
         // Allocate split IDs from a seeded counter (written back after the
         // track loop): the old fixed-size pool silently fell back to ID 0
@@ -234,7 +245,7 @@ impl Project {
         // automation before and after plays as it did.
         let before = start_tick.checked_sub(1);
         let edges: Vec<u64> = before.into_iter().chain([end_tick]).collect();
-        self.anchor_automation_for_edit(start_tick, end_tick, &edges);
+        self.anchor_automation_for_edit(start_tick, end_tick, &edges, false);
         let removed = end_tick - start_tick;
         let tempo = self.tempo_map();
         // The tempo map after deletion, precomputed so shifted
@@ -350,6 +361,7 @@ impl Project {
                     }
                     right.trimmed_notes.clear();
                     right.trimmed_control_events.clear();
+                    right.trim_chase_ids.clear();
                     right.trimmed_takes.clear();
                     right.takes = clip
                         .takes
@@ -557,10 +569,13 @@ impl Project {
         // source plays; when inserting directly at `end_tick`, also pin
         // `end_tick` so following automation keeps its value.
         let mut anchors = vec![start_tick, end_tick - 1];
-        if dest_tick == end_tick {
-            anchors.push(end_tick);
+        anchors.push(dest_tick);
+        if let Some(prev) = dest_tick.checked_sub(1) {
+            anchors.push(prev);
         }
-        self.anchor_automation_for_edit(start_tick, end_tick, &anchors);
+        anchors.sort_unstable();
+        anchors.dedup();
+        self.anchor_automation_for_edit(start_tick, end_tick, &anchors, true);
         let len = end_tick - start_tick;
         let tempo = self.tempo_map();
         let meter = self.signature_map();
@@ -623,6 +638,7 @@ impl Project {
                 );
                 copy.trimmed_notes.clear();
                 copy.trimmed_control_events.clear();
+                copy.trim_chase_ids.clear();
                 copy.trimmed_takes.clear();
                 copy.takes = copy
                     .takes
@@ -879,7 +895,8 @@ impl Project {
         // original tempo/meter.
         let start_bpm = tempo.bpm_at_tick(start_tick);
         let end_bpm = tempo.bpm_at_tick(end_tick - 1);
-        if (start_bpm - dest_bpm).abs() > f64::EPSILON || (start_bpm - end_bpm).abs() > f64::EPSILON
+        if (start_bpm - self.tempo_map().bpm_at_tick(dest_tick)).abs() > f64::EPSILON
+            || (start_bpm - end_bpm).abs() > f64::EPSILON
         {
             self.tempo_points.push(TempoPoint {
                 tick: dest_tick,
@@ -894,7 +911,7 @@ impl Project {
         }
         let start_meter = meter.at(start_tick);
         let end_meter = meter.at(end_tick - 1);
-        if start_meter != dest_meter || start_meter != end_meter {
+        if start_meter != self.signature_map().at(dest_tick) || start_meter != end_meter {
             self.signature_points.push(crate::SignaturePoint {
                 tick: dest_tick,
                 signature: start_meter,

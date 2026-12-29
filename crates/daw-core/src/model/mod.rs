@@ -484,6 +484,7 @@ impl Project {
             pattern: None,
             trimmed_notes: Vec::new(),
             trimmed_control_events: Vec::new(),
+            trim_chase_ids: Vec::new(),
             trimmed_takes: Vec::new(),
             offset_ticks: 0,
             id: clip_id,

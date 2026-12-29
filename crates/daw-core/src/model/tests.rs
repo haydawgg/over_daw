@@ -1,6 +1,136 @@
 use super::*;
 
 #[test]
+fn extending_a_trim_keeps_an_authored_repeated_value_after_reload() {
+    let mut p = Project::demo_4bar();
+    let t = p.tracks[0].id;
+    let c = p.add_clip(t, "Repeated expression", 0, 3840).unwrap();
+    for tick in [0, 480] {
+        p.add_control_point(t, c, MidiControlKind::PitchBend, tick, 1000)
+            .unwrap();
+    }
+    p.add_control_point(t, c, MidiControlKind::ProgramChange, 0, 7)
+        .unwrap();
+    let original = p.clip(t, c).unwrap().control_events.clone();
+    assert!(p.trim_clip_left(t, c, 480));
+    assert_eq!(p.clip(t, c).unwrap().trim_chase_ids.len(), 1);
+    let mut p = Project::from_json(&p.to_json_pretty().unwrap()).unwrap();
+    assert!(p.trim_clip_left(t, c, 0));
+    let restored = p.clip(t, c).unwrap();
+    assert_eq!(restored.control_events, original);
+    assert!(restored.trim_chase_ids.is_empty());
+}
+
+#[test]
+fn trimmed_controller_chase_and_moved_key_pressure_follow_the_note() {
+    let mut p = Project::demo_4bar();
+    let t = p.tracks[0].id;
+    let c = p.add_clip(t, "Gesture", 0, 3840).unwrap();
+    let id = p.add_note(t, c, 61, 93, 700, 420).unwrap();
+    p.add_control_point(t, c, MidiControlKind::PitchBend, 100, 1200)
+        .unwrap();
+    p.add_control_point(t, c, MidiControlKind::PolyPressure(61), 750, 70)
+        .unwrap();
+    assert!(p.move_note(t, c, id, 880, 62));
+    assert!(p.quantize_note_to(t, c, id, 960));
+    let expected = p.clip(t, c).unwrap().control_events.clone();
+    assert_eq!(
+        (expected[1].tick, expected[1].kind),
+        (1010, MidiControlKind::PolyPressure(62))
+    );
+    assert!(p.trim_clip_left(t, c, 480));
+    let chased = &p.clip(t, c).unwrap().control_events[0];
+    assert_eq!((chased.tick, chased.value), (0, 1200));
+    assert_ne!(chased.id, expected[0].id);
+    assert!(p.trim_clip_left(t, c, 0));
+    assert_eq!(p.clip(t, c).unwrap().control_events, expected);
+}
+
+#[test]
+fn copying_onto_a_conductor_change_preserves_the_waltz_and_following_music() {
+    let mut p = Project::demo_4bar();
+    let waltz = TimeSignature {
+        numerator: 3,
+        denominator: 4,
+    };
+    p.tempo_points.push(TempoPoint {
+        tick: 3840,
+        bpm: 90.,
+    });
+    p.signature_points.push(crate::SignaturePoint {
+        tick: 3840,
+        signature: waltz,
+    });
+    assert!(p.copy_time_to(6720, 9600, 3840));
+    let tempo = p.tempo_map();
+    for at in [3840, 6720, 9600] {
+        assert_eq!(p.signature_map().at(at), waltz);
+        assert_eq!(tempo.bpm_at_tick(at), 90.);
+    }
+    assert!((tempo.tick_to_seconds(6720) - 4.).abs() < 1e-9);
+    assert_eq!(tempo.bpm_at_tick(3839), 120.);
+}
+
+#[test]
+fn natural_speed_loop_trim_and_split_use_the_current_iterations_tempo() {
+    let mut p = Project::demo_4bar();
+    p.tempo_points.push(TempoPoint {
+        tick: 7680,
+        bpm: 60.,
+    });
+    let t = p.tracks[0].id;
+    let c = p
+        .add_audio_clip(t, "Loop", "original.wav", 0, 15360)
+        .unwrap();
+    let clip = p.audio_clip_mut(t, c).unwrap();
+    clip.follow_tempo = false;
+    clip.looped = true;
+    clip.loop_length_ticks = Some(3840);
+    clip.source_window_secs = Some(2.);
+    for trim in [true, false] {
+        let mut edited = p.clone();
+        if trim {
+            edited.trim_audio_clip_start(t, c, 9600).unwrap();
+        } else {
+            edited.split_audio_clip(t, c, 9600).unwrap();
+        }
+        let right = edited
+            .track(t)
+            .unwrap()
+            .audio_clips
+            .iter()
+            .find(|c| c.start_tick == 9600)
+            .unwrap();
+        assert!((right.offset_secs - 2.).abs() < 1e-9);
+        assert!((right.source_duration_secs(&edited.tempo_map()) - 2.).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn copying_curved_automation_preserves_destination_and_source_values() {
+    let mut p = Project::demo_4bar();
+    let lane = &mut p.master_volume_automation;
+    lane.enabled = true;
+    lane.insert_point(0, 0.1);
+    lane.insert_point(16000, 0.9);
+    lane.points[0].curve = 0.7;
+    let old = lane.clone();
+    assert!(p.copy_time_to(1920, 5760, 9600));
+    for tick in 0..19840 {
+        let from = match tick {
+            0..9600 => tick,
+            9600..13440 => tick - 9600 + 1920,
+            _ => tick - 3840,
+        };
+        let actual = p.master_volume_automation.value_at(tick).unwrap();
+        assert!(
+            (actual - old.value_at(from).unwrap()).abs() < 0.00003,
+            "tick {tick}"
+        );
+    }
+}
+
+#[test]
 fn audio_duration_stays_fixed_across_tempo_edits_and_moves() {
     let mut project = Project::demo_4bar();
     let track = project.tracks[0].id;
@@ -82,6 +212,7 @@ fn trim_fixture() -> Clip {
         notes: vec![note(10, 60, 0, 1_920), note(11, 64, 1_920, 960)],
         trimmed_notes: Vec::new(),
         trimmed_control_events: Vec::new(),
+        trim_chase_ids: Vec::new(),
         trimmed_takes: Vec::new(),
         offset_ticks: 0,
         control_events: Vec::new(),
@@ -285,6 +416,7 @@ fn control_points_trim_join_and_sanitize_with_notes() {
         points(&project),
         vec![
             (0, MidiControlKind::ControlChange(64), 127),
+            (0, MidiControlKind::PitchBend, -4096),
             (960, MidiControlKind::ControlChange(1), 90),
         ]
     );
@@ -383,17 +515,33 @@ fn audio_take_switch_mirrors_file_and_offset_and_sanitizes() {
         .unwrap();
     project.audio_clip_mut(track, clip).unwrap().takes = vec![
         AudioTake {
+            recording_gaps: Vec::new(),
+            recording_errors: 0,
             name: "Take 1".to_owned(),
             file_path: "a.wav".to_owned(),
             offset_secs: 0.0,
         },
         AudioTake {
+            recording_gaps: Vec::new(),
+            recording_errors: 0,
             name: "Take 2".to_owned(),
             file_path: "b.wav".to_owned(),
             offset_secs: 1.5,
         },
     ];
+    let active = project.audio_clip_mut(track, clip).unwrap();
+    active.recording_errors = 2;
+    active.recording_gaps = vec![(0.1, 0.2)];
     assert!(project.set_audio_clip_take(track, clip, 1));
+    let mut project = Project::from_json(&project.to_json_pretty().unwrap()).unwrap();
+    assert_eq!(project.audio_clip(track, clip).unwrap().recording_errors, 0);
+    assert!(
+        project
+            .audio_clip(track, clip)
+            .unwrap()
+            .recording_gaps
+            .is_empty()
+    );
     let ac = project.audio_clip(track, clip).unwrap();
     assert_eq!((ac.file_path.as_str(), ac.offset_secs), ("b.wav", 1.5));
     assert!(
@@ -404,11 +552,15 @@ fn audio_take_switch_mirrors_file_and_offset_and_sanitizes() {
     assert!(project.set_audio_clip_take(track, clip, 0));
     let ac = project.audio_clip(track, clip).unwrap();
     assert_eq!((ac.file_path.as_str(), ac.offset_secs), ("a.wav", 0.0));
+    assert_eq!(ac.recording_errors, 2);
+    assert_eq!(ac.recording_gaps, vec![(0.1, 0.2)]);
 
     // Sanitizing clamps a wild active_take and drops file-less takes.
     let ac = project.audio_clip_mut(track, clip).unwrap();
     ac.active_take = 99;
     ac.takes.push(AudioTake {
+        recording_gaps: Vec::new(),
+        recording_errors: 0,
         name: "Broken".to_owned(),
         file_path: "  ".to_owned(),
         offset_secs: -3.0,
@@ -435,6 +587,8 @@ fn legacy_project_round_trip_keeps_long_audio_and_midi_take_stacks() {
         .unwrap();
     project.audio_clip_mut(track, audio_id).unwrap().takes = (0..66)
         .map(|index| AudioTake {
+            recording_gaps: Vec::new(),
+            recording_errors: 0,
             name: format!("Audio pass {index}"),
             file_path: format!("take-{index}.wav"),
             offset_secs: 0.0,
@@ -1555,8 +1709,12 @@ fn left_trim_restores_channel_controls_and_alternate_takes_after_reload() {
         },
     ];
     clip.trim_left(2400);
-    assert_eq!(clip.control_events.len(), 1);
-    assert_eq!(clip.control_events[0].tick, 480);
+    assert_eq!(clip.control_events.len(), 2);
+    assert_eq!(
+        (clip.control_events[0].tick, clip.control_events[0].value),
+        (0, 127)
+    );
+    assert_eq!(clip.control_events[1].tick, 480);
     project.tracks[0].clips = vec![clip];
     let mut project = Project::from_json(&project.to_json_pretty().unwrap()).unwrap();
     let id = project.tracks[0].clips[0].id;
@@ -2154,6 +2312,7 @@ fn compile_sequence_enforces_clip_bounds_and_tags_ids() {
         pattern: None,
         trimmed_notes: Vec::new(),
         trimmed_control_events: Vec::new(),
+        trim_chase_ids: Vec::new(),
         trimmed_takes: Vec::new(),
         offset_ticks: 0,
         id: 10,
@@ -2217,6 +2376,7 @@ fn compile_sequence_enforces_clip_bounds_and_tags_ids() {
         pattern: None,
         trimmed_notes: Vec::new(),
         trimmed_control_events: Vec::new(),
+        trim_chase_ids: Vec::new(),
         trimmed_takes: Vec::new(),
         offset_ticks: 0,
         id: 11,
@@ -3202,11 +3362,15 @@ fn comping_a_looped_take_keeps_warp_pins_aligned() {
         }];
         clip.takes = vec![
             AudioTake {
+                recording_gaps: Vec::new(),
+                recording_errors: 0,
                 name: "Take 1".to_owned(),
                 file_path: "rec.wav".to_owned(),
                 offset_secs: 0.0,
             },
             AudioTake {
+                recording_gaps: Vec::new(),
+                recording_errors: 0,
                 name: "Take 2".to_owned(),
                 file_path: "rec.wav".to_owned(),
                 offset_secs: 8.0,
@@ -3242,16 +3406,22 @@ fn audio_take_switch_clears_or_shifts_warp_markers() {
         }];
         clip.takes = vec![
             AudioTake {
+                recording_gaps: Vec::new(),
+                recording_errors: 0,
                 name: "Take 1".to_owned(),
                 file_path: "a.wav".to_owned(),
                 offset_secs: 0.0,
             },
             AudioTake {
+                recording_gaps: Vec::new(),
+                recording_errors: 0,
                 name: "Take 2".to_owned(),
                 file_path: "b.wav".to_owned(),
                 offset_secs: 0.0,
             },
             AudioTake {
+                recording_gaps: Vec::new(),
+                recording_errors: 0,
                 name: "Take 3".to_owned(),
                 file_path: "a.wav".to_owned(),
                 offset_secs: 0.25,
@@ -3297,11 +3467,15 @@ fn audio_comp_preserves_slipped_active_take_on_untouched_half() {
         clip.offset_secs = 0.25;
         clip.takes = vec![
             AudioTake {
+                recording_gaps: Vec::new(),
+                recording_errors: 0,
                 name: "Take 1".to_owned(),
                 file_path: "a.wav".to_owned(),
                 offset_secs: 0.0,
             },
             AudioTake {
+                recording_gaps: Vec::new(),
+                recording_errors: 0,
                 name: "Take 2".to_owned(),
                 file_path: "b.wav".to_owned(),
                 offset_secs: 0.0,
@@ -3334,11 +3508,15 @@ fn audio_comp_on_looped_clip_keeps_cycle_aligned_take_offsets() {
         clip.loop_length_ticks = Some(1_920);
         clip.takes = vec![
             AudioTake {
+                recording_gaps: Vec::new(),
+                recording_errors: 0,
                 name: "Take 1".to_owned(),
                 file_path: "a.wav".to_owned(),
                 offset_secs: 0.0,
             },
             AudioTake {
+                recording_gaps: Vec::new(),
+                recording_errors: 0,
                 name: "Take 2".to_owned(),
                 file_path: "b.wav".to_owned(),
                 offset_secs: 0.0,
@@ -5596,6 +5774,8 @@ fn comping_a_later_cycle_of_a_looped_warped_clip_keeps_its_pin() {
         let clip = project.audio_clip_mut(track, id).unwrap();
         clip.takes = vec![
             AudioTake {
+                recording_gaps: Vec::new(),
+                recording_errors: 0,
                 name: "1".into(),
                 file_path: "loop.wav".into(),
                 offset_secs: 0.0,
@@ -5603,6 +5783,8 @@ fn comping_a_later_cycle_of_a_looped_warped_clip_keeps_its_pin() {
             // A second loop pass of the same recording (same file and
             // window): its pins still apply after the comp.
             AudioTake {
+                recording_gaps: Vec::new(),
+                recording_errors: 0,
                 name: "2".into(),
                 file_path: "loop.wav".into(),
                 offset_secs: 0.0,
@@ -6059,11 +6241,15 @@ fn anchors_keep_curved_segments_close_to_their_shape() {
     ]);
     let before = lane.clone();
     lane.anchor_at(&[300, 700]);
-    assert_eq!(lane.points.len(), 4);
+    assert!(
+        [300, 700]
+            .iter()
+            .all(|&tick| lane.points.iter().any(|p| p.tick == tick))
+    );
     for tick in (0..=1_000).step_by(25) {
         let (a, b) = (lane.value_at(tick).unwrap(), before.value_at(tick).unwrap());
         // Left of the first anchor is exact; later parts are fitted.
-        let tolerance = if tick <= 300 { 1e-5 } else { 0.02 };
+        let tolerance = 2e-5;
         assert!((a - b).abs() <= tolerance, "tick {tick}: {a} vs {b}");
     }
 }

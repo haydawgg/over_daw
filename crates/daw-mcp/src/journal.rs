@@ -141,11 +141,15 @@ pub fn write_new_copy(
     identity: &str,
     expected: &Journal,
     destination: &Path,
+    new_id: &str,
 ) -> Result<Vec<u8>, String> {
     if read(source, identity)? != *expected {
         return Err("Journal changed. Reload it first.".into());
     }
-    let bytes = serde_json::to_vec_pretty(expected).map_err(|e| e.to_string())?;
+    let mut copy = expected.clone();
+    copy.project_id = new_id.to_owned();
+    validate(&copy, new_id)?;
+    let bytes = serde_json::to_vec_pretty(&copy).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > LIMIT {
         return Err("Journal would exceed 64 KiB".into());
     }
@@ -177,6 +181,7 @@ impl ForkGuard {
         identity: &str,
         destination: &Path,
         include: bool,
+        new_id: &str,
     ) -> Result<Self, String> {
         // Choose a genuinely different project path. Do not replace a
         // source journal or its lock if a user chose that .json filename.
@@ -203,7 +208,7 @@ impl ForkGuard {
             let current = read(source, identity)?;
             Some((
                 dst,
-                write_new_copy(source, identity, &current, destination)?,
+                write_new_copy(source, identity, &current, destination, new_id)?,
             ))
         } else {
             None
@@ -463,7 +468,7 @@ mod recovery_tests {
         let (dir, source) = song(Some(ID));
         for commit in [true, false] {
             let destination = dir.path().join(format!("copy-{commit}.overdaw.json"));
-            let guard = ForkGuard::prepare(&source, ID, &destination, true).unwrap();
+            let guard = ForkGuard::prepare(&source, ID, &destination, true, OTHER).unwrap();
             let duplicate = guard.lock.try_clone().unwrap();
             assert!(writer_lock(&destination).is_err());
             if commit {

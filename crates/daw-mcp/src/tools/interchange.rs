@@ -28,7 +28,7 @@ fn export(
         let pending = host
             .memory()
             .midi_export
-            .take()
+            .as_ref()
             .ok_or("Preview the export first")?;
         if pending.id != *id
             || pending.track != track
@@ -40,7 +40,9 @@ fn export(
             return Err("Stale or mismatched MIDI export. Preview again.".into());
         }
         write_atomically(path, &pending.bytes, false).map_err(|e| e.to_string())?;
-        return Ok(json!({"written":path,"bytes":pending.bytes.len(),"limitations":LIMITS}));
+        let len = pending.bytes.len();
+        host.memory().midi_export = None;
+        return Ok(json!({"written":path,"bytes":len,"limitations":LIMITS}));
     }
     if path.try_exists().map_err(|e| e.to_string())? {
         return Err("Choose a new MIDI filename".into());

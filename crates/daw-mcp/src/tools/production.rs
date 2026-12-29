@@ -303,7 +303,16 @@ pub(super) fn mix(p: &mut Project, a: &Args) -> Result<Value, String> {
     };
     match op(a)? {
         "capture" => p.capture_mix(i),
-        "recall" if p.mixes[i].is_some() => p.recall_mix(i),
+        "recall" if p.mixes[i].is_some() => {
+            let mut trial = p.clone();
+            let skipped = trial.restore_mix(i);
+            if skipped > 0 {
+                return Err(format!(
+                    "Cannot restore {skipped} saved sends under the current routing. No mix settings changed."
+                ));
+            }
+            *p = trial;
+        }
         _ => return Err("Capture a mix before recalling it".into()),
     }
     Ok(json!({"slot":a["slot"],"operation":a["operation"]}))

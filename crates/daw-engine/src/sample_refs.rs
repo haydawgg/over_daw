@@ -862,6 +862,17 @@ pub fn pad_sample_frames(state: &[u8]) -> [usize; daw_plugins::PAD_COUNT] {
     frames
 }
 
+/// Whole-file references from older sessions do not carry a frame
+/// count. They must be measured before accepting another pad.
+#[must_use]
+pub fn unmeasured_pad_refs(state: &[u8]) -> Vec<(usize, SampleRef)> {
+    split_pad_refs(state)
+        .1
+        .into_iter()
+        .filter(|(_, r)| r.frames == 0)
+        .collect()
+}
+
 /// The reference of drum rack `pad`, if it holds one.
 #[must_use]
 pub fn pad_sample_ref(state: &[u8], pad: usize) -> Option<SampleRef> {

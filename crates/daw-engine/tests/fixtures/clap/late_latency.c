@@ -112,10 +112,14 @@ static void read_events(late_t *late, const input_events_t *events) {
 static int32_t process(const plugin_t *plugin, const process_t *block) {
     late_t *late = self(plugin);
     read_events(late, block->in_events);
+    /* The gain-state regression uses the same processor without the
+       deliberately mid-bounce restart, which invalidates an offline render. */
+#ifndef OVERDAW_TEST_FIXED_LATENCY
     if (late->learned == 0) {
         late->learned = LEARNED_LATENCY;
         late->host->request_restart(late->host);
     }
+#endif
     for (uint32_t c = 0; c < block->audio_outputs[0].channel_count; c++)
         for (uint32_t i = 0; i < block->frames_count; i++)
             block->audio_outputs[0].data32[c][i] =
@@ -232,7 +236,12 @@ static void entry_deinit(void) {}
 static const void *entry_factory(const char *id) {
     return strcmp(id, "clap.plugin-factory") ? NULL : &FACTORY;
 }
-__attribute__((visibility("default"))) const struct {
+#if defined(_WIN32)
+__declspec(dllexport)
+#else
+__attribute__((visibility("default")))
+#endif
+const struct {
     version_t version;
     bool (*init)(const char *);
     void (*deinit)(void);

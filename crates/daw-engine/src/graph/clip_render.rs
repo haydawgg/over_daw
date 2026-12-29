@@ -109,23 +109,35 @@ pub(super) fn render_track_audio_clips(
         let gain = clip.gain;
         // The source/de-click restarts at the slice edge; the user envelope
         // is measured from the original arrangement edges across every repeat.
-        let (in_origin, fade_in) = if clip.fade_in_ticks > 0 {
+        let before_zero = |missing: u64| {
+            (missing as f64 * 60. * f64::from(eng_sr)
+                / (ctx.tempo_map.bpm_at_tick(0) * f64::from(daw_core::PPQ)))
+            .round() as u64
+        };
+        let (in_origin, fade_in, preroll) = if clip.fade_in_ticks > 0 {
             let anchor = clip.start_tick.saturating_sub(clip.fade_in_offset_ticks);
             let start = ctx.tick_to_sample(anchor);
+            let missing = clip.fade_in_offset_ticks.saturating_sub(clip.start_tick);
+            let preroll = before_zero(missing);
             (
                 start,
-                ctx.tick_to_sample(anchor.saturating_add(clip.fade_in_ticks))
-                    .saturating_sub(start),
+                ctx.tick_to_sample(
+                    anchor.saturating_add(clip.fade_in_ticks.saturating_sub(missing)),
+                )
+                .saturating_sub(start)
+                .saturating_add(preroll),
+                preroll,
             )
         } else {
-            (0, 0)
+            (0, 0, 0)
         };
         let (out_end, fade_out) = if clip.fade_out_ticks > 0 {
             let anchor = clip.end_tick.saturating_add(clip.fade_out_offset_ticks);
             let end = ctx.tick_to_sample(anchor);
             (
                 end,
-                end.saturating_sub(ctx.tick_to_sample(anchor.saturating_sub(clip.fade_out_ticks))),
+                end.saturating_sub(ctx.tick_to_sample(anchor.saturating_sub(clip.fade_out_ticks)))
+                    .saturating_add(before_zero(clip.fade_out_ticks.saturating_sub(anchor))),
             )
         } else {
             (0, 0)
@@ -188,8 +200,11 @@ pub(super) fn render_track_audio_clips(
             }
 
             // User fades: shaped curves from the clip edges.
-            if fade_in > 0 && s - in_origin < fade_in {
-                env *= eval_fade_curve((s - in_origin) as f32 / fade_in as f32, clip.fade_in_curve);
+            if fade_in > 0 && (s - in_origin).saturating_add(preroll) < fade_in {
+                env *= eval_fade_curve(
+                    ((s - in_origin).saturating_add(preroll)) as f32 / fade_in as f32,
+                    clip.fade_in_curve,
+                );
             }
             if fade_out > 0 && out_end - s <= fade_out {
                 env *= eval_fade_curve(

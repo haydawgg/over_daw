@@ -9,7 +9,21 @@ use std::path::PathBuf;
 /// In-memory [`LiveHostBackend`]: edits, undo, previews, sample search over
 /// the given folders, and offline bounces. Built-in plug-ins only; there is
 /// no audio device, recorder or plug-in scan.
+fn fingerprint(path: &Path) -> std::io::Result<Option<[u8; 32]>> {
+    use sha2::{Digest, Sha256};
+    let mut file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut hash = Sha256::new();
+    std::io::copy(&mut file, &mut hash)?;
+    Ok(Some(hash.finalize().into()))
+}
+
 pub struct HeadlessHost {
+    persisted: Option<Option<[u8; 32]>>,
+    saved_revision: u64,
     project: Project,
     edits: EditLog,
     memory: SessionMemory,
@@ -30,6 +44,8 @@ impl HeadlessHost {
     #[must_use]
     pub fn new(project: Project, path: Option<PathBuf>, sample_folders: Vec<PathBuf>) -> Self {
         Self {
+            persisted: path.as_deref().and_then(|p| fingerprint(p).ok()),
+            saved_revision: 0,
             project,
             edits: EditLog::default(),
             memory: SessionMemory::default(),
@@ -148,10 +164,52 @@ impl HeadlessHost {
         self.edits.undo_len()
     }
 
-    /// Writes the project to its path, replacing the file. No-op without a path.
-    pub fn save(&self) -> std::io::Result<()> {
+    /// Whether this session still holds edits that have not reached disk.
+    pub fn save_pending(&self) -> bool {
+        self.path.is_some() && self.revision() != self.saved_revision
+    }
+    /// Retry unsaved edits at EOF. Preserve an independent sibling when
+    /// the original has been replaced or remains obstructed.
+    pub fn finish_save(&mut self) -> std::io::Result<()> {
+        if !self.save_pending() {
+            return Ok(());
+        }
+        let Err(err) = self.save() else { return Ok(()) };
+        let Some(path) = &self.path else {
+            return Err(err);
+        };
+        let recovery = path.with_extension(format!(
+            "recovery-{}.json",
+            crate::generate_session_token().map_err(std::io::Error::other)?
+        ));
+        let mut copy = self.project.clone();
+        copy.journal_id = None;
+        match copy.save_to_file_with_overwrite(&recovery, false) {
+            Ok(()) => Err(std::io::Error::other(format!(
+                "{err} Unsaved edits recovered to {}",
+                recovery.display()
+            ))),
+            Err(other) => Err(std::io::Error::other(format!(
+                "{err} Could not write recovery file: {other}"
+            ))),
+        }
+    }
+
+    /// Write only if the previously observed file is still current.
+    pub fn save(&mut self) -> std::io::Result<()> {
         match &self.path {
-            Some(path) => self.project.save_to_file_with_overwrite(path, true),
+            Some(path) => {
+                if Some(fingerprint(path)?) != self.persisted {
+                    return Err(std::io::Error::other(
+                        "Project changed on disk. Refusing to overwrite external edits.",
+                    ));
+                }
+                self.project
+                    .save_to_file_with_overwrite(path, self.persisted != Some(None))?;
+                self.persisted = Some(fingerprint(path)?);
+                self.saved_revision = self.revision();
+                Ok(())
+            }
             None => Ok(()),
         }
     }

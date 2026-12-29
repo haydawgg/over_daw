@@ -165,6 +165,13 @@ fn track_details(old: Option<&Track>, new: Option<&Track>) -> Vec<String> {
         delta(&mut out, "Pan", a.pan, b.pan);
         delta(&mut out, "Mute", a.muted, b.muted);
         delta(&mut out, "Solo", a.solo, b.solo);
+        let polarity = |v| if v { "inverted" } else { "normal" };
+        delta(
+            &mut out,
+            "Polarity",
+            polarity(a.phase_invert),
+            polarity(b.phase_invert),
+        );
         delta(&mut out, "Width", a.stereo_width, b.stereo_width);
         delta(&mut out, "Trim (dB)", a.input_trim_db, b.input_trim_db);
         delta(
@@ -208,6 +215,9 @@ fn track_details(old: Option<&Track>, new: Option<&Track>) -> Vec<String> {
         }
         out.push(format!("Volume {}", b.volume));
         out.push(format!("Pan {}", b.pan));
+        if b.phase_invert {
+            out.push("Polarity inverted".into());
+        }
         if b.muted {
             out.push("Muted".into());
         }

@@ -148,7 +148,13 @@ mod tests {
         assert!(!app.files.save_journal.as_ref().unwrap().include);
         app.resolve_save_journal(true, 2.);
         assert_eq!(app.doc.path.as_ref(), Some(&blank));
-        assert_eq!(journal::read(&blank, &id).unwrap().entries.len(), 0);
+        assert!(journal::read(&blank, &id).is_err());
+        assert!(
+            journal::read(&blank, app.project.journal_id.as_ref().unwrap())
+                .unwrap()
+                .entries
+                .is_empty()
+        );
         assert!(!journal::sidecar(&blank).exists());
         assert_eq!(journal::read(&original, &id).unwrap(), before);
     }
@@ -172,12 +178,16 @@ mod tests {
         app.files.save_journal.as_mut().unwrap().include = true;
         app.resolve_save_journal(true, 1.);
         assert_eq!(app.doc.path.as_ref(), Some(&copy));
-        assert_eq!(journal::read(&copy, &id).unwrap(), before);
+        let copy_id = app.project.journal_id.clone().unwrap();
+        assert_ne!(id, copy_id);
+        assert!(journal::read(&copy, &id).is_err());
+        let copied = journal::read(&copy, &copy_id).unwrap();
+        assert_eq!(copied.entries, before.entries);
         let old = serde_json::json!({"operation":"add","category":"key","text":"Old request","revision":before.revision,"journal_token":old_token});
         assert!(call(&mut app, old).is_err());
         let changed = journal::update(
             &copy,
-            &before,
+            &copied,
             Change::Edit(before.entries[0].id, "Copy-only decision"),
             true,
         )
@@ -186,7 +196,7 @@ mod tests {
         app.apply_project_action(ProjectAction::Open(original.clone()), 2.);
         assert_eq!(journal::read(&original, &id).unwrap(), before);
         app.apply_project_action(ProjectAction::Open(copy.clone()), 3.);
-        assert_eq!(journal::read(&copy, &id).unwrap(), changed);
+        assert_eq!(journal::read(&copy, &copy_id).unwrap(), changed);
     }
 
     #[test]
@@ -209,7 +219,12 @@ mod tests {
         app.save_project_as(copy, false, false, 1.);
         app.save_project_as(original.clone(), true, false, 2.);
         assert_eq!(app.doc.path.as_ref(), Some(&original));
-        assert_eq!(journal::read(&original, &id).unwrap().revision, 0);
+        assert_eq!(
+            journal::read(&original, app.project.journal_id.as_ref().unwrap())
+                .unwrap()
+                .revision,
+            0
+        );
         let stale = serde_json::json!({"operation":"add","category":"key","text":"Stale request","revision":read["revision"],"journal_token":read["journal_token"]});
         assert!(call(&mut app, stale).is_err());
         let now = call(&mut app, serde_json::json!({"operation":"read"})).unwrap();

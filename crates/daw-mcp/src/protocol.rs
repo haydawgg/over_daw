@@ -480,7 +480,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "reverse": { "type": "boolean" },
                     "muted": { "type": "boolean" },
                     "solo": { "type": "boolean" },
-                    "choke_group": { "type": "integer", "minimum": 0, "maximum": 16 },
+                    "choke_group": { "type": "integer", "minimum": 0, "maximum": 4, "description":"0 disables choking. Total sample budget is 4,000,000 frames per rack." },
                     "clear": { "type": "boolean", "default": false }
                 }
             }
@@ -523,7 +523,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "type": "object",
                 "required": ["track"],
                 "properties": {
-                    "track": { "description": "Target track ID or name hosting the effect." },
+                    "track": { "description": "Target track ID, name or master hosting the effect." },
                     "effect_index": { "type": "integer", "minimum": 0, "description": "Insert to route into. Omit to use the only insert that accepts a sidechain (or, when disconnecting, the only one that has one)." },
                     "source_track": { "description": "Sidechain source track ID/name, or null to disconnect." },
                     "source_track_id": { "description": "Alias for source_track." }

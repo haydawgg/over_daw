@@ -18,6 +18,8 @@ fn recording(app: &mut DawApp, track: u64, path: &str) -> u64 {
         .into_iter()
         .enumerate()
         .map(|(n, offset_secs)| AudioTake {
+            recording_gaps: Vec::new(),
+            recording_errors: 0,
             name: format!("Take {}", n + 1),
             file_path: path.into(),
             offset_secs,
