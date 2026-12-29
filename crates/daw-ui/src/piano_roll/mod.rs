@@ -100,6 +100,7 @@ pub const fn drum_pad_name(pitch: u8) -> &'static str {
         47 => "Lo-Mid Tom",
         46 => "Open Hat",
         45 => "Low Tom",
+        44 => "Pedal Hat",
         43 => "Hi Flr Tom",
         42 => "Closed Hat",
         41 => "Lo Flr Tom",
