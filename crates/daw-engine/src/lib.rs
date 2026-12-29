@@ -58,8 +58,9 @@ pub use clap_host::{
 };
 pub use export::{
     ExportConfig, ExportError, ExportFormat, ExportMetadata, ExportOptions, ExportRange,
-    ExportSummary, WavFormat, export_project_to_audio, export_project_to_wav,
-    export_project_to_wav_with_options, export_tracks_to_audio, export_tracks_to_wav,
+    ExportSummary, WavFormat, export_diagnostic_tracks_to_wav, export_project_to_audio,
+    export_project_to_wav, export_project_to_wav_with_options, export_tracks_to_audio,
+    export_tracks_to_wav,
 };
 pub use ext_tools::ffmpeg_available;
 pub use fx::StereoSvfFilter;

@@ -386,16 +386,24 @@ impl AudioEngine {
         }
     }
 
-    /// Offline stem renders: force the tapped nodes and their dependencies
-    /// audible, and clear solo so selection overrides mute/solo exactly like
-    /// the previous project-copy path did.
-    pub(crate) fn prepare_stem_render(&mut self, taps: &[u64], audible: &[u64]) {
+    /// Offline stem renders: by default (`respect_solo == false`) force the
+    /// tapped nodes and their dependencies audible and clear solo so user
+    /// stem exports isolate the requested tracks. Diagnostic bus taps pass
+    /// `respect_solo == true` so solo-excluded members are not reintroduced.
+    pub(crate) fn prepare_stem_render(
+        &mut self,
+        taps: &[u64],
+        audible: &[u64],
+        respect_solo: bool,
+    ) {
         self.set_stem_taps(taps);
         for slot in &mut self.mixer.channels {
             if !slot.in_use {
                 continue;
             }
-            slot.solo = false;
+            if !respect_solo {
+                slot.solo = false;
+            }
             if !audible.contains(&slot.track_id) {
                 // Not part of the tapped closure: keep it out of the render
                 // entirely, matching the old filtered-project stem path.
@@ -403,11 +411,8 @@ impl AudioEngine {
                 slot.sends = [(0, 0.0, false); MAX_RETURNS];
                 continue;
             }
-            // Only a directly selected node overrides its project mute.
-            // Dependencies pulled into the closure keep the mute they have
-            // in the full mix (muted ones are excluded from `audible`
-            // entirely by the export closure).
-            if taps.contains(&slot.track_id) {
+            // Only a directly selected isolated export overrides project mute.
+            if !respect_solo && taps.contains(&slot.track_id) {
                 slot.muted = false;
             }
         }

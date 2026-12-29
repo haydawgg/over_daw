@@ -96,7 +96,7 @@ impl Project {
             clip.active_take.min(piece.takes.len() - 1)
         };
         piece.warp_markers = rebase_warp_markers(clip, from, to);
-        piece.preserve_linear_warp_after_slice(!clip.warp_markers.is_empty());
+        piece.preserve_linear_warp_after_slice(!clip.warp_markers.is_empty(), tempo);
         piece
     }
 
@@ -538,7 +538,7 @@ impl Project {
                 take.offset_secs = (take.offset_secs + delta).max(0.0);
             }
             prepend.warp_markers = rebase_warp_markers(&clip, next_start, start);
-            prepend.preserve_linear_warp_after_slice(!clip.warp_markers.is_empty());
+            prepend.preserve_linear_warp_after_slice(!clip.warp_markers.is_empty(), &tempo);
             let mut remainder = clip.clone();
             remainder.fade_in_ticks = 0;
             let track = self.track_mut(track_id)?;
@@ -577,7 +577,7 @@ impl Project {
         if let Some(duration) = warp_duration {
             target.source_window_secs = Some(duration);
         }
-        target.preserve_linear_warp_after_slice(!clip.warp_markers.is_empty());
+        target.preserve_linear_warp_after_slice(!clip.warp_markers.is_empty(), &tempo);
         Some(clip_id)
     }
 }

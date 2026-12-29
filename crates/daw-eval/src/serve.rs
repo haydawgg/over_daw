@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use daw_mcp::protocol::{JsonRpcRequest, JsonRpcResponse, handle_request};
+use daw_mcp::tools::LiveHostBackend;
 use daw_mcp::tools::eval::{beat_report_warnings, report_still_current};
 use daw_mcp::tools::headless::HeadlessHost;
 use serde_json::{Value, json};
@@ -92,6 +93,21 @@ pub fn serve(
     let started = Instant::now();
     let mut session = Session::default();
 
+    if let Some(project_path) = host.project_path() {
+        let project_canon = daw_save::save::canonical_project_path(project_path);
+        for (name, out) in [("log", &outputs.log), ("session", &outputs.session)] {
+            if let Some(out) = out
+                && (daw_save::save::canonical_project_path(out) == project_canon
+                    || daw_core::file_io::paths_refer_to_same_file(project_path, out)
+                        .unwrap_or(false))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{name} path must not overlap the project file"),
+                ));
+            }
+        }
+    }
     let mut log = match &outputs.log {
         Some(path) => Some(io::BufWriter::new(std::fs::File::create(path)?)),
         None => None,
@@ -395,6 +411,30 @@ mod tests {
                 .loop_region
                 .enabled
         );
+    }
+
+    #[test]
+    fn serve_refuses_overlapping_project_and_output_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("song.overdaw.json");
+        let original = HeadlessHost::empty_project();
+        original.save_to_file_with_overwrite(&path, false).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let mut host = HeadlessHost::new(original, Some(path.clone()), vec![]);
+        for outputs in [
+            Outputs {
+                log: None,
+                session: Some(path.clone()),
+            },
+            Outputs {
+                log: Some(path.clone()),
+                session: None,
+            },
+        ] {
+            let err = serve(&mut host, std::io::empty(), Vec::new(), &outputs).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
     }
 
     #[test]

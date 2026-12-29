@@ -265,6 +265,16 @@ pub(crate) struct McpBounce {
 // Supervise the entire job (including every stem). A native plug-in can hang
 // in setup or processing before the render loop can observe cancellation.
 const MCP_WORKER_TIMEOUT: Duration = Duration::from_secs(55);
+// Protected comparisons allow excerpts up to 120 s (MAX_COMPARISON_SECS).
+const COMPARE_WORKER_TIMEOUT: Duration = Duration::from_secs(150);
+
+fn worker_timeout_for(mode: &str) -> Duration {
+    if mode == "--mcp-compare" {
+        COMPARE_WORKER_TIMEOUT
+    } else {
+        MCP_WORKER_TIMEOUT
+    }
+}
 
 pub(crate) fn mcp_bounce(job: McpBounce) -> Result<serde_json::Value, String> {
     mcp_bounce_controlled(job, None)
@@ -308,7 +318,7 @@ fn supervised_bounce(
             &input,
             &output,
             Some(workspace),
-            Some(MCP_WORKER_TIMEOUT),
+            Some(worker_timeout_for(mode)),
             None,
             None,
             cancel,
@@ -396,8 +406,9 @@ pub fn run_requested() -> Option<io::Result<()>> {
             serde_json::to_vec(&plugins)?
         } else if mode == "--mcp-bounce" || mode == "--mcp-compare" {
             // The worker must also stop if the desktop exits during a hung plug-in call.
-            std::thread::spawn(|| {
-                std::thread::sleep(MCP_WORKER_TIMEOUT + Duration::from_secs(5));
+            let timeout = worker_timeout_for(&mode.to_string_lossy());
+            std::thread::spawn(move || {
+                std::thread::sleep(timeout + Duration::from_secs(5));
                 std::process::exit(3);
             });
             let job: McpBounce = serde_json::from_reader(fs::File::open(input)?)?;

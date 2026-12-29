@@ -1095,8 +1095,10 @@ impl PianoRollView {
                                 out.sequence_dirty = true;
                             }
                         }
+                        let track_channel =
+                            project.track(track_id).map_or(0, |t| t.midi_output_channel);
                         if let Some(clip) = project.clip_mut(track_id, clip_id) {
-                            move_poly_pressure(clip, &moves);
+                            move_poly_pressure(clip, &moves, track_channel);
                         }
                     }
                 }

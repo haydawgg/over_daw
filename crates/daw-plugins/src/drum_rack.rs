@@ -81,6 +81,12 @@ fn pad_frame_range(start_frac: f32, end_frac: f32, frames: usize) -> (usize, usi
     if frames == 0 {
         return (0, 0);
     }
+    let start_frac = if start_frac.is_finite() {
+        start_frac
+    } else {
+        0.0
+    };
+    let end_frac = if end_frac.is_finite() { end_frac } else { 1.0 };
     let start = ((start_frac.clamp(0.0, 1.0) * frames as f32) as usize).min(frames - 1);
     let end = ((end_frac.clamp(0.0, 1.0) * frames as f32) as usize)
         .max(start + 1)

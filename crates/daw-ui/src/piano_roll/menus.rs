@@ -227,11 +227,12 @@ impl PianoRollView {
             out.sequence_dirty |=
                 project.set_note_velocity(track_id, clip_id, value.id, value.velocity);
             if let Some(old) = original
+                && let Some(track_channel) = project.track(track_id).map(|t| t.midi_output_channel)
                 && let Some(clip) = project.clip_mut(track_id, clip_id)
                 && let Some(new) = clip.notes.iter().find(|n| n.id == value.id).copied()
                 && old != new
             {
-                move_poly_pressure(clip, &[(old, new)]);
+                move_poly_pressure(clip, &[(old, new)], track_channel);
             }
         }
         if let Some(id) = remove {

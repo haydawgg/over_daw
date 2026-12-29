@@ -425,3 +425,35 @@ fn pattern_upsert_keeps_deliberate_crops_but_allows_explicit_and_full_cycle_grow
     assert_eq!(c.loop_cycle_ticks(), 11520);
     assert!(c.pattern_in_sync());
 }
+
+#[test]
+fn pattern_upsert_keeps_non_integer_multi_cycle_crop() {
+    let mut h = TestHost::default();
+    let track = call_tool(
+        &mut h,
+        "create_track",
+        &json!({"name":"Kit","plugin":"drums"}),
+    )
+    .unwrap()["track_id"]
+        .as_u64()
+        .unwrap();
+    // 1-bar cycle (3840 ticks) cropped to 1.5 bars (5760 ticks).
+    let clip = call_tool(
+        &mut h,
+        "upsert_drum_pattern",
+        &json!({"track":"Kit","looped":true,"clip_length":{"ticks":5760},"lanes":{"kick":"x.......x......."}}),
+    )
+    .unwrap()["clip_id"]
+        .as_u64()
+        .unwrap();
+    call_tool(
+        &mut h,
+        "upsert_drum_pattern",
+        &json!({"track":"Kit","clip_id":clip,"chain":["A","A"]}),
+    )
+    .unwrap();
+    let c = h.project.clip(track, clip).unwrap();
+    assert_eq!(c.length_ticks, 5760);
+    assert_eq!(c.loop_cycle_ticks(), 7680);
+    assert!(c.pattern_in_sync());
+}

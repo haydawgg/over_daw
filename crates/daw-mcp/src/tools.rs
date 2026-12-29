@@ -2386,9 +2386,11 @@ fn action_upsert_drum_pattern(
         .clip(track_id, clip_id)
         .ok_or_else(|| format!("clip {clip_id} not found on track {track_id}"))?;
     let start_tick = clip.start_tick;
-    // A short loop is an arrangement decision, not an incomplete pattern.
-    // Editing a visible or hidden hit must not reveal its discarded tail.
-    let keep_cropped_span = existed && clip.looped && clip.length_ticks < clip.loop_cycle_ticks();
+    // A short or non-integer-cycle loop is an arrangement decision, not an
+    // incomplete pattern. Editing a hit must not expand its cropped length.
+    let cycle = clip.loop_cycle_ticks();
+    let keep_cropped_span =
+        existed && clip.looped && (clip.length_ticks < cycle || clip.length_ticks % cycle != 0);
     let modified = !clip.pattern_in_sync() || !clip.trimmed_takes.is_empty();
     if modified && args.get("replace_modified_midi").and_then(Value::as_bool) != Some(true) {
         return Err(

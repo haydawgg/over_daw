@@ -639,3 +639,71 @@ fn reopened_windows_clip_verifies_the_same_recording_that_renders() {
     assert_eq!(h.project.track(t).unwrap().volume, 0.41);
     assert_eq!(h.edits.undo_len(), depth + 1);
 }
+
+#[test]
+fn vca_edit_receipt_binds_member_audio_but_not_unrelated_tracks() {
+    let dir = tempfile::tempdir().unwrap();
+    let member_wav = dir.path().join("member.wav");
+    let other_wav = dir.path().join("other.wav");
+    write_test_stereo_wav(&member_wav, 48_000, &[0.2; 480], &[0.2; 480]);
+    write_test_stereo_wav(&other_wav, 48_000, &[0.2; 480], &[0.2; 480]);
+    let orig_member = std::fs::read(&member_wav).unwrap();
+    let mut h = TestHost {
+        project_path: Some(dir.path().join("song.overdaw.json")),
+        ..TestHost::default()
+    };
+    let member = h.project.tracks[0].id;
+    let other = h.project.add_track("Unrelated").unwrap();
+    let vca = h.project.add_vca_track("VCA").unwrap();
+    assert!(h.project.set_track_vca(member, Some(vca)));
+    h.project
+        .add_audio_clip(member, "Member", member_wav.to_string_lossy(), 0, 480)
+        .unwrap();
+    h.project
+        .add_audio_clip(other, "Other", other_wav.to_string_lossy(), 0, 480)
+        .unwrap();
+    let depth = h.edits.undo_len();
+    let staged = call(&mut h, "batch", json!({"dry_run":true, "actions":[{"tool":"set_track_mix","args":{"track":vca,"volume":0.5}}]})).unwrap();
+    let approval = json!({"preview_id": staged["preview_id"]});
+    // Replacing unrelated media still approves.
+    write_test_stereo_wav(&other_wav, 48_000, &[0.7; 480], &[0.7; 480]);
+    // Replacing controlled member media rejects without adding undo.
+    write_test_stereo_wav(&member_wav, 48_000, &[0.6; 480], &[0.6; 480]);
+    let err = call(&mut h, "apply_preview", approval.clone()).unwrap_err();
+    assert!(err.contains("Source audio changed"), "{err}");
+    assert_eq!(h.edits.undo_len(), depth);
+    // Restoring member media allows approval even though unrelated media changed.
+    std::fs::write(&member_wav, orig_member).unwrap();
+    call(&mut h, "apply_preview", approval).unwrap();
+    assert_eq!(h.project.track(vca).unwrap().volume, 0.5);
+    assert_eq!(h.edits.undo_len(), depth + 1);
+}
+
+#[test]
+fn tempo_only_edit_receipt_binds_audible_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav = dir.path().join("take.wav");
+    write_test_stereo_wav(&wav, 48_000, &[0.2; 480], &[0.2; 480]);
+    let mut h = TestHost {
+        project_path: Some(dir.path().join("song.overdaw.json")),
+        ..TestHost::default()
+    };
+    let t = h.project.tracks[0].id;
+    h.project
+        .add_audio_clip(t, "Take", wav.to_string_lossy(), 0, 480)
+        .unwrap();
+    let staged = call(
+        &mut h,
+        "batch",
+        json!({"dry_run":true, "actions":[{"tool":"set_tempo_meter_loop","args":{"bpm":132.0}}]}),
+    )
+    .unwrap();
+    write_test_stereo_wav(&wav, 48_000, &[0.6; 480], &[0.6; 480]);
+    let err = call(
+        &mut h,
+        "apply_preview",
+        json!({"preview_id": staged["preview_id"]}),
+    )
+    .unwrap_err();
+    assert!(err.contains("Source audio changed"), "{err}");
+}

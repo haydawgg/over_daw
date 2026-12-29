@@ -503,19 +503,9 @@ impl Project {
         if targets.is_empty() {
             return 0;
         }
-        let Some(clip) = self.clip(track_id, clip_id) else {
+        let Some(track_channel) = self.track(track_id).map(|t| t.midi_output_channel) else {
             return 0;
         };
-        if clip
-            .control_events
-            .iter()
-            .any(|point| matches!(point.kind, MidiControlKind::PolyPressure(_)))
-        {
-            return targets
-                .iter()
-                .filter(|&&(id, tick)| self.quantize_note_to(track_id, clip_id, id, tick))
-                .count();
-        }
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
             return 0;
         };
@@ -526,16 +516,25 @@ impl Project {
             0
         };
         let targets: std::collections::HashMap<_, _> = targets.iter().copied().collect();
-        let mut moved = 0;
-        for note in &mut clip.notes {
+        let has_pressure = clip
+            .control_events
+            .iter()
+            .any(|point| matches!(point.kind, MidiControlKind::PolyPressure(_)));
+        let mut accepted = Vec::new();
+        for (index, note) in clip.notes.iter().enumerate() {
             if let Some(&target) = targets.get(&note.id)
                 && quantize_preserves_occurrences(note, target, end, tail)
             {
-                note.start_tick = target;
-                moved += 1;
+                accepted.push((index, target));
             }
         }
-        moved
+        if has_pressure && !accepted.is_empty() {
+            control_time::move_quantized_pressure(clip, &accepted, track_channel);
+        }
+        for &(index, target) in &accepted {
+            clip.notes[index].start_tick = target;
+        }
+        accepted.len()
     }
 
     /// Resizes a note's `duration_ticks` (clamped `>= 1`). Returns `true` if changed.

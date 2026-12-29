@@ -102,7 +102,10 @@ pub(super) fn reverse(
             for (index, point) in clip.control_events.iter().enumerate() {
                 if span.contains(&point.tick) && !is_setup(point.kind) {
                     lanes
-                        .entry((point.kind.order_key(), point.channel))
+                        .entry((
+                            point.kind.order_key(),
+                            point.channel.unwrap_or(track_channel),
+                        ))
                         .or_default()
                         .push(index);
                 }
@@ -134,6 +137,7 @@ pub(super) fn reverse(
     for (from, to, mut points) in runs {
         points.sort_by_key(|&index| clip.control_events[index].tick);
         let lane = clip.control_events[points[0]];
+        let lane_channel = lane.channel.unwrap_or(track_channel);
         let first = lane.value;
         let before = if matches!(moved, Moved::Some(_))
             && matches!(lane.kind, MidiControlKind::PolyPressure(_))
@@ -144,7 +148,11 @@ pub(super) fn reverse(
         } else {
             clip.control_events
                 .iter()
-                .filter(|p| p.tick < from.start && p.kind == lane.kind && p.channel == lane.channel)
+                .filter(|p| {
+                    p.tick < from.start
+                        && p.kind == lane.kind
+                        && p.channel.unwrap_or(track_channel) == lane_channel
+                })
                 .max_by_key(|p| p.tick)
                 .map(|p| p.value)
                 .or_else(|| resting(lane.kind))
@@ -158,14 +166,14 @@ pub(super) fn reverse(
             })
             .collect();
         let mut ids = points.iter().map(|&index| clip.control_events[index].id);
-        // Controller points at the exclusive clip/cycle end are not
+        // Controller points at or past the exclusive clip/cycle end are not
         // compiled. A generated cleanup must play, otherwise a damper or
-        // bend carries into the next clip (or repeat). Place only that
-        // cleanup one tick earlier when it would land exactly on the edge.
+        // bend carries into the next clip (or repeat). Place that cleanup at
+        // the last playable tick when it would land on or past the edge.
         let playable_end = clip.editable_midi_ticks();
         let cleanup_at =
-            if to.saturating_add(from.end - from.start) == playable_end && to < playable_end {
-                from.end - 1
+            if to.saturating_add(from.end - from.start) >= playable_end && to < playable_end {
+                from.start.saturating_add(playable_end - 1 - to)
             } else {
                 from.end
             };
@@ -225,9 +233,12 @@ fn mirrored(
         };
         put(tick, end);
     }
+    drop(put);
     // A pedal let go (or a bend centred) by the end is still let go after.
+    // Do not overwrite a reversed step landing at the same boundary tick:
+    // keep it immediately before the release.
     if resting == Some(last) && end != last {
-        put(cleanup_at, last);
+        out.push((cleanup_at, last));
     }
     out
 }
@@ -279,6 +290,41 @@ fn owned_pressure<'a>(
             Some((index, owner?))
         })
         .collect()
+}
+
+/// Move key pressure belonging unambiguously to accepted quantized notes,
+/// resolving ownership against the immutable original note gates before any
+/// note moves.
+pub(super) fn move_quantized_pressure(
+    clip: &mut Clip,
+    accepted: &[(usize, u64)],
+    track_channel: u8,
+) {
+    let moved: Vec<MovedNote> = accepted
+        .iter()
+        .map(|&(index, _)| MovedNote {
+            old: clip.notes[index],
+            index,
+        })
+        .collect();
+    let targets: HashMap<usize, u64> = accepted.iter().copied().collect();
+    let pairs: Vec<(usize, u64)> = owned_pressure(clip, &moved, track_channel)
+        .into_iter()
+        .filter_map(|(point_index, note)| {
+            let new_start = *targets.get(&note.index)?;
+            let offset = clip.control_events[point_index]
+                .tick
+                .saturating_sub(note.old.start_tick);
+            Some((point_index, new_start.saturating_add(offset)))
+        })
+        .collect();
+    if pairs.is_empty() {
+        return;
+    }
+    for (point_index, new_tick) in pairs {
+        clip.control_events[point_index].tick = new_tick;
+    }
+    sort(clip);
 }
 
 fn sort(clip: &mut Clip) {
@@ -398,9 +444,20 @@ fn protect_unknown_resume(
     use MidiControlKind::{ControlChange as C, ProgramChange as P};
     let channel = |p: &MidiControlPoint| p.channel.unwrap_or(track_channel);
     let key = |p: &MidiControlPoint| (channel(p), p.kind.order_key());
-    let known = current
+    let known_current = current.iter().map(key).collect::<BTreeSet<_>>();
+    // A bank selector authored *after* the first ProgramChange on `ch` does
+    // not protect that earlier ProgramChange from latching whatever bank
+    // `entry` leaves behind.
+    let authored_before_pc = |ch: u8, kind: MidiControlKind| -> bool {
+        authored
+            .iter()
+            .filter(|p| channel(p) == ch)
+            .take_while(|p| p.kind != P)
+            .any(|p| p.kind == kind)
+    };
+    let known_non_bank_authored = authored
         .iter()
-        .chain(authored)
+        .filter(|p| !p.kind.is_bank_program())
         .map(key)
         .collect::<BTreeSet<_>>();
     let banks = bank_prefix(current, &[], track_channel);
@@ -423,8 +480,10 @@ fn protect_unknown_resume(
             if !entry.iter().any(|p| channel(p) == ch && p.kind == kind) {
                 continue;
             }
-            let authored_selector = authored.iter().any(|p| channel(p) == ch && p.kind == kind);
-            if !known.contains(&(ch, kind.order_key()))
+            let authored_selector = authored_before_pc(ch, kind);
+            let known_selector =
+                known_current.contains(&(ch, kind.order_key())) || authored_selector;
+            if !known_selector
                 || (entry_program && !authored_program && !selected.contains(&kind))
                 || (authored_program
                     && !authored_selector
@@ -439,7 +498,7 @@ fn protect_unknown_resume(
             || if p.kind.is_bank_program() {
                 !unsafe_banks.contains(&channel(p))
             } else {
-                known.contains(&key(p))
+                known_current.contains(&key(p)) || known_non_bank_authored.contains(&key(p))
             }
     });
 }
@@ -453,23 +512,29 @@ pub(super) fn copy_time_setups(
     start: u64,
     end: u64,
     dest: u64,
-    work: &mut usize,
+    _work: &mut usize,
 ) -> (Vec<MidiControlPoint>, Vec<MidiControlPoint>) {
     let none = || (Vec::new(), Vec::new());
-    if track.is_frozen()
-        || !track.clips.iter().any(|c| {
-            !c.muted
-                && c.control_events
-                    .iter()
-                    .any(|p| p.kind.is_bank_program() || safe_expression(p.kind))
-        })
-    {
+    // Skip only freezes that copy_time_to / insert_time preserve.
+    // Freezes overlapping [start, end) or straddling `dest` are invalidated,
+    // exposing the underlying MIDI clips again.
+    if track.frozen.as_ref().is_some_and(|c| {
+        let overlaps_source = c.start_tick < end && c.end_tick() > start;
+        let straddles_dest = c.start_tick < dest && c.end_tick() > dest;
+        !overlaps_source && !straddles_dest
+    }) || !track.clips.iter().any(|c| {
+        !c.muted
+            && c.control_events
+                .iter()
+                .any(|p| p.kind.is_bank_program() || safe_expression(p.kind))
+    }) {
         return none();
     }
     let chan = track.midi_output_channel;
     let channel = |p: &MidiControlPoint| p.channel.unwrap_or(chan);
     let mut history = Vec::new();
     let limit = end.max(dest);
+    let mut control_work = MAX_COMPILED_CONTROL_EVENTS;
     for c in track
         .clips
         .iter()
@@ -483,12 +548,12 @@ pub(super) fn copy_time_setups(
             continue;
         }
         for (p, local) in c.iter_control_occurrences() {
-            let Some(left) = work.checked_sub(1) else {
-                return none();
-            };
-            *work = left;
             let tick = c.start_tick.saturating_add(local);
             if tick <= limit && (p.kind.is_bank_program() || safe_expression(p.kind)) {
+                let Some(left) = control_work.checked_sub(1) else {
+                    return none();
+                };
+                control_work = left;
                 history.push(MidiControlPoint { tick, ..*p });
             }
         }
@@ -503,6 +568,7 @@ pub(super) fn copy_time_setups(
     let source_edge = history.partition_point(|p| p.tick <= start);
     let dest_edge = history.partition_point(|p| p.tick <= dest);
     let src_span = &history[source..finish];
+    let mut note_work = MAX_COMPILED_NOTE_EVENTS;
     let note_channels = |from: u64, to: u64, work: &mut usize| -> Option<BTreeSet<u8>> {
         let mut channels = BTreeSet::new();
         for c in track.clips.iter().filter(|c| {
@@ -521,14 +587,14 @@ pub(super) fn copy_time_setups(
         }
         Some(channels)
     };
-    let Some(mut source_channels) = note_channels(start, end, work) else {
+    let Some(mut source_channels) = note_channels(start, end, &mut note_work) else {
         return none();
     };
     source_channels.extend(src_span.iter().map(channel));
     if source_channels.is_empty() {
         return none();
     }
-    let Some(mut resume_channels) = note_channels(dest, u64::MAX, work) else {
+    let Some(mut resume_channels) = note_channels(dest, u64::MAX, &mut note_work) else {
         return none();
     };
     resume_channels.retain(|ch| source_channels.contains(ch));
@@ -571,7 +637,7 @@ pub(super) fn ripple_cut_setup(
     track: &Track,
     start: u64,
     end: u64,
-    work: &mut usize,
+    _work: &mut usize,
 ) -> Vec<MidiControlPoint> {
     use super::clip::bank_prefix;
     use std::collections::BTreeSet;
@@ -603,9 +669,9 @@ pub(super) fn ripple_cut_setup(
     }
     // Match the compiler's stable same-tick order, including bank messages
     // from different clips and explicit/track-following channel spellings.
-    // A safe-mode over-budget project can still delete time; don't infer
-    // state from a knowingly incomplete scan. Valid playback schedules
-    // are bounded by the shared project control-event budget.
+    // Bound each track independently so unrelated CCs on early tracks
+    // cannot starve later tracks' setup restoration.
+    let mut control_work = MAX_COMPILED_CONTROL_EVENTS;
     let mut history = Vec::new();
     for c in track
         .clips
@@ -620,12 +686,12 @@ pub(super) fn ripple_cut_setup(
             continue;
         }
         for (p, local) in c.iter_control_occurrences() {
-            let Some(remaining) = work.checked_sub(1) else {
-                return Vec::new();
-            };
-            *work = remaining;
             let tick = c.start_tick.saturating_add(local);
             if tick <= end && (p.kind.is_bank_program() || safe_expression(p.kind)) {
+                let Some(remaining) = control_work.checked_sub(1) else {
+                    return Vec::new();
+                };
+                control_work = remaining;
                 history.push(MidiControlPoint { tick, ..*p });
             }
         }

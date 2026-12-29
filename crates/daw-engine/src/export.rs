@@ -538,6 +538,7 @@ pub fn export_project_to_wav_with_options(
             stem_taps: &[],
             audible_ids: &[],
             is_track_render: false,
+            respect_solo: false,
         },
     )
 }
@@ -590,6 +591,7 @@ pub fn export_comparison(
             stem_taps: &[],
             audible_ids: &[],
             is_track_render: false,
+            respect_solo: false,
         },
         WavFormat::Pcm16,
         Some(&mut excerpt),
@@ -753,6 +755,30 @@ pub fn export_tracks_to_wav(
     options: ExportOptions<'_>,
     track_ids: &[u64],
 ) -> Result<ExportSummary, ExportError> {
+    export_tracks_inner(project, path, config, options, track_ids, false)
+}
+
+/// Renders diagnostic taps (e.g. Co-Producer bus-first diagnostics) while
+/// preserving effective solo and mute gates so solo-excluded members are not
+/// reintroduced into a group or return measurement.
+pub fn export_diagnostic_tracks_to_wav(
+    project: &Project,
+    path: &Path,
+    config: ExportConfig,
+    options: ExportOptions<'_>,
+    track_ids: &[u64],
+) -> Result<ExportSummary, ExportError> {
+    export_tracks_inner(project, path, config, options, track_ids, true)
+}
+
+fn export_tracks_inner(
+    project: &Project,
+    path: &Path,
+    config: ExportConfig,
+    options: ExportOptions<'_>,
+    track_ids: &[u64],
+    respect_solo: bool,
+) -> Result<ExportSummary, ExportError> {
     let mut taps: Vec<u64> = Vec::new();
     for &id in track_ids {
         if id != 0 && project.track(id).is_some() && !taps.contains(&id) {
@@ -791,7 +817,22 @@ pub fn export_tracks_to_wav(
         }
     }
 
-    let audible = audible_dependency_ids(project, &taps);
+    let mut audible = audible_dependency_ids(project, &taps);
+    if respect_solo {
+        let any_solo = project
+            .tracks
+            .iter()
+            .take(MAX_TRACKS)
+            .any(|track| track.solo && !track.is_return());
+        audible.retain(|id| {
+            project.track(*id).is_some_and(|track| {
+                !muted_for_render(project, track)
+                    && (!any_solo
+                        || track.is_return()
+                        || daw_core::Track::solo_audible(track, &project.tracks))
+            })
+        });
+    }
 
     render_to_wav(
         project,
@@ -806,6 +847,7 @@ pub fn export_tracks_to_wav(
             stem_taps: &taps,
             audible_ids: &audible,
             is_track_render: true,
+            respect_solo,
         },
     )
 }
@@ -825,6 +867,7 @@ struct TrackRenderFlags<'a> {
     /// Tracks kept unmuted so the tapped nodes render as in the full mix.
     audible_ids: &'a [u64],
     is_track_render: bool,
+    respect_solo: bool,
 }
 
 fn render_to_wav(
@@ -1397,7 +1440,11 @@ fn render_to_wav_inner(
         engine.disable_output_soft_clip();
     }
     if !track_flags.stem_taps.is_empty() {
-        engine.prepare_stem_render(track_flags.stem_taps, track_flags.audible_ids);
+        engine.prepare_stem_render(
+            track_flags.stem_taps,
+            track_flags.audible_ids,
+            track_flags.respect_solo,
+        );
     }
 
     let mut offline = OfflineMounts {

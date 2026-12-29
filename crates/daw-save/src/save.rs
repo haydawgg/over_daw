@@ -94,19 +94,50 @@ pub fn lock_project_write(path: &Path) -> std::io::Result<ProjectWriteGuard> {
 /// for UI/MCP journal editing: the musician can retry after Save As finishes.
 pub fn try_lock_project_write(path: &Path) -> std::io::Result<ProjectWriteGuard> {
     let file = project_write_lock_file(path)?;
-    file.try_lock().map_err(std::io::Error::other)?;
-    Ok(ProjectWriteGuard(file))
+    match file.try_lock() {
+        Ok(()) => Ok(ProjectWriteGuard(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "project write lock is held by another transaction",
+        )),
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
+/// Resolve symlinks on an existing project file (or its parent directory for
+/// a new file) so cooperating lock sidecars identify the same target song.
+#[must_use]
+pub fn canonical_project_path(path: &Path) -> PathBuf {
+    if let Ok(real) = std::fs::canonicalize(path) {
+        return real;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(real_dir) = std::fs::canonicalize(dir) {
+            return real_dir.join(name);
+        }
+    }
+    path.to_path_buf()
 }
 
 fn project_write_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
-    let mut lock_name = path.as_os_str().to_owned();
+    let canonical = canonical_project_path(path);
+    let mut lock_name = canonical.as_os_str().to_owned();
     lock_name.push(".write.lock");
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_name)
+    let lock_path = PathBuf::from(lock_name);
+    if std::fs::symlink_metadata(&lock_path).is_ok_and(|meta| !meta.is_file()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "project write lock path is not a regular file",
+        ));
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    opts.open(&lock_path)
 }
 
 /// What a save does with a file that is already at the destination.

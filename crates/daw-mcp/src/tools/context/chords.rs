@@ -140,9 +140,13 @@ fn audible_tracks(
         }
         let post = crate::tools::fader_may_open_during(p, t, during);
         if post {
-            if let Some(bus) = t.output_bus {
+            if t.hardware_output.is_some() {
+                if include_external {
+                    sinks.push(t.id);
+                }
+            } else if let Some(bus) = t.output_bus {
                 sources.entry(bus).or_default().push(t.id);
-            } else if t.hardware_output.map_or(master_open, |_| include_external) {
+            } else if master_open {
                 sinks.push(t.id);
             }
         }

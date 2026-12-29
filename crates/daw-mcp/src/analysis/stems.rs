@@ -84,11 +84,13 @@ impl Settings {
                     && t.hardware_output.is_none()
             })
             .count();
+        let auto_buses = scope == "auto"
+            && source_count > MAX_STEM_ANALYSIS_TRACKS
+            && bus_count > 0
+            && bus_covers_sources(project);
         let scope_count = ids.as_ref().map_or_else(
             || {
-                if scope == "buses"
-                    || (scope == "auto" && source_count > MAX_STEM_ANALYSIS_TRACKS && bus_count > 0)
-                {
+                if scope == "buses" || auto_buses {
                     bus_count
                 } else {
                     source_count
@@ -96,7 +98,9 @@ impl Settings {
             },
             Vec::len,
         );
-        if enabled && offset > scope_count {
+        if enabled
+            && ((scope_count > 0 && offset >= scope_count) || (scope_count == 0 && offset > 0))
+        {
             return Err(format!(
                 "stem_offset {offset} exceeds this scope's {scope_count} eligible IDs"
             ));
@@ -131,26 +135,42 @@ impl Settings {
                 ids.iter().filter_map(|id| project.track(*id)).collect(),
             );
         }
-        let buses: Vec<_> = project
-            .tracks
-            .iter()
-            .map(|t| &**t)
-            .filter(|t| {
-                (t.is_group() || t.is_return())
-                    && t.output_bus.is_none()
-                    && t.hardware_output.is_none()
-            })
-            .collect();
+        let buses = top_level_buses(project);
         if self.scope == "buses"
             || (self.scope == "auto"
                 && sources.len() > MAX_STEM_ANALYSIS_TRACKS
-                && !buses.is_empty())
+                && !buses.is_empty()
+                && bus_covers_sources(project))
         {
             ("buses", buses)
         } else {
             ("tracks", sources.to_vec())
         }
     }
+}
+
+fn top_level_buses(project: &Project) -> Vec<&Track> {
+    project
+        .tracks
+        .iter()
+        .map(|t| &**t)
+        .filter(|t| {
+            (t.is_group() || t.is_return()) && t.output_bus.is_none() && t.hardware_output.is_none()
+        })
+        .collect()
+}
+
+fn bus_covers_sources(project: &Project) -> bool {
+    let buses = top_level_buses(project);
+    let bus_ids: Vec<u64> = buses.iter().map(|t| t.id).collect();
+    if bus_ids.is_empty() {
+        return false;
+    }
+    let deps = daw_engine::export::audible_dependency_ids(project, &bus_ids);
+    project
+        .tracks
+        .iter()
+        .any(|t| !t.is_group() && !t.is_return() && !t.is_vca() && deps.contains(&t.id))
 }
 
 /// For simple independent built-in sources, keeping every unrelated

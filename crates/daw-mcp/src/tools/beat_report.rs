@@ -384,13 +384,15 @@ fn make_part<'a>(t: &'a Track, grid: &Grid, mut events: Vec<Ev>, pitched_rack: b
                 out_elapsed,
                 c.fade_out_curve.label(),
             ));
+            let norm = |v: f64| if v == 0.0 { 0.0 } else { v };
+            let norm_f32 = |v: f32| if v == 0.0 { 0.0 } else { v };
             audio[bar].push((
                 c.file_path.as_str(),
                 source,
                 first - bs,
                 last - bs,
-                c.offset_secs.to_bits(),
-                c.gain.to_bits(),
+                norm(c.offset_secs).to_bits(),
+                norm_f32(c.gain).to_bits(),
                 fade_in,
                 fade_out,
             ));
@@ -479,9 +481,42 @@ fn limit_bars(f: &mut Value) {
     }
 }
 
+fn has_reachable_downstream_processing(p: &Project) -> bool {
+    if p.master_effects.iter().any(|c| !c.bypassed) {
+        return true;
+    }
+    let reachable = daw_engine::export::master_render_dependency_ids(p);
+    p.tracks.iter().any(|tr| {
+        (tr.is_group() || tr.is_return())
+            && reachable.contains(&tr.id)
+            && tr.clap_effects.iter().any(|c| !c.bypassed)
+    })
+}
+
 fn report_track_audible(p: &Project, t: &Track, grid: &Grid, solo: bool) -> bool {
+    if !has_reachable_downstream_processing(p) {
+        let (routes, partial) = crate::tools::master_route_spans(p, grid.begin(), grid.end());
+        if !partial {
+            return routes.get(&t.id).is_some_and(|spans| !spans.is_empty())
+                && (!solo || Track::solo_audible(t, &p.tracks));
+        }
+    }
     crate::tools::master_path_during(p, t, [grid.begin(), grid.end()])
         && (!solo || Track::solo_audible(t, &p.tracks))
+}
+
+fn report_track_audible_with_routes(
+    p: &Project,
+    t: &Track,
+    grid: &Grid,
+    solo: bool,
+    routes: Option<&crate::tools::RouteSpans>,
+) -> bool {
+    let open = match routes {
+        Some(map) => map.get(&t.id).is_some_and(|spans| !spans.is_empty()),
+        None => crate::tools::master_path_during(p, t, [grid.begin(), grid.end()]),
+    };
+    open && (!solo || Track::solo_audible(t, &p.tracks))
 }
 
 // Apply display limits only after counting and comparing findings.
@@ -496,12 +531,18 @@ pub(super) fn full_report(p: &Project, a: &Map<String, Value>) -> Result<Value, 
     let mut parts = Vec::new();
     if grid.count() > 0 {
         let solo = p.tracks.iter().any(|t| t.solo && !t.is_return());
+        let route_map = if !has_reachable_downstream_processing(p) {
+            let (map, partial) = crate::tools::master_route_spans(p, grid.begin(), grid.end());
+            (!partial).then_some(map)
+        } else {
+            None
+        };
         for t in &p.tracks {
             if t.muted {
                 skipped.push(json!({"track_id":t.id,"track":t.name,"reason":"muted"}));
                 continue;
             }
-            if !report_track_audible(p, t, &grid, solo) {
+            if !report_track_audible_with_routes(p, t, &grid, solo, route_map.as_ref()) {
                 skipped.push(json!({"track_id":t.id,"track":t.name,"reason":"no audible Master route or solo masks track in this window"}));
                 continue;
             }
@@ -1154,10 +1195,12 @@ fn lint_missing_parts(r: &mut Report, parts: &[Part]) {
 }
 
 fn audible_routes_changed(before: &Project, after: &Project) -> bool {
-    if before.master_volume == after.master_volume
+    if before.tracks.len() == after.tracks.len()
+        && before.master_volume == after.master_volume
         && before.master_volume_automation == after.master_volume_automation
         && before.tracks.iter().zip(&after.tracks).all(|(a, b)| {
-            a.solo == b.solo
+            a.id == b.id
+                && a.solo == b.solo
                 && a.routing() == b.routing()
                 && a.vca == b.vca
                 && a.volume == b.volume
@@ -1204,22 +1247,27 @@ pub(super) fn beat_inputs_changed(before: &Project, after: &Project) -> bool {
 /// The music itself: bar layout, each track's name, clips, mute/freeze
 /// state and instrument, and which parts can reach the Master.
 pub(super) fn music_changed(before: &Project, after: &Project) -> bool {
+    fn plugin_state<'a>(t: &'a Track, id: &str) -> Option<(bool, &'a [u8])> {
+        t.clap_instrument
+            .as_ref()
+            .filter(|i| i.plugin_id == id)
+            .map(|i| (i.bypassed, i.state_blob.as_ref()))
+    }
     before.tracks.len() != after.tracks.len()
         || before.transport.time_signature != after.transport.time_signature
         || before.signature_points != after.signature_points
         || before.tracks.iter().zip(&after.tracks).any(|(a, b)| {
             a.id != b.id
                 || a.name != b.name
+                || a.folder != b.folder
                 || a.muted != b.muted
-                || a.clap_instrument
-                    .as_ref()
-                    .filter(|i| i.plugin_id == DRUM_RACK_ID)
-                    .map(|i| &i.state_blob)
-                    != b.clap_instrument
-                        .as_ref()
-                        .filter(|i| i.plugin_id == DRUM_RACK_ID)
-                        .map(|i| &i.state_blob)
-                || ((a.midi_output_channel != b.midi_output_channel
+                || plugin_state(a, DRUM_RACK_ID) != plugin_state(b, DRUM_RACK_ID)
+                || ((plugin_state(a, daw_plugins::SAMPLER_ID)
+                    != plugin_state(b, daw_plugins::SAMPLER_ID)
+                    || a.note_fx != b.note_fx
+                    || a.modulators != b.modulators
+                    || a.param_automation != b.param_automation
+                    || a.midi_output_channel != b.midi_output_channel
                     || a.clap_instrument
                         .as_ref()
                         .filter(|i| i.plugin_id == daw_plugins::GM_PLAYER_ID)

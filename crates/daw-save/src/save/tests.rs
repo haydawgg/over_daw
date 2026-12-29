@@ -194,3 +194,25 @@ fn ending_a_project_transaction_releases_lock_even_with_retained_descriptor() {
     drop(child);
     assert!(try_lock_project_write(&path).is_ok());
 }
+
+#[test]
+fn try_lock_project_write_preserves_would_block_on_contention() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Song.overdaw.json");
+    let _held = lock_project_write(&path).unwrap();
+    let err = try_lock_project_write(&path).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+}
+
+#[cfg(unix)]
+#[test]
+fn lock_project_write_rejects_symlink_lockfile() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Song.overdaw.json");
+    let victim = dir.path().join("victim");
+    std::fs::write(&victim, b"data").unwrap();
+    let lock = dir.path().join("Song.overdaw.json.write.lock");
+    std::os::unix::fs::symlink(&victim, &lock).unwrap();
+    assert!(lock_project_write(&path).is_err());
+    assert!(try_lock_project_write(&path).is_err());
+}

@@ -24,10 +24,15 @@ fn copying_a_section_preserves_the_steep_automation_tail() {
     let original = p.track(t).unwrap().volume_automation.clone();
     assert!(p.copy_time_to(0, 3840, 3840));
     let edited = &p.track(t).unwrap().volume_automation;
-    for tick in (3840..7680).chain((7680..len).step_by(47)) {
+    for tick in (3840..7680).chain((7680..len).step_by(47)).chain([len - 1]) {
         let a = original.value_at(tick).unwrap();
         let b = edited.value_at(tick + 3840).unwrap();
         assert!((a - b).abs() <= 2e-5, "tick {tick}: {a} vs {b}");
+    }
+    for tick in 0..3840 {
+        let a = original.value_at(tick).unwrap();
+        let b = edited.value_at(tick).unwrap();
+        assert!((a - b).abs() <= 2e-5, "unshifted tick {tick}: {a} vs {b}");
     }
     assert!(edited.points.len() < 4096, "unbounded refinement");
 }

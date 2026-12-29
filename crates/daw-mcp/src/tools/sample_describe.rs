@@ -155,6 +155,12 @@ pub(super) fn analyze(audio: &DecodedAudio, name: &str) -> Value {
         .zip(right.chunks(hop))
         .map(|(l, r)| l.iter().chain(r).fold(0f32, |m, s| m.max(s.abs())))
         .collect::<Vec<_>>();
+    let has_non_finite = left.iter().chain(right).any(|s| !s.is_finite());
+    if has_non_finite {
+        v["non_finite"] = json!(true);
+        v["silent"] = json!(false);
+        return v;
+    }
     let peak = env.iter().copied().fold(0f32, f32::max);
     v["peak_dbfs"] = json!(db(peak));
     v["rms_dbfs"] = json!(db(probe.rms));
@@ -427,6 +433,15 @@ mod tests {
         let silent =
             DecodedAudio::from_channels(48_000, vec![0.0; 4800], vec![0.0; 4800], Vec::new());
         assert_eq!(analyze(&silent, "x.wav")["silent"], true);
+        let nan = DecodedAudio::from_channels(
+            48_000,
+            vec![f32::NAN; 480],
+            vec![f32::NAN; 480],
+            Vec::new(),
+        );
+        let nan_report = analyze(&nan, "nan.wav");
+        assert_eq!(nan_report["non_finite"], true, "{nan_report}");
+        assert_eq!(nan_report["silent"], false, "{nan_report}");
     }
 
     #[test]

@@ -178,7 +178,14 @@ pub fn bounce_and_analyze_project(
     project_path: Option<&Path>,
     args: &Map<String, Value>,
 ) -> Result<Value, String> {
-    bounce_with_stem_renderer(project, project_path, args, None, export_tracks_to_wav)
+    bounce_with_stem_renderers(
+        project,
+        project_path,
+        args,
+        None,
+        export_tracks_to_wav,
+        daw_engine::export_diagnostic_tracks_to_wav,
+    )
 }
 
 /// Render in a fresh directory reserved by the supervising desktop process.
@@ -188,21 +195,53 @@ pub fn bounce_in_worker(
     args: &Map<String, Value>,
     workspace: &Path,
 ) -> Result<Value, String> {
-    bounce_with_stem_renderer(
+    bounce_with_stem_renderers(
         project,
         project_path,
         args,
         Some(workspace),
         export_tracks_to_wav,
+        daw_engine::export_diagnostic_tracks_to_wav,
     )
 }
 
+#[cfg(test)]
 fn bounce_with_stem_renderer(
     project: &Project,
     project_path: Option<&Path>,
     args: &Map<String, Value>,
     workspace: Option<&Path>,
     render_stem: impl Fn(
+        &Project,
+        &Path,
+        ExportConfig,
+        ExportOptions<'_>,
+        &[u64],
+    ) -> Result<ExportSummary, ExportError>,
+) -> Result<Value, String> {
+    bounce_with_stem_renderers(
+        project,
+        project_path,
+        args,
+        workspace,
+        &render_stem,
+        &render_stem,
+    )
+}
+
+fn bounce_with_stem_renderers(
+    project: &Project,
+    project_path: Option<&Path>,
+    args: &Map<String, Value>,
+    workspace: Option<&Path>,
+    render_stem: impl Fn(
+        &Project,
+        &Path,
+        ExportConfig,
+        ExportOptions<'_>,
+        &[u64],
+    ) -> Result<ExportSummary, ExportError>,
+    render_bus: impl Fn(
         &Project,
         &Path,
         ExportConfig,
@@ -483,16 +522,28 @@ fn bounce_with_stem_renderer(
             if matches!(render_project, std::borrow::Cow::Owned(_)) {
                 reduced_graph_renders += 1;
             }
-            let stem_summary = match render_stem(
-                render_project.as_ref(),
-                &stem_path,
-                stem_cfg,
-                ExportOptions {
-                    allow_missing_media: false,
-                    ..options
-                },
-                &[track.id],
-            ) {
+            let stem_opts = ExportOptions {
+                allow_missing_media: false,
+                ..options
+            };
+            let stem_result = if is_bus {
+                render_bus(
+                    render_project.as_ref(),
+                    &stem_path,
+                    stem_cfg,
+                    stem_opts,
+                    &[track.id],
+                )
+            } else {
+                render_stem(
+                    render_project.as_ref(),
+                    &stem_path,
+                    stem_cfg,
+                    stem_opts,
+                    &[track.id],
+                )
+            };
+            let stem_summary = match stem_result {
                 Ok(summary) => summary,
                 Err(ExportError::Cancelled) if cancel.load(Ordering::Acquire) => {
                     stem_budget_exhausted = true;
@@ -654,6 +705,21 @@ fn bounce_with_stem_renderer(
             "dependency_source_ids": deps.iter().filter(|id| source_ids.contains(id)).copied().collect::<Vec<_>>(),
             "interpretation":"native isolated tap dependencies (may include detector-only or indirect sources); use these IDs for a smaller targeted page"}))
     }).collect();
+    let bus_covered_sources: std::collections::HashSet<u64> = bus_routes
+        .iter()
+        .filter_map(|row| row["dependency_source_ids"].as_array())
+        .flatten()
+        .filter_map(Value::as_u64)
+        .collect();
+    let uncovered_direct_source_ids: Vec<u64> = if stem_scope == "buses" && analyze_tracks {
+        source_ids
+            .iter()
+            .copied()
+            .filter(|id| !bus_covered_sources.contains(id))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let next_offset = if analyze_tracks {
         pending_ids
             .first()
@@ -662,12 +728,23 @@ fn bounce_with_stem_renderer(
         None
     };
     if stem_budget_exhausted {
-        diagnostics.push("Master is complete. The optional stem page reached its time budget; unmeasured tracks are not silent. Request pending_ids in a smaller page.".into());
+        let master_note = if summary.omissions.is_empty() {
+            "Master is complete."
+        } else {
+            "Incomplete Master (media omitted) was published."
+        };
+        diagnostics.push(format!("{master_note} The optional stem page reached its time budget; unmeasured {} are not silent. Request pending_ids in a smaller page.", if stem_scope == "buses" { "buses" } else { "tracks" }));
     } else if analyze_tracks && !pending_ids.is_empty() {
         diagnostics.push("Stem coverage is a bounded page. Request pending_ids or next_offset for the next diagnostics; missing measurements are not a pass.".into());
     }
     if stem_scope == "buses" && analyze_tracks {
         diagnostics.push("Bus-first evidence: group/return stems include their own processing but omit the processed Master. Compare a targeted source page before changing an individual track; bus contributions are not additive measurements of the final mix.".into());
+        if !uncovered_direct_source_ids.is_empty() {
+            diagnostics.push(format!(
+                "{} source track(s) bypass the measured buses (e.g. direct-to-Master). Request uncovered_direct_source_ids via stem_track_ids or stem_scope:\"tracks\" to inspect them.",
+                uncovered_direct_source_ids.len()
+            ));
+        }
     }
     if mix.mono_loss_db.is_some_and(|loss| loss > 6.) {
         diagnostics.push(
@@ -818,7 +895,7 @@ fn bounce_with_stem_renderer(
     // The Master was fully rendered and decoded before any diagnostic
     // stems. Keep it on optional-analysis budget exhaustion. Other cases
     // retain the original hard-deadline and no-clobber publication rule.
-    if !analyze_tracks {
+    if !analyze_tracks || selected.is_empty() {
         check_cancelled()?;
     }
     tempfile::TempPath::try_from_path(staged_mix)
@@ -850,6 +927,7 @@ fn bounce_with_stem_renderer(
             "scope": stem_scope, "offset": stem_settings.offset, "eligible_source_tracks": eligible_source_tracks,
             "eligible_source_ids": source_ids,
             "unmeasured_source_ids": source_ids.iter().filter(|id| !measured_ids.contains(id)).copied().collect::<Vec<_>>(),
+            "uncovered_direct_source_ids": uncovered_direct_source_ids,
             "eligible_ids": planned_ids, "selected_ids": selected.iter().map(|t| t.id).collect::<Vec<_>>(),
             "measured_ids": measured_ids, "pending_ids": if analyze_tracks { pending_ids } else { Vec::new() },
             "failed_ids": stem_failures.iter().filter_map(|f| f["track_id"].as_u64()).collect::<Vec<_>>(),
@@ -1015,10 +1093,16 @@ fn cue_sample_routes(
     end: u64,
     rate: u32,
 ) -> (Option<crate::tools::RouteSpans>, &'static str) {
-    let has_downstream_processing = project.master_effects.iter().any(|cfg| !cfg.bypassed)
-        || project.tracks.iter().any(|t| {
-            (t.is_group() || t.is_return()) && t.clap_effects.iter().any(|cfg| !cfg.bypassed)
-        });
+    let has_downstream_processing = if project.master_effects.iter().any(|cfg| !cfg.bypassed) {
+        true
+    } else {
+        let reachable = daw_engine::export::master_render_dependency_ids(project);
+        project.tracks.iter().any(|t| {
+            (t.is_group() || t.is_return())
+                && reachable.contains(&t.id)
+                && t.clap_effects.iter().any(|cfg| !cfg.bypassed)
+        })
+    };
     if has_downstream_processing {
         return (None, "conservative_downstream_processing");
     }
@@ -1212,7 +1296,9 @@ fn measure_spectrum(
         if pos + FFT_SIZE >= left.len() {
             break;
         }
-        pos += max_windows.map_or(FFT_HOP, |count| FFT_HOP.max(left.len().div_ceil(count)));
+        pos += max_windows.map_or(FFT_HOP, |count| {
+            FFT_HOP.max(left.len().div_ceil(count.max(1)))
+        });
     }
 
     let total: f64 = bands.iter().sum();
@@ -1346,6 +1432,8 @@ mod tests {
             json!({"stem_limit":0}),
             json!({"stem_limit":17}),
             json!({"stem_offset":128}),
+            json!({"stem_offset":1,"stem_scope":"tracks"}),
+            json!({"stem_offset":1,"stem_scope":"buses"}),
             json!({"analyze_tracks":false,"stem_track_ids":[source]}),
         ] {
             let mut args = args.as_object().unwrap().clone();
@@ -1356,6 +1444,68 @@ mod tests {
             );
             assert!(!path.exists());
         }
+    }
+
+    #[test]
+    fn auto_scope_falls_back_to_tracks_when_buses_cover_no_sources() {
+        let mut p = short_loop();
+        for i in 0..17 {
+            p.add_track(format!("Direct {i}")).unwrap();
+        }
+        let _unused = p.add_return_track("Unused Return").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let args = json!({"output_path": dir.path().join("auto.wav"), "tail_secs": 0});
+        let report = bounce_and_analyze_project(&p, None, args.as_object().unwrap()).unwrap();
+        assert_eq!(report["stem_coverage"]["scope"], "tracks");
+        assert_eq!(report["tracks"].as_array().unwrap().len(), 16);
+    }
+
+    #[test]
+    fn diagnostic_bus_tap_respects_solo_gates() {
+        let mut p = short_loop();
+        let quiet = p.tracks[0].id;
+        let loud = p.add_track("Loud").unwrap();
+        let bus = p.add_group_track("Bus").unwrap();
+        assert!(p.set_output_bus(quiet, Some(bus)));
+        assert!(p.set_output_bus(loud, Some(bus)));
+        p.track_mut(quiet).unwrap().volume = 0.05;
+        p.track_mut(quiet).unwrap().solo = true;
+        p.track_mut(loud).unwrap().volume = 0.9;
+        let clip = p.add_clip(loud, "Loud notes", 0, 1920).unwrap();
+        p.add_note(loud, clip, 60, 120, 0, 960).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let solo_args = json!({
+            "output_path": dir.path().join("solo.wav"),
+            "stem_track_ids": [bus],
+            "tail_secs": 0
+        });
+        let solo_report =
+            bounce_and_analyze_project(&p, None, solo_args.as_object().unwrap()).unwrap();
+        let solo_rms = solo_report["buses"][0]["rms_dbfs"].as_f64().unwrap();
+        p.track_mut(loud).unwrap().muted = true;
+        let muted_args = json!({
+            "output_path": dir.path().join("muted.wav"),
+            "stem_track_ids": [bus],
+            "tail_secs": 0
+        });
+        let muted_report =
+            bounce_and_analyze_project(&p, None, muted_args.as_object().unwrap()).unwrap();
+        let muted_rms = muted_report["buses"][0]["rms_dbfs"].as_f64().unwrap();
+        assert!(
+            (solo_rms - muted_rms).abs() < 0.1,
+            "solo bus tap leaked excluded sibling: solo={solo_rms} vs muted={muted_rms}"
+        );
+    }
+
+    #[test]
+    fn muted_disconnected_return_effect_does_not_disable_route_filtering() {
+        let mut p = short_loop();
+        let ret = p.add_return_track("MutedFX").unwrap();
+        let (fx, _) = crate::plugins::resolve_plugin_mount("reverb", &[], Some(false)).unwrap();
+        p.track_mut(ret).unwrap().clap_effects.push(fx);
+        p.track_mut(ret).unwrap().muted = true;
+        let (_, mode) = cue_sample_routes(&p, 0, 1920, 48_000);
+        assert_eq!(mode, "time_local_gain_routes");
     }
 
     #[test]

@@ -201,28 +201,63 @@ fn file_digest(path: &std::path::Path) -> Result<Option<[u8; 32]>, String> {
     Ok(Some(hash.finalize().into()))
 }
 
+fn resolve_receipt_path(folder: &std::path::Path, reference: &str) -> std::path::PathBuf {
+    if daw_core::file_io::is_foreign_absolute(reference)
+        && std::path::Path::new(reference).is_relative()
+    {
+        return std::path::PathBuf::from(reference);
+    }
+    daw_core::file_io::project_media_path(folder, reference)
+}
+
 fn capture_changed_media_receipt(
     before: &Project,
     after: &Project,
     origin: Option<&std::path::Path>,
 ) -> Result<MediaReceipt, String> {
-    let root = origin
+    let raw_root = origin
         .and_then(std::path::Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(std::path::Path::new("."));
+    let root = std::path::absolute(raw_root).unwrap_or_else(|_| raw_root.to_owned());
     let mut paths = std::collections::BTreeSet::new();
     // A note/mix/automation edit may change existing media without changing
     // the clip or plug-in state. A group/return mix or an insert's sidechain
     // can also depend on audio on an *unchanged* upstream track. Use the
     // same transitive dependency closure as native track/stem rendering.
     // A local preview does not bind unrelated mix tracks or certify a
-    // full-mix audition. An actual master processing edit, however, targets
-    // the complete Master render rather than a single track strip.
-    let edited: Vec<_> = after
+    // full-mix audition. An actual master processing edit (or tempo/meter
+    // edit affecting timeline alignment/warping), however, targets the
+    // complete Master render rather than a single track strip.
+    let mut edited: Vec<_> = after
         .tracks
         .iter()
         .filter(|t| before.track(t.id) != Some(t))
         .map(|t| t.id)
         .collect();
+    let changed_vcas: std::collections::HashSet<u64> = edited
+        .iter()
+        .copied()
+        .filter(|id| {
+            after.track(*id).is_some_and(daw_core::Track::is_vca)
+                || before.track(*id).is_some_and(daw_core::Track::is_vca)
+        })
+        .collect();
+    if !changed_vcas.is_empty() {
+        for t in &after.tracks {
+            if t.vca.is_some_and(|vca| changed_vcas.contains(&vca)) && !edited.contains(&t.id) {
+                edited.push(t.id);
+            }
+        }
+        for t in &before.tracks {
+            if t.vca.is_some_and(|vca| changed_vcas.contains(&vca))
+                && after.track(t.id).is_some()
+                && !edited.contains(&t.id)
+            {
+                edited.push(t.id);
+            }
+        }
+    }
     let dependencies: std::collections::HashSet<_> =
         daw_engine::export::audible_dependency_ids(after, &edited)
             .into_iter()
@@ -241,7 +276,12 @@ fn capture_changed_media_receipt(
             }
         }
     }
-    if before.master_volume != after.master_volume
+    let timing_changed = before.transport.bpm != after.transport.bpm
+        || before.tempo_points != after.tempo_points
+        || before.transport.time_signature != after.transport.time_signature
+        || before.signature_points != after.signature_points;
+    if timing_changed
+        || before.master_volume != after.master_volume
         || before.master_mono != after.master_mono
         || before.master_effects != after.master_effects
         || before.master_volume_automation != after.master_volume_automation
@@ -290,19 +330,19 @@ fn capture_changed_media_receipt(
     let sources = paths
         .into_iter()
         .map(|name| {
-            let digest = file_digest(&daw_core::file_io::project_media_path(root, &name))?;
+            let digest = file_digest(&resolve_receipt_path(&root, &name))?;
             Ok::<_, String>((name, digest))
         })
         .collect::<Result<_, _>>()?;
     Ok(MediaReceipt {
-        folder: root.to_owned(),
+        folder: root,
         sources,
     })
 }
 
 fn verify_media_receipt(receipt: &MediaReceipt) -> Result<(), String> {
     for (reference, expected) in &receipt.sources {
-        let path = daw_core::file_io::project_media_path(&receipt.folder, reference);
+        let path = resolve_receipt_path(&receipt.folder, reference);
         if file_digest(&path)? != *expected {
             return Err(
                 "Source audio changed since this preview was staged. Run a new dry run to pick up the updated file.".into(),

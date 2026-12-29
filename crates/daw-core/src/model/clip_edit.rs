@@ -230,7 +230,7 @@ impl Project {
             if !end.is_finite() || end <= clip.offset_secs {
                 return false;
             }
-            Some(end)
+            Some((end, tempo))
         } else {
             None
         };
@@ -238,11 +238,11 @@ impl Project {
             return false;
         };
         clip.set_length_ticks(clamped);
-        if let Some(end) = warp_end {
+        if let Some((end, tempo)) = warp_end {
             clip.source_window_secs = Some(end - clip.offset_secs);
             clip.warp_markers
                 .retain(|pin| pin.offset_ticks < clamped && pin.source_secs < end);
-            clip.preserve_linear_warp_after_slice(true);
+            clip.preserve_linear_warp_after_slice(true, &tempo);
         }
         true
     }

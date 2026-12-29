@@ -259,6 +259,7 @@ fn fader_may_open(p: &Project, t: &Track, during: Option<[u64; 2]>) -> bool {
     level_may_open(&t.volume_automation, t.volume, during)
         && t.vca
             .and_then(|id| p.track(id))
+            .filter(|v| v.is_vca())
             .is_none_or(|v| !v.muted && level_may_open(&v.volume_automation, v.volume, during))
 }
 
@@ -300,7 +301,11 @@ fn master_path_span(p: &Project, source: &Track, during: Option<[u64; 2]>) -> bo
         let Some(t) = p.track(id) else {
             continue;
         };
-        if t.muted || t.vca.and_then(|v| p.track(v)).is_some_and(|v| v.muted) {
+        if t.muted
+            || t.vca
+                .and_then(|v| p.track(v))
+                .is_some_and(|v| v.is_vca() && v.muted)
+        {
             continue;
         }
         let post = fader_may_open(p, t, during);

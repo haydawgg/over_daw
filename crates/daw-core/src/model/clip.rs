@@ -75,12 +75,22 @@ impl MidiControlKind {
         matches!(self, Self::ControlChange(0 | 32) | Self::ProgramChange)
     }
 
+    /// Whether same-tick ordering between commands matters on one effective channel.
+    #[must_use]
+    pub const fn is_ordered_setup(self) -> bool {
+        matches!(
+            self,
+            Self::ControlChange(0 | 6 | 32 | 38 | 96..=101) | Self::ProgramChange
+        )
+    }
+
     /// A track-following channel and an explicit channel can resolve to the
-    /// same receiver. Do not reorder bank commands even across their raw
-    /// channel spellings; independent receivers do not need a tie-breaker.
+    /// same receiver. Do not reorder bank/program or RPN/NRPN commands even
+    /// across their raw channel spellings; independent receivers do not need
+    /// a tie-breaker.
     #[must_use]
     pub const fn dispatch_channel(self, raw: Option<u8>) -> Option<u8> {
-        if self.is_bank_program() { None } else { raw }
+        if self.is_ordered_setup() { None } else { raw }
     }
 
     /// Clamps `value` into this kind's valid range (CC, program and pressure
@@ -1170,9 +1180,19 @@ impl AudioClip {
 
     /// Once a slice has no interior warp pins, the two implicit endpoints
     /// still define a linear source-to-tick map. Explicitly keep that map
-    /// rather than silently falling back to natural-speed playback.
-    pub(super) fn preserve_linear_warp_after_slice(&mut self, was_warped: bool) {
+    /// when it differs from natural speed; leave natural-speed clips with
+    /// `follow_tempo` off.
+    pub(super) fn preserve_linear_warp_after_slice(&mut self, was_warped: bool, tempo: &TempoMap) {
         if was_warped && self.warp_markers.is_empty() {
+            if !self.follow_tempo {
+                let natural =
+                    tempo.tick_to_seconds(self.end_tick()) - tempo.tick_to_seconds(self.start_tick);
+                let retained = self.source_window_secs.unwrap_or(natural);
+                if (retained - natural).abs() <= 1e-6 * natural.max(1.0) {
+                    self.source_window_secs = None;
+                    return;
+                }
+            }
             self.follow_tempo = true;
         }
     }

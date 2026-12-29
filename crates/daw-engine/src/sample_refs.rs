@@ -648,30 +648,32 @@ pub fn expand_for_plugin_in_reporting<'a>(
     if is_gm_player(plugin_id) {
         let paths = sample_ref_paths(plugin_id, blob);
         let mut missing = Vec::new();
+        let mut first_valid_relative = None;
         for path in &paths {
             let relative = std::path::Path::new(path);
-            let resolved = match base.filter(|_| relative.is_relative()) {
+            let is_rel = relative.is_relative();
+            let resolved = match base.filter(|_| is_rel) {
                 Some(base) => daw_core::file_io::project_media_path(base, path),
                 None => relative.to_path_buf(),
             };
             if !resolved.is_file() {
                 missing.push(format!("SoundFont {path} is missing"));
-            } else if let Err(error) = daw_plugins::gm_player::validate_soundfont(&resolved) {
-                missing.push(format!("SoundFont {path}: {error}"));
+            } else {
+                if let Err(error) = daw_plugins::gm_player::validate_soundfont(&resolved) {
+                    missing.push(format!("SoundFont {path}: {error}"));
+                }
+                if base.is_some() && is_rel && first_valid_relative.is_none() {
+                    first_valid_relative = Some(resolved);
+                }
             }
         }
         // A relative SoundFont path was validated against the project
         // directory but the plug-in would resolve it against the process CWD.
         // Hand the player the resolved absolute path inside ODSF; compacting
         // restores the project-relative form on save.
-        if let Some(base) = base
-            && let Some(path) = paths.iter().find(|path| {
-                let relative = std::path::Path::new(path);
-                relative.is_relative()
-                    && daw_core::file_io::project_media_path(base, path).is_file()
-            })
-        {
-            let absolute = daw_core::file_io::project_media_path(base, path)
+        if let Some(resolved) = first_valid_relative {
+            let absolute = std::path::absolute(&resolved)
+                .unwrap_or(resolved)
                 .to_string_lossy()
                 .into_owned();
             if let Some(rewritten) =
@@ -1243,6 +1245,47 @@ mod tests {
         let path = std::path::Path::new(&path);
         assert!(path.is_absolute(), "{path:?}");
         assert_eq!(path, dir.path().join("gm.sf2"));
+    }
+
+    #[test]
+    fn relative_base_gm_soundfont_is_absolutized() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("gm.sf2"), b"not a real font").unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let rel_base = match dir.path().strip_prefix(&cwd) {
+            Ok(rel) => rel.to_path_buf(),
+            Err(_) => {
+                // Walk up from cwd using parent components to stay thread-safe (no set_current_dir).
+                let mut rel = std::path::PathBuf::new();
+                for _ in cwd.components().skip(1) {
+                    rel.push("..");
+                }
+                for c in dir.path().components().skip(1) {
+                    rel.push(c.as_os_str());
+                }
+                rel
+            }
+        };
+        assert!(rel_base.is_relative(), "{rel_base:?}");
+        let state = daw_plugins::pack_gm_state("gm.sf2", 0, false, 0, 0.0, 0.0, 0.0);
+        let mut cache = crate::AudioBufferCache::default();
+        let (expanded, _) = expand_for_plugin_in_reporting(
+            daw_plugins::GM_PLAYER_ID,
+            &state,
+            &mut cache,
+            Some(&rel_base),
+        )
+        .unwrap();
+        let std::borrow::Cow::Owned(bytes) = expanded else {
+            panic!("relative SoundFont with relative base must be rewritten");
+        };
+        let path = daw_plugins::gm_soundfont_path(&bytes).unwrap();
+        let path = std::path::Path::new(&path);
+        assert!(path.is_absolute(), "expected absolute path, got {path:?}");
+        assert_eq!(
+            std::fs::canonicalize(path).unwrap(),
+            std::fs::canonicalize(dir.path().join("gm.sf2")).unwrap()
+        );
     }
 
     #[test]

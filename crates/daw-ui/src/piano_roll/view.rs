@@ -830,6 +830,7 @@ impl PianoRollView {
                 ]
                 .into_iter()
                 .find(|&key| ui.input_mut(|i| i.consume_key(modifiers, key)))
+                && let Some(track_channel) = project.track(track_id).map(|t| t.midi_output_channel)
                 && let Some(clip) = project.clip_mut(track_id, clip_id)
             {
                 self.flush_pending_click_audition(&mut out);
@@ -907,7 +908,7 @@ impl PianoRollView {
                         moves.push((old, *note));
                     }
                 }
-                move_poly_pressure(clip, &moves);
+                move_poly_pressure(clip, &moves, track_channel);
                 if let Some((pitch, vel)) = preview {
                     out.audition_events.push((track_id, true, pitch, vel));
                     self.pending_click_audition = Some((track_id, pitch, ui_time + 0.15));

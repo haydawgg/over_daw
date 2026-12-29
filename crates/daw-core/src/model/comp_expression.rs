@@ -67,7 +67,16 @@ fn carry_bank_at_splice(
         if c.start_tick < original.start_tick.saturating_add(original.length_ticks)
             && c.start_tick.saturating_add(length) > original.start_tick
         {
-            competing.extend(c.notes.iter().map(|n| n.channel.unwrap_or(chan)));
+            let overlap_from = original.start_tick.saturating_sub(c.start_tick);
+            let overlap_to = original
+                .start_tick
+                .saturating_add(original.length_ticks)
+                .saturating_sub(c.start_tick)
+                .min(length);
+            competing.extend(
+                c.note_occurrences_in(overlap_from, overlap_to)
+                    .map(|(n, _, _)| n.channel.unwrap_or(chan)),
+            );
         }
         if c.start_tick > boundary {
             continue;

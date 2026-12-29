@@ -1083,3 +1083,50 @@ fn rack_keeps_unmeasured_source_references_and_nonrack_gm_keys_as_possible_audio
     assert_eq!(rep["parts"][0]["notes"], 1);
     assert_eq!(rep["parts"][0]["lanes"], json!(["cymbals"]));
 }
+
+#[test]
+fn folder_change_triggers_music_changed() {
+    let mut before = Project::default();
+    before.tracks.clear();
+    let tid = before.add_track("Lead").unwrap();
+    before.track_mut(tid).unwrap().clap_instrument = Some(daw_core::ClapPluginConfig {
+        plugin_id: daw_plugins::SAMPLER_ID.into(),
+        plugin_name: "Sampler".into(),
+        bundle_path: "builtin".into(),
+        state_blob: Vec::new().into(),
+        bypassed: false,
+        sidechain_track_id: None,
+        isolated: false,
+        uid: 0,
+    });
+    let mut after = before.clone();
+    after.track_mut(tid).unwrap().folder = "Drums".into();
+    assert!(crate::tools::beat_report::music_changed(&before, &after));
+}
+
+#[test]
+fn disjoint_gain_routes_are_inaudible_in_beat_report() {
+    let mut h = empty();
+    let bus = h.project.add_group_track("Bus").unwrap();
+    let keys = h.project.add_track("Keys").unwrap();
+    h.project.track_mut(keys).unwrap().output_bus = Some(bus);
+    let clip = h.project.add_clip(keys, "Chords", 0, 3840).unwrap();
+    h.project.add_note(keys, clip, 60, 100, 0, 240).unwrap();
+    // Source is only open [0, 480); parent bus is only open from 960 onward.
+    let auto = |pts: &[(u64, f32)]| daw_core::AutomationLane {
+        enabled: true,
+        points: pts
+            .iter()
+            .map(|&(tick, value)| daw_core::AutomationPoint {
+                tick,
+                value,
+                curve: 0.0,
+            })
+            .collect(),
+    };
+    h.project.track_mut(keys).unwrap().volume_automation =
+        auto(&[(0, 1.0), (479, 1.0), (480, 0.0)]);
+    h.project.track_mut(bus).unwrap().volume_automation = auto(&[(0, 0.0), (959, 0.0), (960, 1.0)]);
+    let rep = run(&mut h, "beat_report", json!({}));
+    assert_eq!(rep["parts"].as_array().unwrap().len(), 0, "{rep:#}");
+}

@@ -127,8 +127,8 @@ impl AutomationLane {
             // bound generated points per cut to keep even extreme spans safe.
             const MAX_REFINEMENTS_PER_CUT: usize = 4096;
             let mut refinements = 0;
-            let mut stack = vec![(tick, self.points[i].tick)];
-            while let Some((a, b)) = stack.pop() {
+            let mut queue = std::collections::VecDeque::from([(tick, self.points[i].tick)]);
+            while let Some((a, b)) = queue.pop_front() {
                 if b - a <= 1 || refinements >= MAX_REFINEMENTS_PER_CUT {
                     continue;
                 }
@@ -141,7 +141,8 @@ impl AutomationLane {
                 {
                     cuts.push(mid);
                     refinements += 1;
-                    stack.extend([(a, mid), (mid, b)]);
+                    queue.push_back((a, mid));
+                    queue.push_back((mid, b));
                 }
             }
         }
@@ -151,15 +152,26 @@ impl AutomationLane {
             .iter()
             .filter_map(|&tick| Some((tick, self.value_at(tick)?)))
             .collect();
+        if anchors.is_empty() {
+            return;
+        }
+        let mut merged = Vec::with_capacity(self.points.len() + anchors.len());
+        let mut existing = self.points.drain(..).peekable();
         for (tick, value) in anchors {
-            let index = self.points.partition_point(|p| p.tick < tick);
-            if self.points.get(index).is_some_and(|p| p.tick == tick) {
+            while let Some(point) = existing.next_if(|p| p.tick < tick) {
+                merged.push(point);
+            }
+            if existing.peek().is_some_and(|p| p.tick == tick) {
                 continue;
             }
-            let curve = 0.;
-            self.points
-                .insert(index, AutomationPoint { tick, value, curve });
+            merged.push(AutomationPoint {
+                tick,
+                value,
+                curve: 0.,
+            });
         }
+        merged.extend(existing);
+        self.points = merged;
     }
 
     /// The bend a breakpoint added at `tick` needs so the rest of the
