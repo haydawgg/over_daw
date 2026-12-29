@@ -495,3 +495,56 @@ fn dense_harmony_counts_and_classifies_every_active_voice() {
     assert_eq!(seg["notes"].as_array().unwrap().len(), 32);
     assert_eq!(x["partial"], true);
 }
+
+#[test]
+fn mixer_snapshot_ignores_deleted_source_strip_but_not_missing_return() {
+    let mut h = TestHost::default();
+    let lead = h.project.tracks[0].id;
+    let scratch = h.project.add_track("Scratch").unwrap();
+    let room = h.project.add_return_track("Room").unwrap();
+    assert!(h.project.set_send_level(lead, room, 0.38));
+    assert!(h.project.set_send_level(scratch, room, 0.27));
+    call(
+        &mut h,
+        "mix_snapshot",
+        json!({"operation":"capture","slot":"A"}),
+    );
+    call(&mut h, "delete_track", json!({"track":scratch}));
+    let captured = h.project.clone();
+    call(
+        &mut h,
+        "set_track_mix",
+        json!({"track":lead,"volume":0.24,"pan":0.7,"sends":[{"return":room,"level":0.06}]}),
+    );
+    let changed = h.project.clone();
+    let undo = h.edits.undo_len();
+    let dry = call(
+        &mut h,
+        "batch",
+        json!({"dry_run":true,"actions":[
+            {"tool":"mix_snapshot","args":{"operation":"recall","slot":"A"}}
+        ]}),
+    );
+    assert_eq!(h.project, changed);
+    call(
+        &mut h,
+        "apply_preview",
+        json!({"preview_id":dry["preview_id"]}),
+    );
+    assert_eq!(h.project, captured);
+    assert_eq!(h.edits.undo_len(), undo + 1);
+    call(&mut h, "undo", json!({}));
+    assert_eq!(h.project, changed);
+    call(&mut h, "delete_track", json!({"track":room}));
+    let without_room = h.project.clone();
+    let error = call_tool_with_discovery(
+        &mut h,
+        "batch",
+        &json!({"dry_run":true,"actions":[
+            {"tool":"mix_snapshot","args":{"operation":"recall","slot":"A"}}
+        ]}),
+    )
+    .unwrap_err();
+    assert!(error.contains("Cannot restore 1 saved sends"), "{error}");
+    assert_eq!(h.project, without_room);
+}

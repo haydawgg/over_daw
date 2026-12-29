@@ -1404,6 +1404,68 @@ pub struct WarpMarker {
     pub offset_ticks: u64,
 }
 
+/// Recover the last latched program's selectors AND the subsequent
+/// pending selectors. The two snapshots differ whenever a musician
+/// preloads the next patch without sending its Program Change yet.
+/// Only reconstruct observed selectors; an implicit initial bank remains
+/// the receiver's own configured setting.
+pub(super) fn bank_prefix(
+    hidden: &[MidiControlPoint],
+    boundary: &[MidiControlPoint],
+    track_channel: u8,
+) -> Vec<MidiControlPoint> {
+    #[derive(Default)]
+    struct Bank {
+        selected: [Option<MidiControlPoint>; 2],
+        pending: [Option<MidiControlPoint>; 2],
+        program: Option<MidiControlPoint>,
+    }
+    let mut states = std::collections::BTreeMap::<u8, Bank>::new();
+    for &point in hidden.iter().filter(|p| p.kind.is_bank_program()) {
+        let state = states
+            .entry(point.channel.unwrap_or(track_channel))
+            .or_default();
+        match point.kind {
+            MidiControlKind::ControlChange(0) => state.pending[0] = Some(point),
+            MidiControlKind::ControlChange(32) => state.pending[1] = Some(point),
+            MidiControlKind::ProgramChange => {
+                state.selected = state.pending;
+                state.program = Some(point);
+            }
+            _ => unreachable!("bank family"),
+        }
+    }
+    let programs_at_edge: std::collections::BTreeSet<_> = boundary
+        .iter()
+        .filter(|p| p.tick == 0 && p.kind == MidiControlKind::ProgramChange)
+        .map(|p| p.channel.unwrap_or(track_channel))
+        .collect();
+    let mut out = Vec::new();
+    for (channel, state) in states {
+        if let Some(program) = state
+            .program
+            .filter(|_| !programs_at_edge.contains(&channel))
+        {
+            out.extend(state.selected.into_iter().flatten());
+            out.push(program);
+            // Pending selectors MUST follow the reconstructed program,
+            // even at the same tick. Skip unchanged values.
+            for (selected, pending) in state.selected.into_iter().zip(state.pending) {
+                if let Some(pending) =
+                    pending.filter(|p| selected.is_none_or(|s| s.value != p.value))
+                {
+                    out.push(pending);
+                }
+            }
+        } else {
+            // No older program, or an authored program at the cut will
+            // naturally latch the pending bank. Do not replay an old PC.
+            out.extend(state.pending.into_iter().flatten());
+        }
+    }
+    out
+}
+
 /// One edge move, applied independently to the active and alternate takes.
 /// Visible events are local to the new edge. Hidden events remain source-relative.
 #[derive(Clone, Copy)]
@@ -1467,68 +1529,6 @@ impl MidiTrim {
         }
     }
 
-    /// Recover the last latched program's selectors AND the subsequent
-    /// pending selectors. The two snapshots differ whenever a musician
-    /// preloads the next patch without sending its Program Change yet.
-    /// Only reconstruct observed selectors; an implicit initial bank remains
-    /// the receiver's own configured setting.
-    fn bank_prefix(
-        hidden: &[MidiControlPoint],
-        boundary: &[MidiControlPoint],
-        track_channel: u8,
-    ) -> Vec<MidiControlPoint> {
-        #[derive(Default)]
-        struct Bank {
-            selected: [Option<MidiControlPoint>; 2],
-            pending: [Option<MidiControlPoint>; 2],
-            program: Option<MidiControlPoint>,
-        }
-        let mut states = std::collections::BTreeMap::<u8, Bank>::new();
-        for &point in hidden.iter().filter(|p| p.kind.is_bank_program()) {
-            let state = states
-                .entry(point.channel.unwrap_or(track_channel))
-                .or_default();
-            match point.kind {
-                MidiControlKind::ControlChange(0) => state.pending[0] = Some(point),
-                MidiControlKind::ControlChange(32) => state.pending[1] = Some(point),
-                MidiControlKind::ProgramChange => {
-                    state.selected = state.pending;
-                    state.program = Some(point);
-                }
-                _ => unreachable!("bank family"),
-            }
-        }
-        let programs_at_edge: std::collections::BTreeSet<_> = boundary
-            .iter()
-            .filter(|p| p.tick == 0 && p.kind == MidiControlKind::ProgramChange)
-            .map(|p| p.channel.unwrap_or(track_channel))
-            .collect();
-        let mut out = Vec::new();
-        for (channel, state) in states {
-            if let Some(program) = state
-                .program
-                .filter(|_| !programs_at_edge.contains(&channel))
-            {
-                out.extend(state.selected.into_iter().flatten());
-                out.push(program);
-                // Pending selectors MUST follow the reconstructed program,
-                // even at the same tick. Skip unchanged values.
-                for (selected, pending) in state.selected.into_iter().zip(state.pending) {
-                    if let Some(pending) =
-                        pending.filter(|p| selected.is_none_or(|s| s.value != p.value))
-                    {
-                        out.push(pending);
-                    }
-                }
-            } else {
-                // No older program, or an authored program at the cut will
-                // naturally latch the pending bank. Do not replay an old PC.
-                out.extend(state.pending.into_iter().flatten());
-            }
-        }
-        out
-    }
-
     fn controls(
         self,
         visible: &mut Vec<MidiControlPoint>,
@@ -1544,7 +1544,7 @@ impl MidiTrim {
         // Remove unchanged chased values, including both sides of a bank
         // latch. An explicitly edited value still survives extension.
         if self.old_offset > 0 {
-            let old_bank = Self::bank_prefix(hidden, &[], track_channel);
+            let old_bank = bank_prefix(hidden, &[], track_channel);
             visible.retain(|p| {
                 if p.tick != 0 || !old_chase.contains(&p.id) {
                     return true;
@@ -1584,7 +1584,7 @@ impl MidiTrim {
         hidden.sort_by_key(|p| p.dispatch_key());
         // The complete bank prefix must run before authored commands at the
         // new edge. Emit the originally latched bank, PC, then pending bank.
-        let mut bank = Self::bank_prefix(hidden, visible, track_channel);
+        let mut bank = bank_prefix(hidden, visible, track_channel);
         for point in &mut bank {
             point.id = allocate();
             point.tick = 0;

@@ -1,9 +1,11 @@
 //! Stateful performance controls at a MIDI take splice. Do not replay
-//! arbitrary CCs: bank/program changes, RPN/NRPN and trigger controls are
-//! messages, not safe-to-repeat expression settings.
+//! arbitrary CCs: RPN/NRPN and trigger controls are messages, not
+//! safe-to-repeat expression settings. Explicit, differing bank/program
+//! states in takes are handled as ordered setup, not expression curves.
 
+use super::clip::bank_prefix;
 use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 type Key = (u8, u16);
 type State = BTreeMap<Key, (u64, MidiControlPoint)>;
@@ -33,6 +35,168 @@ fn carry(state: &mut State, at: u64, p: MidiControlPoint, default_channel: u8) {
     }
 }
 
+/// At a comp seam, a chosen take may need a different explicitly authored
+/// instrument patch. Chase only channels for which every take contains a
+/// known prior Program Change and all bank selectors used by any take were
+/// specified before its PC. Do not guess a receiver's missing initial bank
+/// or override a competing bank/program message or another clip's notes
+/// sharing the same receiver.
+fn carry_bank_at_splice(
+    original: &Clip,
+    track: &Track,
+    from: u64,
+    slices: &mut [MidiTake],
+    allocate: &mut impl FnMut() -> u64,
+) {
+    let chan = track.midi_output_channel;
+    let channel = |p: &MidiControlPoint| p.channel.unwrap_or(chan);
+    let boundary = original.start_tick.saturating_add(from);
+    let mut competing = BTreeSet::new();
+    for c in track
+        .clips
+        .iter()
+        .filter(|c| c.id != original.id && !c.muted)
+    {
+        let length = c.loop_materialized_length();
+        if length == 0 {
+            continue;
+        }
+        // Program selection is channel-wide. Do not introduce a patch
+        // change on a receiver used by another overlapping clip, even if
+        // that clip has no explicit bank messages of its own.
+        if c.start_tick < original.start_tick.saturating_add(original.length_ticks)
+            && c.start_tick.saturating_add(length) > original.start_tick
+        {
+            competing.extend(c.notes.iter().map(|n| n.channel.unwrap_or(chan)));
+        }
+        if c.start_tick > boundary {
+            continue;
+        }
+        let limit = (boundary - c.start_tick).min(length - 1);
+        let cycle = if c.looped {
+            c.loop_cycle_ticks()
+        } else {
+            length
+        };
+        for p in c.control_events.iter().filter(|p| p.kind.is_bank_program()) {
+            if p.tick >= cycle || p.tick > limit {
+                continue;
+            }
+            let last = p.tick + ((limit - p.tick) / cycle) * cycle;
+            if c.start_tick.saturating_add(last) >= original.start_tick {
+                competing.insert(channel(p));
+            }
+        }
+    }
+    let histories: Vec<Vec<_>> = original
+        .takes
+        .iter()
+        .map(|take| {
+            let mut history = take
+                .control_events
+                .iter()
+                .copied()
+                .filter(|p| p.tick < from && p.kind.is_bank_program())
+                .collect::<Vec<_>>();
+            history.sort_by_key(|p| p.dispatch_key());
+            history
+        })
+        .collect();
+    let states: Vec<_> = histories
+        .iter()
+        .map(|h| bank_prefix(h, &[], chan))
+        .collect();
+    let Some(first) = states.first() else { return };
+    // bool = selected patch differs, requiring the full bank/PC/pending
+    // sequence. For a pending-only change, don't unnecessarily replay a PC.
+    let mut needed = BTreeMap::new();
+    for candidate in first
+        .iter()
+        .filter(|p| p.kind == MidiControlKind::ProgramChange)
+        .map(channel)
+        .filter(|ch| !competing.contains(ch))
+    {
+        let signatures: Vec<Vec<_>> = states
+            .iter()
+            .map(|state| {
+                state
+                    .iter()
+                    .filter(|p| channel(p) == candidate)
+                    .map(|p| (p.kind, p.value))
+                    .collect()
+            })
+            .collect();
+        let Some(programs): Option<Vec<usize>> = signatures
+            .iter()
+            .map(|s| {
+                s.iter()
+                    .position(|(kind, _)| *kind == MidiControlKind::ProgramChange)
+            })
+            .collect()
+        else {
+            continue;
+        };
+        let required: BTreeSet<_> = signatures
+            .iter()
+            .flatten()
+            .filter_map(|(kind, _)| match kind {
+                MidiControlKind::ControlChange(cc @ (0 | 32)) => Some(*cc),
+                _ => None,
+            })
+            .collect();
+        if signatures.iter().zip(&programs).any(|(s, &pc)| {
+            required.iter().any(|cc| {
+                !s[..pc]
+                    .iter()
+                    .any(|(kind, _)| *kind == MidiControlKind::ControlChange(*cc))
+            })
+        }) {
+            continue;
+        }
+        if signatures.iter().all(|s| s == &signatures[0]) {
+            continue;
+        }
+        let selected_differs = signatures
+            .iter()
+            .zip(&programs)
+            .any(|(s, &pc)| s[..=pc] != signatures[0][..=programs[0]]);
+        needed.insert(candidate, selected_differs);
+    }
+    for ((history, state), slice) in histories.iter().zip(&states).zip(slices) {
+        let mut prefix: Vec<_> = bank_prefix(history, &slice.control_events, chan)
+            .into_iter()
+            .filter(|p| needed.get(&channel(p)) == Some(&true))
+            .collect();
+        for (&ch, &selected_differs) in &needed {
+            if !selected_differs {
+                for kind in [
+                    MidiControlKind::ControlChange(0),
+                    MidiControlKind::ControlChange(32),
+                ] {
+                    if let Some(p) = state
+                        .iter()
+                        .rev()
+                        .find(|p| channel(p) == ch && p.kind == kind)
+                    {
+                        prefix.push(*p);
+                    }
+                }
+            }
+        }
+        if !prefix.is_empty() {
+            for p in &mut prefix {
+                p.id = allocate();
+                p.tick = 0;
+            }
+            // Stable bank-family order: selected bank, PC, pending bank,
+            // then any authored messages at this very boundary.
+            prefix.append(&mut slice.control_events);
+            prefix.sort_by_key(|p| p.dispatch_key());
+            slice.control_events = prefix;
+        }
+    }
+}
+
 /// For each sliced take at an internal boundary, materialize only the
 /// changes needed to hear its performance instead of the outgoing take.
 /// Also consider other (including earlier, overlapping or looped) clips
@@ -48,6 +212,7 @@ pub(super) fn carry_at_splice(
     if from == 0 {
         return;
     }
+    carry_bank_at_splice(original, track, from, slices, allocate);
     let chan = track.midi_output_channel;
     let boundary = original.start_tick.saturating_add(from);
     let mut common = State::new();

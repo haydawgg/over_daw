@@ -88,6 +88,13 @@ impl Project {
         // The bus graph may have changed since capture. Apply through the
         // normal routing checks after removing all recalled sends.
         for s in snapshot.strips.iter().take(MAX_TRACKS) {
+            // Deleted source strips are already ignored above. Their saved
+            // sends cannot affect the surviving mix and must not block recall.
+            // A missing destination on a surviving source still counts as a
+            // genuinely unavailable route, so the MCP draft remains atomic.
+            if self.track(s.id).is_none() {
+                continue;
+            }
             for send in s.sends.iter().take(MAX_RETURNS) {
                 if let Some(track) = self.checked_send_track(s.id, send.return_id, send.level) {
                     track.set_send_with_tap(*send);

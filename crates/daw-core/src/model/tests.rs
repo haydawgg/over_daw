@@ -7140,3 +7140,178 @@ fn retiming_sliced_fade_out_at_song_origin_preserves_its_preroll() {
     assert_eq!(restored.length_ticks, original.length_ticks);
     assert!((restored.offset_secs - original.offset_secs).abs() < 1e-12);
 }
+
+fn explicit_bank_take(p: &mut Project, bank: i16, pending: i16) -> MidiTake {
+    let mut controls = Vec::new();
+    for (tick, kind, value, channel) in [
+        (0, MidiControlKind::ControlChange(0), bank, Some(0)),
+        (1, MidiControlKind::ControlChange(32), 0, Some(0)),
+        (2, MidiControlKind::ProgramChange, 0, Some(0)),
+        (100, MidiControlKind::ControlChange(0), pending, None),
+        (11_620, MidiControlKind::ProgramChange, 0, Some(0)),
+    ] {
+        controls.push(MidiControlPoint {
+            id: p.allocate_id(),
+            tick,
+            kind,
+            value,
+            channel,
+        });
+    }
+    MidiTake {
+        name: format!("Bank {bank}"),
+        notes: [240, 4_080, 7_920, 11_760]
+            .into_iter()
+            .map(|tick| MidiNote {
+                id: p.allocate_id(),
+                start_tick: tick,
+                pitch: 60 + bank as u8,
+                duration_ticks: 480,
+                velocity: 90,
+                channel: None,
+            })
+            .collect(),
+        control_events: controls,
+    }
+}
+#[test]
+fn comped_take_splices_explicit_selected_and_pending_bank_state() {
+    let mut p = Project::demo_4bar();
+    let t = p.tracks[0].id;
+    p.track_mut(t).unwrap().clips.clear();
+    let c = p
+        .add_clip(t, "Two explicit performances", 0, 15_360)
+        .unwrap();
+    let a = explicit_bank_take(&mut p, 0, 1);
+    let b = explicit_bank_take(&mut p, 1, 0);
+    let clip = p.clip_mut(t, c).unwrap();
+    clip.notes = a.notes.clone();
+    clip.control_events = a.control_events.clone();
+    clip.takes = vec![a, b];
+    assert!(p.comp_midi_take_range(t, c, 1, 3_840, 11_520));
+    let row = p.track(t).unwrap();
+    assert_eq!(row.clips.len(), 3);
+    let prefix = |clip: &Clip| {
+        clip.control_events
+            .iter()
+            .filter(|v| v.tick == 0)
+            .map(|v| (v.kind, v.value))
+            .collect::<Vec<_>>()
+    };
+    let expected = |selected, pending| {
+        vec![
+            (MidiControlKind::ControlChange(0), selected),
+            (MidiControlKind::ControlChange(32), 0),
+            (MidiControlKind::ProgramChange, 0),
+            (MidiControlKind::ControlChange(0), pending),
+        ]
+    };
+    assert_eq!(prefix(&row.clips[1]), expected(1, 0));
+    assert_eq!(prefix(&row.clips[2]), expected(0, 1));
+    assert!(
+        row.clips[2]
+            .control_events
+            .iter()
+            .any(|v| v.tick == 100 && v.kind == MidiControlKind::ProgramChange)
+    );
+    let middle = row.clips[1].id;
+    assert!(p.set_midi_clip_take(t, middle, 0));
+    assert_eq!(prefix(p.clip(t, middle).unwrap()), expected(0, 1));
+    assert!(p.set_midi_clip_take(t, middle, 1));
+    assert_eq!(prefix(p.clip(t, middle).unwrap()), expected(1, 0));
+    let reloaded = Project::from_json(&p.to_json_pretty().unwrap()).unwrap();
+    assert_eq!(prefix(reloaded.clip(t, middle).unwrap()), expected(1, 0));
+}
+
+#[test]
+fn comped_take_only_pending_bank_change_does_not_retrigger_same_program() {
+    let mut p = Project::demo_4bar();
+    let t = p.tracks[0].id;
+    p.track_mut(t).unwrap().clips.clear();
+    let c = p.add_clip(t, "Pending setup", 0, 15_360).unwrap();
+    let a = explicit_bank_take(&mut p, 0, 1);
+    let b = explicit_bank_take(&mut p, 0, 0);
+    let clip = p.clip_mut(t, c).unwrap();
+    clip.notes = a.notes.clone();
+    clip.control_events = a.control_events.clone();
+    clip.takes = vec![a, b];
+    assert!(p.comp_midi_take_range(t, c, 1, 3_840, 11_520));
+    let row = p.track(t).unwrap();
+    let edge = |c: &Clip| {
+        c.control_events
+            .iter()
+            .filter(|p| p.tick == 0)
+            .map(|p| (p.kind, p.value))
+            .collect::<Vec<_>>()
+    };
+    // Restore the pending bank without replaying a program whose selected
+    // patch is identical in both takes. Both selectors are explicit.
+    assert_eq!(
+        edge(&row.clips[1]),
+        vec![
+            (MidiControlKind::ControlChange(0), 0),
+            (MidiControlKind::ControlChange(32), 0)
+        ]
+    );
+    assert_eq!(
+        edge(&row.clips[2]),
+        vec![
+            (MidiControlKind::ControlChange(0), 1),
+            (MidiControlKind::ControlChange(32), 0)
+        ]
+    );
+}
+
+#[test]
+fn comped_take_does_not_guess_unobserved_or_competing_bank_state() {
+    for competing in [0, 1, 2] {
+        let mut p = Project::demo_4bar();
+        let t = p.tracks[0].id;
+        p.track_mut(t).unwrap().clips.clear();
+        let c = p.add_clip(t, "Known and unknown", 0, 15_360).unwrap();
+        let a = explicit_bank_take(&mut p, 0, 1);
+        let mut b = explicit_bank_take(&mut p, 1, 0);
+        if competing == 1 {
+            let other = p.add_clip(t, "Shared receiver", 1_920, 1_920).unwrap();
+            let id = p.allocate_id();
+            p.clip_mut(t, other)
+                .unwrap()
+                .control_events
+                .push(MidiControlPoint {
+                    id,
+                    tick: 0,
+                    kind: MidiControlKind::ProgramChange,
+                    value: 3,
+                    channel: None,
+                });
+        } else if competing == 2 {
+            let other = p
+                .add_clip(t, "Shared sounding phrase", 5_000, 1_920)
+                .unwrap();
+            p.add_note_with_channel(t, other, 65, 80, 60, 480, None)
+                .unwrap();
+        } else {
+            // One take never established the LSB at all. Its initial
+            // bank cannot be reconstructed safely merely from the other.
+            b.control_events
+                .retain(|v| v.kind != MidiControlKind::ControlChange(32));
+        }
+        let clip = p.clip_mut(t, c).unwrap();
+        clip.notes = a.notes.clone();
+        clip.control_events = a.control_events.clone();
+        clip.takes = vec![a, b];
+        assert!(p.comp_midi_take_range(t, c, 1, 3_840, 11_520));
+        let mid = p
+            .track(t)
+            .unwrap()
+            .clips
+            .iter()
+            .find(|c| c.start_tick == 3_840)
+            .unwrap();
+        assert!(
+            !mid.control_events
+                .iter()
+                .any(|p| p.tick == 0 && p.kind.is_bank_program())
+        );
+    }
+}
