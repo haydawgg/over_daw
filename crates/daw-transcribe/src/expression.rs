@@ -106,14 +106,18 @@ fn guitar(notes: &mut [TranscribedNote], x: &[f32], rate: f64) {
     }
 }
 
-#[cfg(feature = "onnx")]
+pub(crate) const CREPE_MODEL_FILE: &str = "crepe_onnx_tiny.onnx";
+pub(crate) const CREPE_MODEL_SHA256: &str =
+    "91fc2a0fd10f965dbf7775995daf50e99273caedd7efd00001f23be649da1bc3";
+
+#[cfg(feature = "neural")]
 fn crepe(audio: &AudioBuffer, cancel: &AtomicBool) -> Result<Vec<Option<f32>>> {
     use super::{msg, stems};
     let path = stems::ensure_model(
-        "crepe_onnx_tiny.onnx",
+        CREPE_MODEL_FILE,
         "https://huggingface.co/UAI-Software/crepe-onnx/resolve/a2ccd23b44e63c48c645c4039c95210dd1dea4d6/crepe_onnx_tiny.onnx",
         None,
-        Some("91fc2a0fd10f965dbf7775995daf50e99273caedd7efd00001f23be649da1bc3"),
+        Some(CREPE_MODEL_SHA256),
         cancel,
         &|_| {},
     )?;
@@ -232,7 +236,7 @@ pub(super) fn refine(
     if kind == StemKind::Guitar {
         guitar(&mut out.notes, x, audio.sample_rate as f64);
     }
-    #[cfg(feature = "onnx")]
+    #[cfg(feature = "neural")]
     let (model, warning) = match crepe(audio, cancel) {
         Ok(track) => (Some(track), None),
         Err(e) => {
@@ -245,7 +249,7 @@ pub(super) fn refine(
             )
         }
     };
-    #[cfg(not(feature = "onnx"))]
+    #[cfg(not(feature = "neural"))]
     let (model, warning): (Option<Vec<Option<f32>>>, Option<String>) = (None, None);
     let mut events = vec![];
     let mut replaced = vec![];
@@ -398,7 +402,7 @@ mod tests {
         assert_eq!(controls[1].3, 42);
         assert_eq!(controls[2].3, notes[0].2 + notes[0].3);
     }
-    #[cfg(not(feature = "onnx"))]
+    #[cfg(not(feature = "neural"))]
     #[test]
     fn continuous_slide_resets_and_skips_chords() {
         let rate = 22050.;
