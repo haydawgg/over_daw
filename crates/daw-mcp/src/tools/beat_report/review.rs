@@ -29,12 +29,12 @@ pub(crate) fn score_cues(p: &Project, start: u64, end: u64) -> (Vec<Value>, bool
     starts[last_i] = starts[last_i].min(end);
     let g = Grid { first, starts };
     let tempo = p.tempo_map();
-    let solo = p.tracks.iter().any(|t| t.solo && !t.is_return());
+    let audience = score_audience(p, &g);
     let mut budget = EventBudget::default();
     let parts: Vec<_> = p
         .tracks
         .iter()
-        .filter(|t| !t.is_frozen() && report_track_audible(p, t, &g, solo))
+        .filter(|t| !t.is_frozen() && audience.contains(&t.id))
         .take(128)
         .flat_map(|t| collect(t, &g, &mut budget))
         .collect();

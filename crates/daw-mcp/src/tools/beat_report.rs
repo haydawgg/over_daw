@@ -486,42 +486,31 @@ fn limit_bars(f: &mut Value) {
     }
 }
 
-fn has_reachable_downstream_processing(p: &Project) -> bool {
-    if p.master_effects.iter().any(|c| !c.bypassed) {
-        return true;
+/// Build the project-wide evidence once per snapshot/window, not once per track.
+/// Preserve broad possible-route coverage when the bounded timeline is exhausted.
+fn score_audience(p: &Project, grid: &Grid) -> HashSet<u64> {
+    #[cfg(test)]
+    AUDIENCE_BUILDS.with(|n| n.set(n.get() + 1));
+    if let Some(ids) = super::context::score_route_ids(p, grid.begin(), grid.end()) {
+        return ids;
     }
-    let reachable = daw_engine::export::master_render_dependency_ids(p);
-    p.tracks.iter().any(|tr| {
-        (tr.is_group() || tr.is_return())
-            && reachable.contains(&tr.id)
-            && tr.clap_effects.iter().any(|c| !c.bypassed)
-    })
+    let solo = p.tracks.iter().any(|t| t.solo && !t.is_return());
+    p.tracks
+        .iter()
+        .filter(|t| {
+            !t.muted
+                && !t.is_vca()
+                && crate::tools::master_path_during(p, t, [grid.begin(), grid.end()])
+                && (!solo || t.is_return() || Track::solo_audible(t, &p.tracks))
+        })
+        .map(|t| t.id)
+        .collect()
 }
+#[cfg(test)]
+std::thread_local! { pub(super) static AUDIENCE_BUILDS: std::cell::Cell<usize> = const {std::cell::Cell::new(0)}; }
 
-fn report_track_audible(p: &Project, t: &Track, grid: &Grid, solo: bool) -> bool {
-    if !has_reachable_downstream_processing(p) {
-        let (routes, partial) = crate::tools::master_route_spans(p, grid.begin(), grid.end());
-        if !partial {
-            return routes.get(&t.id).is_some_and(|spans| !spans.is_empty())
-                && (!solo || Track::solo_audible(t, &p.tracks));
-        }
-    }
-    crate::tools::master_path_during(p, t, [grid.begin(), grid.end()])
-        && (!solo || Track::solo_audible(t, &p.tracks))
-}
-
-fn report_track_audible_with_routes(
-    p: &Project,
-    t: &Track,
-    grid: &Grid,
-    solo: bool,
-    routes: Option<&crate::tools::RouteSpans>,
-) -> bool {
-    let open = match routes {
-        Some(map) => map.get(&t.id).is_some_and(|spans| !spans.is_empty()),
-        None => crate::tools::master_path_during(p, t, [grid.begin(), grid.end()]),
-    };
-    open && (!solo || Track::solo_audible(t, &p.tracks))
+fn holds_bus_input(t: &Track) -> bool {
+    (t.is_group() || t.is_return()) && t.clap_effects.iter().any(|c| !c.bypassed)
 }
 
 // Apply display limits only after counting and comparing findings.
@@ -535,19 +524,13 @@ pub(super) fn full_report(p: &Project, a: &Map<String, Value>) -> Result<Value, 
     let mut budget = EventBudget::default();
     let mut parts = Vec::new();
     if grid.count() > 0 {
-        let solo = p.tracks.iter().any(|t| t.solo && !t.is_return());
-        let route_map = if !has_reachable_downstream_processing(p) {
-            let (map, partial) = crate::tools::master_route_spans(p, grid.begin(), grid.end());
-            (!partial).then_some(map)
-        } else {
-            None
-        };
+        let audience = score_audience(p, &grid);
         for t in &p.tracks {
             if t.muted {
                 skipped.push(json!({"track_id":t.id,"track":t.name,"reason":"muted"}));
                 continue;
             }
-            if !report_track_audible_with_routes(p, t, &grid, solo, route_map.as_ref()) {
+            if !audience.contains(&t.id) {
                 skipped.push(json!({"track_id":t.id,"track":t.name,"reason":"no audible Master route or solo masks track in this window"}));
                 continue;
             }
@@ -1200,15 +1183,21 @@ fn lint_missing_parts(r: &mut Report, parts: &[Part]) {
 }
 
 fn audible_routes_changed(before: &Project, after: &Project) -> bool {
+    // The score consumes possible paths, not the level of an already-open gain.
+    // Crossing zero, automation edits, or a bus gaining/losing its last active
+    // insert can change those paths; unrelated gain trims need no graph work.
     if before.tracks.len() == after.tracks.len()
-        && before.master_volume == after.master_volume
+        && before.master_effects.iter().any(|fx| !fx.bypassed)
+            == after.master_effects.iter().any(|fx| !fx.bypassed)
+        && (before.master_volume > 0.) == (after.master_volume > 0.)
         && before.master_volume_automation == after.master_volume_automation
         && before.tracks.iter().zip(&after.tracks).all(|(a, b)| {
             a.id == b.id
                 && a.solo == b.solo
+                && holds_bus_input(a) == holds_bus_input(b)
                 && a.routing() == b.routing()
                 && a.vca == b.vca
-                && a.volume == b.volume
+                && (a.volume > 0.) == (b.volume > 0.)
                 && a.volume_automation == b.volume_automation
                 && a.send_automation == b.send_automation
         })
@@ -1217,13 +1206,9 @@ fn audible_routes_changed(before: &Project, after: &Project) -> bool {
     }
     let mask = |p: &Project| {
         let Ok((grid, _)) = window(p, &Map::new()) else {
-            return Vec::new();
+            return HashSet::new();
         };
-        let solo = p.tracks.iter().any(|t| t.solo && !t.is_return());
-        p.tracks
-            .iter()
-            .map(|t| report_track_audible(p, t, &grid, solo))
-            .collect::<Vec<_>>()
+        score_audience(p, &grid)
     };
     mask(before) != mask(after)
 }
@@ -1396,11 +1381,11 @@ pub(super) fn drum_onsets(p: &Project) -> DrumOnsets {
     ));
     let mut budget = EventBudget::default();
     let mut hits = Vec::new();
-    let solo = p.tracks.iter().any(|t| t.solo && !t.is_return());
+    let audience = score_audience(p, &grid);
     for t in p
         .tracks
         .iter()
-        .filter(|t| !t.is_frozen() && report_track_audible(p, t, &grid, solo))
+        .filter(|t| !t.is_frozen() && audience.contains(&t.id))
     {
         for part in collect(t, &grid, &mut budget) {
             if part.role != Role::Drums {
@@ -1448,11 +1433,11 @@ pub(super) fn song_shape(p: &Project) -> Vec<PartShape> {
     };
     let mut budget = EventBudget::default();
     let mut shapes = Vec::new();
-    let solo = p.tracks.iter().any(|t| t.solo && !t.is_return());
+    let audience = score_audience(p, &grid);
     for t in p
         .tracks
         .iter()
-        .filter(|t| !t.is_frozen() && report_track_audible(p, t, &grid, solo))
+        .filter(|t| !t.is_frozen() && audience.contains(&t.id))
     {
         for part in collect(t, &grid, &mut budget) {
             if part.bars.iter().all(|&b| b == 0) {

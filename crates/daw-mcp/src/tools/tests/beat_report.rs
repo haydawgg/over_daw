@@ -1270,3 +1270,153 @@ fn bounced_lints_respect_solo_groups_and_wet_only_routes() {
     );
     assert!(has_bass_warning(&bounce(&h.project)));
 }
+
+fn crossed_gain_song() -> (TestHost, u64, u64, u64) {
+    let mut h = empty();
+    let bus = h
+        .project
+        .add_group_track("Returns after the attack")
+        .unwrap();
+    let source = h.project.add_track("Shutter bass").unwrap();
+    let spare = h.project.add_group_track("Parked bus").unwrap();
+    h.project.track_mut(spare).unwrap().muted = true;
+    assert!(h.project.set_output_bus(source, Some(bus)));
+    let c = h.project.add_clip(source, "Low answer", 0, 3840).unwrap();
+    h.project.add_note(source, c, 18, 90, 0, 360).unwrap();
+    let lane = |pts: &[(u64, f32)]| daw_core::AutomationLane {
+        enabled: true,
+        points: pts
+            .iter()
+            .map(|&(tick, value)| daw_core::AutomationPoint {
+                tick,
+                value,
+                curve: 0.,
+            })
+            .collect(),
+    };
+    h.project.track_mut(source).unwrap().volume_automation = lane(&[(0, 1.), (479, 1.), (480, 0.)]);
+    h.project.track_mut(bus).unwrap().volume_automation = lane(&[(0, 0.), (609, 0.), (610, 1.)]);
+    (h, bus, source, spare)
+}
+
+#[test]
+fn first_downstream_effect_checks_the_same_new_warnings_as_the_full_report() {
+    for master in [false, true] {
+        let (mut h, bus, source, _) = crossed_gain_song();
+        if master {
+            assert!(h.project.set_output_bus(source, None));
+            h.project.master_volume_automation =
+                h.project.track(bus).unwrap().volume_automation.clone();
+        }
+        let before = h.project.clone();
+        let target = if master { json!("Master") } else { json!(bus) };
+        let before_report = run(&mut h, "beat_report", json!({}));
+        assert!(!codes(&before_report, "warn").contains("inaudible_low_notes"));
+        let p = run(
+            &mut h,
+            "batch",
+            json!({"actions":[{"tool":"mount_plugin","args":{"track":target,"plugin":"delay","slot":"effect"}}],"dry_run":true,"block_new_codes":["inaudible_low_notes"]}),
+        );
+        assert_eq!(h.project, before);
+        assert_eq!(
+            p["musical_review_policy"]["requires_override"],
+            json!(["inaudible_low_notes"]),
+            "{p}"
+        );
+        let id = json!({"preview_id":p["preview_id"]});
+        assert!(call_tool(&mut h, "apply_preview", &id).is_err());
+        assert_eq!(h.project, before);
+        run(
+            &mut h,
+            "apply_preview",
+            json!({"preview_id":p["preview_id"],"override_codes":["inaudible_low_notes"]}),
+        );
+        let after_report = run(&mut h, "beat_report", json!({}));
+        assert!(
+            after_report["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["code"] == "inaudible_low_notes" && f["track_id"] == source)
+        );
+        let reversed = crate::tools::beat_report::preview_check(&h.project, &before).unwrap();
+        assert!(
+            reversed["resolved_codes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "inaudible_low_notes")
+        );
+    }
+}
+
+#[test]
+fn bypassed_unreachable_and_source_only_effects_leave_dry_beat_evidence_unchanged() {
+    for case in 0..6 {
+        let (mut h, bus, source, spare) = crossed_gain_song();
+        let (t, bypass) = match case {
+            0 => (json!("Master"), true),
+            1 => (json!(bus), true),
+            2 => (json!(spare), false),
+            3 => (json!(source), false),
+            4 => (json!("Master"), false),
+            _ => {
+                let other = h.project.add_return_track("Unrelated wet branch").unwrap();
+                (json!(other), false)
+            }
+        };
+        let before = h.project.clone();
+        let base = run(&mut h, "beat_report", json!({}));
+        run(
+            &mut h,
+            "mount_plugin",
+            json!({"track":t,"slot":"effect","plugin":"delay","bypassed":bypass}),
+        );
+        let after = run(&mut h, "beat_report", json!({}));
+        assert_eq!(base, after, "case {case}");
+        assert!(
+            crate::tools::beat_report::preview_check(&before, &h.project).is_none(),
+            "case {case}"
+        );
+    }
+}
+
+#[test]
+fn an_earlier_open_effect_output_cannot_recover_a_later_closed_input() {
+    let (mut h, bus, source, _) = crossed_gain_song();
+    let a = h.project.track(source).unwrap().volume_automation.clone();
+    let b = h.project.track(bus).unwrap().volume_automation.clone();
+    h.project.track_mut(source).unwrap().volume_automation = b;
+    h.project.track_mut(bus).unwrap().volume_automation = a;
+    let before = h.project.clone();
+    run(
+        &mut h,
+        "mount_plugin",
+        json!({"track":bus,"slot":"effect","plugin":"delay"}),
+    );
+    assert!(!codes(&run(&mut h, "beat_report", json!({})), "warn").contains("inaudible_low_notes"));
+    assert!(crate::tools::beat_report::preview_check(&before, &h.project).is_none());
+}
+
+#[test]
+fn a_hundred_track_gain_edit_only_builds_audiences_when_a_gate_changes() {
+    let mut h = empty();
+    for k in 0..100 {
+        let id = h.project.add_track(&format!("Voice {k}")).unwrap();
+        let clip = h.project.add_clip(id, "Attack", 0, 3840).unwrap();
+        h.project
+            .add_note(id, clip, 48 + (k % 25) as u8, 75, 120, 480)
+            .unwrap();
+    }
+    let before = h.project.clone();
+    let first = before.tracks[0].id;
+    h.project.track_mut(first).unwrap().volume = 0.62;
+    super::super::beat_report::AUDIENCE_BUILDS.with(|n| n.set(0));
+    assert!(super::super::beat_report::preview_check(&before, &h.project).is_none());
+    super::super::beat_report::AUDIENCE_BUILDS.with(|n| assert_eq!(n.get(), 0));
+    h.project.track_mut(first).unwrap().volume = 0.;
+    assert!(super::super::beat_report::music_changed(
+        &before, &h.project
+    ));
+    super::super::beat_report::AUDIENCE_BUILDS.with(|n| assert_eq!(n.get(), 2));
+}
