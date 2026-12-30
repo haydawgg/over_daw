@@ -15,30 +15,24 @@ pub(crate) fn data_dir() -> Option<PathBuf> {
     daw_save::data_dir()
 }
 
-/// One folder per test process. Nothing runs after the last test to remove it,
-/// so each run clears out folders that earlier runs left over a day ago.
+/// One uniquely owned folder per test process. Do not scour the global
+/// temporary directory by name or age: another run or an unrelated program
+/// may own a matching folder. The process-static directory is left to the
+/// test runner or OS temp-directory policy rather than deleting foreign paths.
+#[cfg(test)]
+fn new_test_data_dir(parent: &Path) -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .prefix("overdaw-ui-tests-")
+        .tempdir_in(parent)
+        .expect("test data folder")
+}
+
 #[cfg(test)]
 fn test_data_dir() -> PathBuf {
-    const PREFIX: &str = "overdaw-ui-tests-";
-    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| {
-        let temp = std::env::temp_dir();
-        for entry in std::fs::read_dir(&temp).into_iter().flatten().flatten() {
-            let old = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age.as_secs() > 24 * 60 * 60));
-            if old && entry.file_name().to_string_lossy().starts_with(PREFIX) {
-                let _ = std::fs::remove_dir_all(entry.path());
-            }
-        }
-        tempfile::Builder::new()
-            .prefix(PREFIX)
-            .tempdir_in(temp)
-            .expect("test data folder")
-            .keep()
-    })
-    .clone()
+    static DIR: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| new_test_data_dir(&std::env::temp_dir()))
+        .path()
+        .to_path_buf()
 }
 
 /// Most recent projects kept in File > Open Recent.
@@ -305,6 +299,36 @@ impl AppSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_data_allocation_never_removes_a_foreign_prefixed_directory() {
+        let parent = tempfile::tempdir().unwrap();
+        let foreign = parent.path().join("overdaw-ui-tests-foreign-active");
+        std::fs::create_dir(&foreign).unwrap();
+        let marker = foreign.join("unrelated-project.json");
+        std::fs::write(&marker, b"keep this external sentinel").unwrap();
+        #[cfg(unix)]
+        {
+            let old = std::time::SystemTime::now() - std::time::Duration::from_secs(172_800);
+            std::fs::File::open(&foreign)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(old))
+                .unwrap();
+        }
+        let own = new_test_data_dir(parent.path());
+        let own_path = own.path().to_owned();
+        assert_ne!(own_path, foreign);
+        assert_eq!(
+            std::fs::read(&marker).unwrap(),
+            b"keep this external sentinel"
+        );
+        drop(own);
+        assert!(!own_path.exists());
+        assert_eq!(
+            std::fs::read(&marker).unwrap(),
+            b"keep this external sentinel"
+        );
+    }
 
     #[test]
     fn tests_never_use_the_real_data_folder() {

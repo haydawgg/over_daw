@@ -865,8 +865,19 @@ fn forward_to_live_gui(
     match post_mcp_http_staged(info.port, &info.token, raw_json.as_bytes()) {
         Ok((status, body)) if (200..300).contains(&status) => {
             match serde_json::from_slice::<JsonRpcResponse>(&body) {
-                Ok(resp) => resp,
-                Err(err) => tool_or_rpc_error(
+                Ok(resp)
+                    if resp.jsonrpc == "2.0"
+                        && resp.id == id
+                        && (resp.result.is_some() ^ resp.error.is_some()) =>
+                {
+                    resp
+                }
+                Ok(_) => bridge_outcome_unknown(
+                    id,
+                    method,
+                    "Invalid or mismatched JSON-RPC reply from OverDAW",
+                ),
+                Err(err) => bridge_outcome_unknown(
                     id,
                     method,
                     format!("Invalid JSON response from OverDAW ({status}): {err}"),
@@ -889,16 +900,74 @@ fn forward_to_live_gui(
                 *target = StdioTarget::Unbound;
             }
             let err = failure.error;
-            tool_or_rpc_error(
-                id,
-                method,
-                format!(
-                    "Could not connect to running OverDAW live MCP on port {} ({err}). \
-                     Check that OverDAW is open and Co-Producer is enabled.",
-                    info.port
-                ),
-            )
+            if failure.connected {
+                // The request may have reached the desktop and committed.
+                // Do not retry it or clear the original window's identity.
+                bridge_outcome_unknown(
+                    id,
+                    method,
+                    format!(
+                        "The connection to OverDAW on port {} did not deliver a complete reply ({err})",
+                        info.port
+                    ),
+                )
+            } else {
+                bridge_transport_error(
+                    id,
+                    method,
+                    "request_not_sent",
+                    true,
+                    -32001,
+                    format!(
+                        "Could not connect to running OverDAW live MCP on port {} ({err}). \
+                     This request attempt was not sent. Check that OverDAW is open and Co-Producer is enabled. \
+                     This does not establish whether an earlier attempt executed.",
+                        info.port
+                    ),
+                )
+            }
         }
+    }
+}
+
+/// The socket was connected, but we have no trustworthy completion receipt.
+fn bridge_outcome_unknown(id: Value, method: &str, detail: impl Into<String>) -> JsonRpcResponse {
+    bridge_transport_error(
+        id,
+        method,
+        "outcome_unknown",
+        false,
+        -32003,
+        format!(
+            "Outcome unknown: {}. The request may already have executed or may still be in progress. \
+             Do not retry the edit, apply, undo or render blindly. Inspect the same project's current state \
+             (get_overdaw_context, get_session_overview; get_last_bounce for a bounce) and reconcile the outcome before deciding whether to retry.",
+            detail.into()
+        ),
+    )
+}
+
+fn bridge_transport_error(
+    id: Value,
+    method: &str,
+    code: &str,
+    retry_safe: bool,
+    rpc_code: i64,
+    message: String,
+) -> JsonRpcResponse {
+    if method == "tools/call" {
+        JsonRpcResponse::ok(
+            id,
+            json!({
+                "content": [{"type":"text","text":message}],
+                "isError": true,
+                "structuredContent": {
+                    "code": code, "message": message, "retry_safe": retry_safe,
+                }
+            }),
+        )
+    } else {
+        JsonRpcResponse::err(id, rpc_code, message)
     }
 }
 
@@ -1430,6 +1499,168 @@ mod tests {
         );
         assert!(ok.error.is_none());
         assert!(ok.result.is_some());
+    }
+
+    #[test]
+    fn a_committed_edit_with_a_lost_or_invalid_reply_is_unknown_and_not_replayed() {
+        for fault in [
+            "truncated",
+            "invalid_json",
+            "wrong_id",
+            "wrong_version",
+            "missing_payload",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let path = dir.path().join("live-mcp.json");
+            write_discovery_file(
+                &path,
+                &DiscoveryInfo {
+                    pid: std::process::id(),
+                    port: listener.local_addr().unwrap().port(),
+                    token: "reply-test".to_owned(),
+                    started_epoch_secs: 0,
+                },
+            )
+            .unwrap();
+            let server = thread::spawn(move || {
+                let mut host = TestHost::default();
+                let track_count = host.project.tracks.len();
+                for expected in ["create_track", "get_session_overview"] {
+                    let deadline = Instant::now() + HTTP_IO_TIMEOUT;
+                    let mut stream = loop {
+                        match listener.accept() {
+                            Ok((stream, _)) => break stream,
+                            Err(error)
+                                if error.kind() == io::ErrorKind::WouldBlock
+                                    && Instant::now() < deadline =>
+                            {
+                                thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(error) => panic!("missing expected {expected} request: {error}"),
+                        }
+                    };
+                    stream.set_nonblocking(false).unwrap();
+                    stream.set_read_timeout(Some(HTTP_IO_TIMEOUT)).unwrap();
+                    stream.set_write_timeout(Some(HTTP_IO_TIMEOUT)).unwrap();
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let req = read_http_request(&mut reader).unwrap().unwrap();
+                    let rpc = crate::protocol::parse_request(&req.body).unwrap();
+                    assert_eq!(
+                        rpc.params["name"], expected,
+                        "the bridge must not silently replay the edit"
+                    );
+                    let mut response = handle_request(&mut host, rpc).unwrap();
+                    assert_eq!(response.result.as_ref().unwrap()["isError"], false);
+                    if expected == "create_track" {
+                        assert_eq!(host.project.tracks.len(), track_count + 1);
+                        // Only the HTTP completion reply is corrupted: the real
+                        // MCP action already committed to the host's project.
+                        match fault {
+                            "truncated" => {
+                                let bytes = serde_json::to_vec(&response).unwrap();
+                                let header = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                    bytes.len()
+                                );
+                                stream.write_all(header.as_bytes()).unwrap();
+                                stream.write_all(&bytes[..12]).unwrap();
+                                stream.flush().unwrap();
+                                continue;
+                            }
+                            "invalid_json" => {
+                                write_http_response(
+                                    &mut stream,
+                                    200,
+                                    "OK",
+                                    "application/json",
+                                    b"{invalid",
+                                )
+                                .unwrap();
+                                continue;
+                            }
+                            "wrong_id" => response.id = json!(812),
+                            "wrong_version" => response.jsonrpc = "1.0".into(),
+                            "missing_payload" => response.result = None,
+                            _ => unreachable!(),
+                        }
+                    }
+                    let body = serde_json::to_vec(&response).unwrap();
+                    write_http_response(&mut stream, 200, "OK", "application/json", &body).unwrap();
+                }
+                assert_eq!(host.project.tracks.len(), track_count + 1);
+                assert_eq!(
+                    host.project
+                        .tracks
+                        .iter()
+                        .filter(|t| t.name == "New track")
+                        .count(),
+                    1
+                );
+                assert_eq!(host.edits.history().undo_len(), 1);
+            });
+            let overview = r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"get_session_overview","arguments":{}}}"#;
+            let input = format!("{CREATE_TRACK}\n{overview}\n");
+            let mut out = Vec::new();
+            serve_stdio(Some(&path), input.as_bytes(), &mut out).unwrap();
+            server.join().unwrap();
+            let rows: Vec<Value> = serde_json::Deserializer::from_slice(&out)
+                .into_iter()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0]["id"], 2, "{fault}");
+            let err = &rows[0]["result"];
+            assert_eq!(err["isError"], true, "{fault}");
+            assert_eq!(
+                err["structuredContent"]["code"], "outcome_unknown",
+                "{fault}: {err}"
+            );
+            assert_eq!(err["structuredContent"]["retry_safe"], false);
+            let text = err["content"][0]["text"].as_str().unwrap();
+            assert!(
+                text.contains("Do not retry") && text.contains("Inspect the same project"),
+                "{text}"
+            );
+            assert_eq!(rows[1]["id"], 3);
+            assert_eq!(rows[1]["result"]["isError"], false);
+        }
+    }
+
+    #[test]
+    fn bridge_connect_failure_says_this_attempt_was_not_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live-mcp.json");
+        write_discovery_file(
+            &path,
+            &DiscoveryInfo {
+                pid: std::process::id(),
+                port: dead_loopback_port(),
+                token: "dead".into(),
+                started_epoch_secs: 0,
+            },
+        )
+        .unwrap();
+        let mut target = StdioTarget::Unbound;
+        let error = forward_to_live_gui(
+            &mut target,
+            Some(&path),
+            CREATE_TRACK,
+            serde_json::from_str(CREATE_TRACK).unwrap(),
+        )
+        .result
+        .unwrap();
+        assert!(matches!(target, StdioTarget::Unbound));
+        assert_eq!(error["isError"], true);
+        assert_eq!(error["structuredContent"]["code"], "request_not_sent");
+        assert_eq!(error["structuredContent"]["retry_safe"], true);
+        assert!(
+            error["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("This request attempt was not sent")
+        );
     }
 
     // Use the production HTTP handler with a short deadline to exercise queue races.

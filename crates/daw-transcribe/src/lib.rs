@@ -12,6 +12,7 @@ pub mod musical;
 pub mod neural;
 pub mod profile;
 pub mod review;
+pub mod sample_facts;
 pub mod soundfont;
 pub mod stems;
 #[cfg(feature = "onnx")]

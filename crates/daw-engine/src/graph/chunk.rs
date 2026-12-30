@@ -1016,6 +1016,14 @@ impl TrackMixer {
     /// `publish_scope_chunk` emits the accumulated chunk once, from
     /// `render_interleaved_with`.
     pub(super) fn append_scope(&mut self, frames: usize) {
+        if self.telemetry.field_bands_wanted() {
+            let tracks = self.channels.iter().enumerate();
+            for (index, slot) in tracks.filter(|(_, slot)| slot.in_use && !slot.is_vca) {
+                let (left, right) = (&slot.out_l[..frames], &slot.out_r[..frames]);
+                self.field_bands
+                    .measure(index, slot.track_id, left, right, &self.telemetry);
+            }
+        }
         let selected = self.telemetry.get_selected_track_id();
         let offset = self.scope_offset;
         let copy = frames.min(SCOPE_SAMPLES.saturating_sub(offset));

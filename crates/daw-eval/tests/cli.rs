@@ -245,6 +245,44 @@ fn serve_keeps_a_song_that_is_already_there() {
     }
 }
 
+/// Opening a variant must never overwrite its source with a transcript or summary.
+#[test]
+fn serve_protects_start_project_from_log_and_summary_paths() {
+    for flag in ["--log", "--session"] {
+        for hard_link in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let source = dir.path().join("Original.overdaw.json");
+            let copy = dir.path().join("Variation.overdaw.json");
+            daw_core::Project::demo_4bar()
+                .save_to_file(&source)
+                .unwrap();
+            let expected = std::fs::read(&source).unwrap();
+            let output = if hard_link {
+                let alias = dir.path().join("same-file.json");
+                std::fs::hard_link(&source, &alias).unwrap();
+                alias
+            } else {
+                source.clone()
+            };
+            let (ok, _, error) = eval(&[
+                "serve",
+                "--start",
+                source.to_str().unwrap(),
+                "--project",
+                copy.to_str().unwrap(),
+                flag,
+                output.to_str().unwrap(),
+            ]);
+            assert!(
+                !ok && error.contains(flag) && error.contains("--start"),
+                "{flag}: {error}"
+            );
+            assert_eq!(std::fs::read(&source).unwrap(), expected);
+            assert!(!copy.exists(), "fail before publishing the variant");
+        }
+    }
+}
+
 #[test]
 fn serve_reports_cannot_replace_the_starting_song_when_forking() {
     let dir = tempfile::tempdir().unwrap();

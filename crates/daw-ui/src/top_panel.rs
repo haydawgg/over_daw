@@ -827,8 +827,15 @@ impl DawApp {
                     edits.discrete = true;
                 }
                 if previous_tempo.base_bpm() != self.project.transport.bpm {
-                    self.project.retime_audio_for_tempo(&previous_tempo);
-                    self.edits.queue_sync(edit::Sync::TEMPO | edit::Sync::AUDIO);
+                    let requested = std::mem::replace(
+                        &mut self.project.transport.bpm,
+                        previous_tempo.base_bpm(),
+                    );
+                    match self.project.set_tempo_map(requested, self.project.tempo_points.clone()) {
+                        Ok(true) => self.edits.queue_sync(edit::Sync::TEMPO | edit::Sync::AUDIO),
+                        Ok(false) => {}
+                        Err(reason) => self.set_status(reason, true, ui_time),
+                    }
                 }
                 if transport_out.open_audio_settings {
                     self.layout.show_audio_settings = true;

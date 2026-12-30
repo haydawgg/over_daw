@@ -289,6 +289,22 @@ impl LoadedClapPlugin {
         self.tail_frames
     }
 
+    /// End-of-range fallback when no in-process audio node performed the render.
+    /// A Linux isolated CLAP has authoritative automated state only in its child.
+    pub(crate) fn processed_controller_tail(&mut self) -> Result<u32, ClapHostError> {
+        if let MainInstance::Child(child) = &self.instance
+            && !is_lv2_plugin_id(&self.plugin_id)
+            && !is_vst3_plugin_id(&self.plugin_id)
+            && let Some(frames) = child
+                .state()
+                .offline_tail(std::time::Duration::from_secs(2))
+                .map_err(ClapHostError::ProcessingFailed)?
+        {
+            return Ok(frames.min(CLAP_INFINITE_TAIL));
+        }
+        Ok(self.tail_frames())
+    }
+
     /// Whether this out-of-process plug-in announced a timing change
     /// (latency, or a restart request) that only a reload applies. The
     /// caller captures its state and remounts the slot.

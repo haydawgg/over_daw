@@ -7292,6 +7292,77 @@ fn left_trim_extension_restores_the_original_sliced_fade() {
 }
 
 #[test]
+fn right_edge_resize_restores_sliced_outward_fade_without_moving_ordinary_fades() {
+    for looped in [false, true] {
+        let mut project = Project::demo_4bar();
+        project.transport.bpm = 120.0;
+        let track = project.tracks[0].id;
+        let clip = project
+            .add_audio_clip(track, "Drone", "drone.wav", 1920, 7680)
+            .unwrap();
+        let c = project.audio_clip_mut(track, clip).unwrap();
+        c.fade_in_ticks = 480;
+        c.fade_out_ticks = if looped { 5760 } else { 3840 };
+        c.looped = looped;
+        if looped {
+            c.loop_length_ticks = Some(1920);
+            c.source_window_secs = Some(1.0);
+        }
+        let original = c.clone();
+
+        // A normal fade remains attached to the new right edge.
+        let mut ordinary = project.clone();
+        assert!(ordinary.resize_audio_clip(track, clip, 6720));
+        let ordinary = ordinary.audio_clip(track, clip).unwrap();
+        assert_eq!(ordinary.fade_out_ticks, original.fade_out_ticks);
+        assert_eq!(ordinary.fade_out_offset_ticks, 0);
+        assert!(!ordinary.fade_out_sliced);
+
+        let pieces = project.split_audio_clip(track, clip, 7680).unwrap();
+        assert_eq!(pieces.len(), 2);
+        let left = project.audio_clip(track, clip).unwrap();
+        assert_eq!(left.fade_out_offset_ticks, 1920);
+        assert!(left.fade_out_sliced);
+        assert!(project.delete_audio_clip(track, pieces[1]));
+
+        // A partial restoration consumes exactly the recovered fade offset.
+        assert!(project.resize_audio_clip(track, clip, 6720));
+        let left = project.audio_clip(track, clip).unwrap();
+        assert_eq!(left.fade_out_offset_ticks, 960);
+        assert_eq!(left.fade_out_ticks, original.fade_out_ticks);
+        assert!(left.fade_out_sliced);
+        // Trimming back within the existing slice is reversible too.
+        assert!(project.resize_audio_clip(track, clip, 5760));
+        assert_eq!(
+            project
+                .audio_clip(track, clip)
+                .unwrap()
+                .fade_out_offset_ticks,
+            1920
+        );
+
+        assert!(project.resize_audio_clip(track, clip, 7680));
+        let restored = project.audio_clip(track, clip).unwrap();
+        assert_eq!(restored.fade_out_ticks, original.fade_out_ticks);
+        assert_eq!(restored.fade_out_offset_ticks, 0);
+        assert!(!restored.fade_out_sliced);
+        assert_eq!(restored.fade_in_ticks, original.fade_in_ticks);
+        let loaded = Project::from_json(&project.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(
+            loaded
+                .audio_clip(track, clip)
+                .unwrap()
+                .fade_out_offset_ticks,
+            0
+        );
+        assert_eq!(
+            loaded.audio_clip(track, clip).unwrap().fade_out_ticks,
+            original.fade_out_ticks
+        );
+    }
+}
+
+#[test]
 fn retiming_sliced_fade_in_at_song_origin_preserves_its_preroll() {
     let mut p = Project::demo_4bar();
     p.transport.bpm = 120.0;
@@ -8417,4 +8488,133 @@ fn strum_preserves_final_repeat_attacks_and_expression_and_leaves_hidden_notes_a
     assert_eq!([tick(before), tick(after)], [215, 250]); // After 240 was and stays exclusive to full cycles.
     // The arithmetic on very wide spreads must not wrap even before comparison with the gate.
     assert_eq!(p.strum_notes(t, c, &[], i64::MIN), 0);
+}
+
+#[test]
+fn tempo_map_edits_preserve_linked_recording_identity_including_unmatched_clips() {
+    let mut p = Project::default();
+    p.tracks.clear();
+    p.transport.bpm = 120.0;
+    let a = p.add_track("Near").unwrap();
+    let b = p.add_track("Far").unwrap();
+    for t in [a, b] {
+        p.track_mut(t).unwrap().edit_group = 1;
+    }
+    let x = p.add_audio_clip(a, "Near", "near.wav", 1920, 5760).unwrap();
+    let y = p.add_audio_clip(b, "Far", "far.wav", 1920, 4320).unwrap();
+    p.audio_clip_mut(a, x).unwrap().source_window_secs = Some(3.0);
+    let c = p.audio_clip_mut(b, y).unwrap();
+    c.follow_tempo = true;
+    c.source_window_secs = Some(2.25);
+    assert!(p.linked_audio_members(a, x).is_none());
+    let initial = p.clone();
+    // This is exactly the prior desktop tempo operation: it creates a link
+    // although the source files represent two different performances.
+    let mut old_path = p.clone();
+    let prior = old_path.tempo_map();
+    old_path.transport.bpm = 90.0;
+    old_path.retime_audio_for_tempo(&prior);
+    assert_eq!(
+        old_path.linked_audio_members(a, x).unwrap(),
+        vec![(a, x), (b, y)]
+    );
+    assert!(p.set_tempo_map(90.0, vec![]).is_err());
+    assert_eq!(p, initial);
+    // A marker at the clip start is the second route to the same collision.
+    assert!(
+        p.set_tempo_map(
+            120.0,
+            vec![TempoPoint {
+                tick: 1920,
+                bpm: 90.0
+            }]
+        )
+        .is_err()
+    );
+    assert_eq!(p, initial);
+    assert_eq!(p.set_tempo_map(110.0, vec![]), Ok(true));
+    assert!(p.linked_audio_members(a, x).is_none());
+    assert_eq!(p.set_tempo_map(110.0, vec![]), Ok(false));
+    // Both microphones genuinely belong to the same take and use the same
+    // natural-speed time mapping. A legitimate tempo edit remains possible.
+    p = initial;
+    let c = p.audio_clip_mut(b, y).unwrap();
+    c.follow_tempo = false;
+    c.source_window_secs = Some(3.0);
+    c.length_ticks = 5760;
+    let expected = vec![(a, x), (b, y)];
+    assert_eq!(p.linked_audio_members(a, x).unwrap(), expected);
+    assert_eq!(
+        p.set_tempo_map(
+            120.0,
+            vec![TempoPoint {
+                tick: 1920,
+                bpm: 90.0
+            }]
+        ),
+        Ok(true)
+    );
+    assert_eq!(p.audio_clip(a, x).unwrap().length_ticks, 4320);
+    assert_eq!(p.audio_clip(b, y).unwrap().length_ticks, 4320);
+    assert_eq!(p.linked_audio_members(a, x).unwrap(), expected);
+    assert_eq!(p.set_tempo_map(120.0, vec![]), Ok(true));
+    assert_eq!(p.audio_clip(a, x).unwrap().length_ticks, 5760);
+    assert_eq!(p.linked_audio_members(a, x).unwrap(), expected);
+}
+
+#[test]
+fn recording_gap_projection_uses_direct_repitch_rate_for_partial_cycles() {
+    let mut p = Project::default();
+    p.transport.bpm = 120.0;
+    let t = p.tracks[0].id;
+    let id = p
+        .add_audio_clip(t, "Pitch shifted audio", "source.wav", 0, 7200)
+        .unwrap();
+    let clip = p.audio_clip_mut(t, id).unwrap();
+    clip.looped = true;
+    clip.loop_length_ticks = Some(2880);
+    clip.source_window_secs = Some(1.5);
+    clip.follow_tempo = true;
+    clip.stretch_mode = StretchMode::Repitch;
+    clip.pitch_semitones = -12;
+    clip.recording_gaps = vec![(0.3, 0.5), (1.0, 1.2)];
+    let tempo = p.tempo_map();
+    let clip = p.audio_clip(t, id).unwrap();
+    assert_eq!(
+        clip.gap_ticks(&tempo, 0, u64::MAX),
+        [(1152, 1920), (4032, 4800), (6912, 7200)]
+    );
+    assert!(!clip.recording_gap_projection_approximate(&tempo));
+    // A tempo step exactly between repeated cycles is still direct-rate.
+    let boundary = TempoMap::new(
+        120.,
+        &[TempoPoint {
+            tick: 2880,
+            bpm: 60.,
+        }],
+    );
+    assert!(!clip.recording_gap_projection_approximate(&boundary));
+    assert_eq!(
+        clip.gap_ticks(&boundary, 0, u64::MAX),
+        [(1152, 1920), (4032, 4800), (6912, 7200)]
+    );
+    let interior = TempoMap::new(
+        120.,
+        &[TempoPoint {
+            tick: 960,
+            bpm: 60.,
+        }],
+    );
+    assert!(clip.recording_gap_projection_approximate(&interior));
+    // Spectral and warped paths may use offline processing: do not present
+    // their source-coordinate projection as verified direct playback.
+    let mut probe = clip.clone();
+    probe.stretch_mode = StretchMode::Spectral;
+    assert!(probe.recording_gap_projection_approximate(&tempo));
+    probe.stretch_mode = StretchMode::Repitch;
+    probe.warp_markers = vec![WarpMarker {
+        source_secs: 0.4,
+        offset_ticks: 960,
+    }];
+    assert!(probe.recording_gap_projection_approximate(&tempo));
 }

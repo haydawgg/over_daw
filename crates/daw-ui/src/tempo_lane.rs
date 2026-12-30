@@ -1,6 +1,6 @@
 //! Arrangement controls for step tempo changes.
 
-use daw_core::{GridDivision, MAX_BPM, MIN_BPM, Project, TempoPoint, normalize_tempo_points};
+use daw_core::{GridDivision, MAX_BPM, MIN_BPM, Project, TempoPoint};
 use eframe::egui;
 
 use crate::theme::{palette, role};
@@ -76,6 +76,7 @@ impl TempoLane {
         response: &egui::Response,
         layout: LaneLayout,
         project: &mut Project,
+        status: &mut Option<String>,
     ) -> bool {
         let rect = response.rect;
         let plot = rect.shrink2(egui::vec2(0.0, 8.0));
@@ -223,7 +224,7 @@ impl TempoLane {
                 previous_tick: Some(drag.from.tick),
                 point: drag.point,
             };
-            changed |= apply_edit(project, edit, false);
+            changed |= apply_edit(project, edit, false, status);
         } else if !ui.input(|i| i.pointer.primary_down()) {
             self.drag = None;
         }
@@ -239,7 +240,7 @@ impl TempoLane {
                 ui.close();
             }
             if edit.previous_tick.is_some() && ui.button("Delete Tempo Change").clicked() {
-                changed |= apply_edit(project, edit, true);
+                changed |= apply_edit(project, edit, true, status);
                 ui.close();
             }
         });
@@ -273,7 +274,7 @@ impl TempoLane {
                         // Apply closes the modal even when the value was
                         // already correct (apply_edit reports no change).
                         applied = true;
-                        changed |= apply_edit(project, edit, false);
+                        changed |= apply_edit(project, edit, false, status);
                         ui.close();
                     }
                 });
@@ -283,23 +284,30 @@ impl TempoLane {
     }
 }
 
-fn apply_edit(project: &mut Project, edit: TempoEdit, delete: bool) -> bool {
+fn apply_edit(
+    project: &mut Project,
+    edit: TempoEdit,
+    delete: bool,
+    status: &mut Option<String>,
+) -> bool {
     if !delete
         && edit.previous_tick == Some(edit.point.tick)
         && project.tempo_points.contains(&edit.point)
     {
         return false;
     }
-    let before = project.tempo_map();
-    project
-        .tempo_points
-        .retain(|point| Some(point.tick) != edit.previous_tick);
+    let mut points = project.tempo_points.clone();
+    points.retain(|point| Some(point.tick) != edit.previous_tick);
     if !delete {
-        project.tempo_points.push(edit.point);
-        normalize_tempo_points(&mut project.tempo_points);
+        points.push(edit.point);
     }
-    project.retime_audio_for_tempo(&before);
-    true
+    match project.set_tempo_map(project.transport.bpm, points) {
+        Ok(changed) => changed,
+        Err(reason) => {
+            *status = Some(reason.to_owned());
+            false
+        }
+    }
 }
 
 pub(crate) fn ruler_marks(
@@ -398,7 +406,7 @@ mod tests {
                     end_tick: 20_000,
                     snap: GridDivision::Beat,
                 };
-                lane.draw(ui, &response, layout, &mut project);
+                lane.draw(ui, &response, layout, &mut project, &mut None);
             })
             .textures_delta
             .clear();
@@ -512,5 +520,58 @@ mod tests {
             !app.timeline.tempo_lane.editing(),
             "Escape must close the tempo window, not release notes behind it"
         );
+    }
+
+    #[test]
+    fn tempo_marker_cannot_create_or_break_a_linked_recording_scope() {
+        let mut project = Project::default();
+        project.tracks.clear();
+        project.transport.bpm = 120.0;
+        let near = project.add_track("Near").unwrap();
+        let far = project.add_track("Far").unwrap();
+        for t in [near, far] {
+            project.track_mut(t).unwrap().edit_group = 1;
+        }
+        let a = project
+            .add_audio_clip(near, "Near", "near.wav", 1920, 5760)
+            .unwrap();
+        let b = project
+            .add_audio_clip(far, "Far", "far.wav", 1920, 4320)
+            .unwrap();
+        project.audio_clip_mut(near, a).unwrap().source_window_secs = Some(3.0);
+        let c = project.audio_clip_mut(far, b).unwrap();
+        c.source_window_secs = Some(2.25);
+        c.follow_tempo = true;
+        let before = project.clone();
+        let mut status = None;
+        assert!(!apply_edit(
+            &mut project,
+            TempoEdit {
+                previous_tick: None,
+                point: TempoPoint {
+                    tick: 1920,
+                    bpm: 90.0
+                }
+            },
+            false,
+            &mut status
+        ));
+        assert!(status.as_deref().unwrap().contains("linked microphones"));
+        assert_eq!(project, before);
+        let mut status = None;
+        assert!(apply_edit(
+            &mut project,
+            TempoEdit {
+                previous_tick: None,
+                point: TempoPoint {
+                    tick: 1920,
+                    bpm: 100.0
+                }
+            },
+            false,
+            &mut status
+        ));
+        assert!(status.is_none());
+        assert!(project.linked_audio_members(near, a).is_none());
     }
 }

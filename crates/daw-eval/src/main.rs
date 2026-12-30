@@ -57,6 +57,8 @@ SERVE OPTIONS
   --samples DIR           Sample folder for search_samples (repeatable)
   --log FILE              One JSON line per tool call
   --session FILE          Session summary, rewritten after every call
+                          Keep both output files separate from each other,
+                          the project and the source song.
 ";
 
 /// Parsed `--name value` options, switches and positional arguments.
@@ -347,8 +349,8 @@ fn cmd_serve(argv: &[String]) -> Result<(), String> {
     let session_path = a.get("session").map(PathBuf::from);
     // A saved --start song is an input too: creating its variation must
     // never truncate the original as a tool log or replace it with stats.
-    let source = a
-        .get("start")
+    let start = a.get("start");
+    let source = start
         .filter(|s| !matches!(*s, "empty" | "demo"))
         .map(Path::new);
     for (flag, out) in [("--log", &log_path), ("--session", &session_path)] {
@@ -400,7 +402,7 @@ fn cmd_serve(argv: &[String]) -> Result<(), String> {
     // mistaken for the starting edit's baseline.
     let initial_write_guard = daw_save::save::lock_project_write(&canonical)
         .map_err(|e| format!("Cannot lock project for opening: {e}"))?;
-    let project = open_session(&canonical, a.get("start"))?;
+    let project = open_session(&canonical, start)?;
     // Bounces stay in the run folder beside the project, whatever path the
     // model asks for.
     let bounce_dir = match canonical.parent() {

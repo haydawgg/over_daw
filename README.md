@@ -462,6 +462,10 @@ and removes the bus together. Stop playback or recording before creating it.
   opens the Browser and **Ctrl+Shift+E** opens Export.
 - Window layouts are under **View → Layouts**. Automation write modes and
   MIDI Learn are under **Transport**.
+- The Browser shows each sample's tempo and key where it is sure of them,
+  read from the file name or the sound. With **Match tempo** on, loops play
+  and are added at the song's tempo, and start on the next bar while the
+  song plays.
 - The Browser starts with **Starter Sounds**, drum one-shots rendered by
   OverDAW's own drum synth and yours to use. Remove the folder like any other.
 

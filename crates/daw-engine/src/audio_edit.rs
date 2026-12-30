@@ -160,9 +160,16 @@ pub fn process_audio_window_repitch(
         return Err(AudioEditError::InvalidPitch);
     }
     let mut output = StereoOutput::zeroed(target_frames)?;
+    let available = source.frame_count();
     for frame in 0..target_frames {
         let position = source_start_frame as f64 + frame as f64 * step;
         let index = position.floor() as usize;
+        // Match direct clip playback: an exhausted recording is silent;
+        // do not extrapolate the final sample via a partially in-bounds
+        // sinc kernel after the physical source cursor has passed EOF.
+        if index >= available {
+            continue;
+        }
         let frac = (position - index as f64) as f32;
         let (left, right) = if step > 1.0 {
             sinc_at_stereo(source.left_slice(), source.right_slice(), position, step)

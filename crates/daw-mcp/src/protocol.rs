@@ -882,7 +882,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
     );
     add(
         "get_audio_clip_detail",
-        "Read a specific timeline audio clip's source window, placement, fades, looping, stretch, pitch and saved recording diagnostics without opening its audio file. Recording gap ticks are the first 64 projected half-open song ranges within the active clip; file-wide stream errors are not a per-range error count. Missing markers do not prove the audio is defect-free.",
+        "Read a specific timeline audio clip's source window, placement, fades, looping, stretch, pitch and saved recording diagnostics without opening its audio file. Recording gap ticks are the first 64 projected half-open song ranges within the active clip; recording_gap_ticks_approximate warns that offline stretch/warp uses a source-coordinate estimate; file-wide stream errors are not a per-range error count. Missing markers do not prove the audio is defect-free.",
         &["track_id", "clip_id"],
         json!({"track_id":{"type":"integer","minimum":1},"clip_id":{"type":"integer","minimum":1}}),
     );
@@ -989,7 +989,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
                 "edit_clips"
             },
             if audio {
-                "Edit an audio clip. Linked audio moves and mutes apply to all aligned group members; other linked edits require the timeline. Mute silences the clip without removing anything. Stretch preserves source duration on unlooped clips without warp pins. Resize/trim of warped clips preserves the retained source-to-tick curve; a resulting pin-free linear stretch follows tempo, and Undo restores removed pins. Move, duplicate, trim_start and split take timeline position."
+                "Edit an audio clip. Linked audio moves, mutes, splits, start trims and resizes apply atomically to all aligned group members. Linked edge edits return each track's piece IDs in affected; ambiguous or misaligned results are refused. Other linked edits require the timeline. Mute silences the clip without removing anything. Stretch preserves source duration on unlooped clips without warp pins. Resize/trim of warped clips preserves the retained source-to-tick curve; a resulting pin-free linear stretch follows tempo, and Undo restores removed pins. Move, duplicate, trim_start and split take timeline position."
             } else {
                 "Edit a MIDI clip. Move, duplicate, trim_start and split take timeline position. Split returns right clip_id. Mute silences the clip without removing anything."
             },

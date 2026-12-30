@@ -492,6 +492,42 @@ fn aligned_preview_switch_keeps_fractional_position_without_allocating() {
 }
 
 #[test]
+fn an_audition_on_the_bar_waits_for_it_only_while_the_song_plays() {
+    let mut project = Project::demo_4bar();
+    project.transport.loop_region.enabled = false;
+    for track in &mut project.tracks {
+        track.volume = 0.0;
+    }
+    let bar = project.tempo_map().tick_to_sample(4 * 960, 48_000);
+    let loud = Arc::new(DecodedAudio::from_channels(
+        24_000,
+        vec![0.5; 24_000],
+        vec![0.5; 24_000],
+        Vec::new(),
+    ));
+    let first_sound = |playing: bool| {
+        let (mut engine, mut channels) = AudioEngine::from_project(48_000, &project);
+        let mut buf = vec![0.0_f32; 512 * 2];
+        channels.cmd_tx.push(Command::SetPlaying(playing)).unwrap();
+        engine.render_interleaved_f32(&mut buf, 2);
+        channels
+            .cmd_tx
+            .push(Command::PreviewOnBar(Arc::clone(&loud)))
+            .unwrap();
+        for block in 1..400_u64 {
+            assert_no_alloc(|| engine.render_interleaved_f32(&mut buf, 2));
+            if let Some(at) = buf.iter().position(|s| s.abs() > 0.1) {
+                return block * 512 + at as u64 / 2;
+            }
+        }
+        panic!("never heard");
+    };
+    assert!(first_sound(false) < 1_024, "stopped: at once");
+    let heard = first_sound(true);
+    assert!(heard.abs_diff(bar) < 128, "bar at {bar}, heard at {heard}");
+}
+
+#[test]
 fn preview_audition_plays_resampled_audio_and_retires_its_buffer() {
     let project = Project::demo_4bar();
     let (mut engine, mut channels) = AudioEngine::from_project(44_100, &project);
