@@ -170,7 +170,7 @@ impl DawApp {
                 let first = meter.bar_index(start);
                 let last = meter.bar_index(end - 1);
                 let (color, action) = match batch {
-                    Batch::Place(p) => (MINT, format!("Copy ×{}", p.count)),
+                    Batch::Place(p) => (mint(), format!("Copy ×{}", p.count)),
                     Batch::Erase(group) => (CORAL, format!("Erase {} whole clips", group.len())),
                 };
                 (

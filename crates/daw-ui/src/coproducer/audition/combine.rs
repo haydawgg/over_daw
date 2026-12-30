@@ -134,7 +134,7 @@ pub(super) fn picker(
                         }
                         if choice.split && choice.manual {
                             ui.label("Melody starts at");
-                            ui.add(egui::DragValue::new(&mut choice.pitch).range(1..=127));
+                            ui.add(crate::theme::boxed(egui::DragValue::new(&mut choice.pitch).range(1..=127)));
                             ui.strong(daw_mcp::music::format_pitch(choice.pitch));
                         }
                     });

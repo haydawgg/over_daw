@@ -115,16 +115,16 @@ impl MixerView {
                             let strip = ui.push_id((return_id, track.id), |ui| {
                                 let accent = crate::track_accent_color(track);
                                 egui::Frame::new()
-                                    .fill(palette::BG2)
+                                    .fill(palette::bg2())
                                     .stroke(egui::Stroke::new(
                                         1.0,
                                         if *selected == Some(track.id) {
                                             accent
                                         } else {
-                                            palette::STRIP_BORDER
+                                            palette::strip_border()
                                         },
                                     ))
-                                    .corner_radius(4.0)
+                                    .corner_radius(crate::theme::radius::XS)
                                     .inner_margin(egui::Margin::symmetric(8, 6))
                                     .show(ui, |ui| {
                                         ui.allocate_ui_with_layout(
@@ -195,7 +195,7 @@ impl MixerView {
         ui.label(theme::micro_heading(status).color(if live.is_some() {
             role::AUTO_VOLUME
         } else {
-            palette::TEXT_MUTED
+            palette::text_muted()
         }));
         let original = track.send_level(return_id);
         let mut level = original;
@@ -206,7 +206,7 @@ impl MixerView {
                     .width(throw)
                     .height(44.0)
                     .label(format!("{} send", track.name))
-                    .fill(if pre { role::MONITOR } else { role::ACCENT })
+                    .fill(if pre { role::MONITOR } else { role::accent() })
                     .automation(live.map(|_| role::AUTO_VOLUME))
                     .live_value(live)
                     .tick(0.5)

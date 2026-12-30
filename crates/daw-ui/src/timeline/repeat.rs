@@ -243,16 +243,16 @@ pub(super) fn preview(
                             egui::Align2::LEFT_BOTTOM,
                             label,
                             egui::FontId::proportional(12.0),
-                            theme::palette::TEXT,
+                            theme::palette::text(),
                         );
                     }
                 }
             }
-            (plan.label(grid.meter), role::ACCENT)
+            (plan.label(grid.meter), role::accent())
         }
         Err(MORE_DISTANCE) => {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-            (MORE_DISTANCE.to_owned(), role::ACCENT)
+            (MORE_DISTANCE.to_owned(), role::accent())
         }
         Err(reason) => {
             ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
@@ -268,7 +268,7 @@ pub(super) fn preview(
     let text = painter.layout_no_wrap(
         label,
         egui::FontId::proportional(12.0),
-        theme::palette::TEXT,
+        theme::palette::text(),
     );
     let size = text.size() + egui::vec2(18., 10.);
     let screen = ui.ctx().content_rect().shrink(6.);
@@ -277,7 +277,7 @@ pub(super) fn preview(
         ui.clip_rect().top().min(pos.y) - size.y - 8.,
     );
     let badge = egui::Rect::from_min_size(at.min(screen.max - size).max(screen.min), size);
-    painter.rect_filled(badge, 6., theme::palette::BG0);
+    painter.rect_filled(badge, 6., theme::palette::bg0());
     painter.rect_stroke(badge, 6., (1., accent), egui::StrokeKind::Inside);
-    painter.galley(badge.min + egui::vec2(9., 5.), text, theme::palette::TEXT);
+    painter.galley(badge.min + egui::vec2(9., 5.), text, theme::palette::text());
 }

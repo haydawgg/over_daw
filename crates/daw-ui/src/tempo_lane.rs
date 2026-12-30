@@ -161,8 +161,8 @@ impl TempoLane {
         }
 
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, palette::BG0);
-        let stroke = egui::Stroke::new(1.5, role::ACCENT);
+        painter.rect_filled(rect, 0.0, palette::bg0());
+        let stroke = egui::Stroke::new(1.5, role::accent());
         let mut prior = pos(TempoPoint {
             tick: 0,
             bpm: project.transport.bpm,
@@ -179,7 +179,7 @@ impl TempoLane {
                 },
                 format!("{bpm:.0}"),
                 egui::FontId::proportional(10.5),
-                palette::TEXT_MUTED,
+                palette::text_muted(),
             );
         };
         label(prior, project.transport.bpm);
@@ -187,7 +187,7 @@ impl TempoLane {
             let at = pos(point);
             painter.hline(prior.x..=at.x, prior.y, stroke);
             painter.vline(at.x, prior.y.min(at.y)..=prior.y.max(at.y), stroke);
-            painter.circle_filled(at, 4.0, role::ACCENT);
+            painter.circle_filled(at, 4.0, role::accent());
             if self.drag.is_none_or(|drag| drag.from.tick != point.tick) {
                 label(at, point.bpm);
             }
@@ -206,7 +206,7 @@ impl TempoLane {
                 egui::Align2::LEFT_CENTER,
                 format!("{:.1} BPM", drag.point.bpm),
                 egui::FontId::proportional(12.0),
-                palette::TEXT,
+                palette::text(),
             );
         }
 
@@ -324,14 +324,14 @@ pub(crate) fn ruler_marks(
         if !rect.x_range().contains(x) {
             continue;
         }
-        painter.vline(x, y..=(y + 11.0), egui::Stroke::new(1.0, role::ACCENT));
+        painter.vline(x, y..=(y + 11.0), egui::Stroke::new(1.0, role::accent()));
         if x >= next_label {
             painter.text(
                 egui::pos2(x + 3.0, y),
                 egui::Align2::LEFT_TOP,
                 format!("{:.1} BPM", point.bpm),
                 egui::FontId::proportional(10.5),
-                role::ACCENT,
+                role::accent(),
             );
             next_label = x + 58.0;
         }

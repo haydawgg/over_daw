@@ -669,7 +669,7 @@ impl Editor {
         let (mut rect, r) =
             ui.allocate_exact_size(vec2(ui.available_width(), 76.), Sense::click_and_drag());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 5., palette::BG0);
+        painter.rect_filled(rect, 5., palette::bg0());
         rect.min.x += 28.;
         let view = self.view;
         let time = |x: f32| {
@@ -695,7 +695,7 @@ impl Editor {
             }
         }
         let selected = Rect::from_x_y_ranges(x(self.region.0)..=x(self.region.1), rect.y_range());
-        painter.rect_filled(selected, 0., role::ACCENT.gamma_multiply(0.16));
+        painter.rect_filled(selected, 0., role::accent().gamma_multiply(0.16));
         let center = rect.center().y + 7.;
         for col in 0..rect.width().ceil() as usize {
             let px = rect.left() + col as f32;
@@ -712,9 +712,9 @@ impl Editor {
                 .fold(0f32, f32::max);
             let h = (amp.sqrt() * 26.).clamp(0.5, 26.);
             let color = if selected.x_range().contains(px) {
-                role::ACCENT
+                role::accent()
             } else {
-                palette::TEXT_FAINT
+                palette::text_faint()
             };
             painter.vline(px, center - h..=center + h, (1., color));
         }
@@ -729,7 +729,7 @@ impl Editor {
                 },
                 format!("{t:.2}s"),
                 egui::FontId::monospace(10.5),
-                palette::TEXT_MUTED,
+                palette::text_muted(),
             );
         }
         if let Some(t) = cursor {
@@ -752,9 +752,9 @@ impl Editor {
         for pitch in self.low..=high {
             let y = rect.top() + f32::from(high - pitch) * row;
             let bg = if matches!(pitch % 12, 1 | 3 | 6 | 8 | 10) {
-                palette::BG0
+                palette::bg0()
             } else {
-                palette::BG1
+                palette::bg1()
             };
             painter.rect_filled(
                 Rect::from_min_size(pos2(full.left(), y), vec2(full.width(), row)),
@@ -767,7 +767,7 @@ impl Editor {
                     egui::Align2::LEFT_TOP,
                     format!("C{}", pitch as i16 / 12 - 1),
                     egui::FontId::monospace(10.5),
-                    palette::TEXT_FAINT,
+                    palette::text_faint(),
                 );
             }
         }
@@ -778,7 +778,7 @@ impl Editor {
         painter.rect_filled(
             Rect::from_x_y_ranges(x(self.region.0)..=x(self.region.1), rect.y_range()),
             0.,
-            role::ACCENT.gamma_multiply(0.07),
+            role::accent().gamma_multiply(0.07),
         );
         for i in 1..5 {
             painter.vline(
@@ -806,7 +806,7 @@ impl Editor {
             );
             let mut color = match n.confidence {
                 Some(s) if s < 0.5 => role::SOLO,
-                Some(_) => role::ACCENT,
+                Some(_) => role::accent(),
                 None => role::AUTO_PARAM,
             };
             if self.candidate.is_some()
@@ -978,7 +978,7 @@ impl Editor {
                             vec2(width, row),
                         ),
                         0.,
-                        role::ACCENT.gamma_multiply(0.46 * level.sqrt()),
+                        role::accent().gamma_multiply(0.46 * level.sqrt()),
                     );
                 }
             }
@@ -992,7 +992,7 @@ impl Editor {
             let Some(i) = self.selected else {
                 ui.weak("Select a note");
                 ui.colored_label(role::SOLO, "Low confidence");
-                ui.colored_label(role::ACCENT, "Detected");
+                ui.colored_label(role::accent(), "Detected");
                 ui.colored_label(role::AUTO_PARAM, "Edited or unscored");
                 return;
             };
@@ -1017,29 +1017,33 @@ impl Editor {
                 if n.confidence.is_some_and(|s| s < 0.5) {
                     role::SOLO
                 } else {
-                    role::ACCENT
+                    role::accent()
                 },
                 confidence,
             )
             .on_hover_text("Detector strength, not a calibrated probability");
             ui.weak("Pitch");
-            ui.add(egui::DragValue::new(&mut n.pitch).range(0..=127));
+            ui.add(crate::theme::boxed(
+                egui::DragValue::new(&mut n.pitch).range(0..=127),
+            ));
             ui.weak("Velocity");
-            ui.add(egui::DragValue::new(&mut n.velocity).range(1..=127));
+            ui.add(crate::theme::boxed(
+                egui::DragValue::new(&mut n.velocity).range(1..=127),
+            ));
             ui.weak("Start");
-            ui.add(
+            ui.add(crate::theme::boxed(
                 egui::DragValue::new(&mut n.start_secs)
                     .speed(0.01)
                     .range(0.0..=(n.end_secs - 0.001).max(0.))
                     .suffix(" s"),
-            );
+            ));
             ui.weak("End");
-            ui.add(
+            ui.add(crate::theme::boxed(
                 egui::DragValue::new(&mut n.end_secs)
                     .speed(0.01)
                     .range((n.start_secs + 0.001).min(self.duration())..=self.duration())
                     .suffix(" s"),
-            );
+            ));
             if ui.button("Delete").clicked() {
                 self.checkpoint();
                 self.move_curve(n, None);

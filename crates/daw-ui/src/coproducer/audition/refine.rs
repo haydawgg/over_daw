@@ -243,10 +243,14 @@ pub(super) fn panel(
             });
             ui.horizontal_wrapped(|ui| {
                 ui.label("Bars");
-                ui.add(egui::DragValue::new(&mut pick.first).range(first..=last));
+                ui.add(crate::theme::boxed(
+                    egui::DragValue::new(&mut pick.first).range(first..=last),
+                ));
                 pick.last = pick.last.max(pick.first);
                 ui.label("through");
-                ui.add(egui::DragValue::new(&mut pick.last).range(pick.first..=last));
+                ui.add(crate::theme::boxed(
+                    egui::DragValue::new(&mut pick.last).range(pick.first..=last),
+                ));
             });
             ui.horizontal_wrapped(|ui| {
                 for (method, label) in [

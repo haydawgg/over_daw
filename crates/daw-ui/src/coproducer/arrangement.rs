@@ -1,10 +1,11 @@
 //! Local arrangement review. Scanning never stages edits, starts a renderer,
 //! or depends on a selection. At most one scan runs per window.
 use super::*;
+use crate::theme::PickerExt as _;
 mod energy;
 mod scan;
 
-#[derive(Default, PartialEq)]
+#[derive(Clone, Copy, Default, PartialEq)]
 pub(super) enum Tab {
     #[default]
     Repeats,
@@ -79,11 +80,17 @@ impl View {
         blocked: Option<&str>,
     ) {
         self.update(ui.ctx(), project, revision);
-        ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut self.tab, Tab::Repeats, "Repeats");
-            ui.selectable_value(&mut self.tab, Tab::Transitions, "Transitions");
-            ui.selectable_value(&mut self.tab, Tab::Energy, "Energy");
-        });
+        theme::segmented(
+            ui,
+            "arrangement_ideas",
+            &mut self.tab,
+            &[
+                (Tab::Repeats, "Repeats"),
+                (Tab::Transitions, "Transitions"),
+                (Tab::Energy, "Energy"),
+            ],
+            theme::Size::Small,
+        );
         ui.add_space(8.);
         if let Some(reason) = &self.error {
             ui.colored_label(theme::role::DANGER, reason);
@@ -124,8 +131,8 @@ impl View {
             }
             ui.push_id((revision, row.track), |ui| {
                 egui::Frame::new()
-                    .fill(theme::palette::CARD)
-                    .corner_radius(9)
+                    .fill(theme::palette::card())
+                    .corner_radius(crate::theme::radius::MD)
                     .inner_margin(12)
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -147,7 +154,7 @@ impl View {
                         egui::ComboBox::from_id_salt("return")
                             .width(ui.available_width())
                             .selected_text(&row.returns[selected].label)
-                            .show_ui(ui, |ui| {
+                            .show_picker(ui, |ui| {
                                 let height = ui.spacing().interact_size.y;
                                 egui::ScrollArea::vertical().show_rows(
                                     ui,
@@ -198,7 +205,7 @@ fn choices<'a>(ui: &mut egui::Ui, batches: impl Iterator<Item = &'a Value>) {
     for (letter, batch) in ["A", "B", "C"].into_iter().zip(batches) {
         ui.add_space(8.);
         let title = batch["label"].as_str().unwrap();
-        ui.label(theme::heading(format!("{letter} · {title}")).color(theme::role::ACCENT));
+        ui.label(theme::heading(format!("{letter} · {title}")).color(theme::role::accent()));
         ui.label(batch["description"].as_str().unwrap());
     }
 }
@@ -216,16 +223,20 @@ fn transition_panel(
     }
     ui.add_space(6.);
     let label = |i: usize| format!("{} · Bar {}", boundaries[i].name, boundaries[i].bar + 2);
-    egui::ComboBox::from_id_salt("section-transition")
-        .width(ui.available_width())
-        .truncate()
-        .show_index(ui, selected, boundaries.len(), label);
+    ui.scope(|ui| {
+        theme::recess_pickers(ui);
+        egui::ComboBox::from_id_salt("section-transition")
+            .icon(theme::combo_icon)
+            .width(ui.available_width())
+            .truncate()
+            .show_index(ui, selected, boundaries.len(), label);
+    });
     let boundary = &boundaries[*selected];
     ui.add_space(8.);
     let mut compare = false;
     egui::Frame::new()
-        .fill(theme::palette::CARD)
-        .corner_radius(9)
+        .fill(theme::palette::card())
+        .corner_radius(crate::theme::radius::MD)
         .inner_margin(12)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());

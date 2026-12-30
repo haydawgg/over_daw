@@ -22,12 +22,12 @@ fn master_controls<R>(
     lead: impl FnOnce(&mut egui::Ui, Option<&mut EngineCommands>) -> R,
 ) -> R {
     egui::Frame::new()
-        .fill(palette::BG0)
+        .fill(palette::bg0())
         .stroke(egui::Stroke::new(
             1.0,
             theme::alpha(theme::palette::HIGHLIGHT, 20),
         ))
-        .corner_radius(egui::CornerRadius::same(10))
+        .corner_radius(egui::CornerRadius::same(theme::radius::MD))
         .inner_margin(egui::Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -40,7 +40,7 @@ fn master_controls<R>(
                     egui::RichText::new(crate::mixer::format_db(*master.volume))
                         .monospace()
                         .size(12.0)
-                        .color(role::DISPLAY),
+                        .color(role::display()),
                 );
                 ui.spacing_mut().slider_width = 74.0;
                 let mut position = crate::mixer::gain_to_fader(*master.volume);
@@ -96,12 +96,12 @@ fn loudness_readout(ui: &mut egui::Ui, short_term: Option<f32>, integrated: Opti
                 egui::RichText::new(format(short_term))
                     .monospace()
                     .size(13.0)
-                    .color(role::DISPLAY),
+                    .color(role::display()),
             );
             ui.label(
                 egui::RichText::new("LUFS S")
                     .size(10.5)
-                    .color(palette::TEXT_FAINT),
+                    .color(palette::text_faint()),
             );
         },
     )
@@ -217,14 +217,21 @@ fn destination_button(
     } else if armed.is_some() {
         ("ARMED", role::ON_DANGER_CONTAINER)
     } else if record.target_id.is_some() {
-        ("RECORD TO", palette::TEXT_MUTED)
+        ("RECORD TO", palette::text_muted())
     } else {
-        ("NO TARGET", palette::TEXT_MUTED)
+        ("NO TARGET", palette::text_muted())
     };
+    let round = Size::Large.radius();
     let response = ui.add(
         Button::new("")
             .large()
             .fixed_width(width)
+            .corners(egui::CornerRadius {
+                nw: 0,
+                sw: 0,
+                ne: round,
+                se: round,
+            })
             .accessible_label(format!("Recording options: {label} · {name}"))
             .tooltip(format!(
                 "{label} · {name}{}\nRecording options: source, count-in, punch, and metronome level",
@@ -234,13 +241,15 @@ fn destination_button(
     let rect = response.rect;
     let painter = ui.painter_at(rect);
     if width < 80.0 {
-        theme::paint_icon(&painter, Icon::ChevronDown, rect.center(), 12.0, color);
+        theme::paint_icon(&painter, Icon::ChevronDown, rect.center(), 8.0, color);
         return response;
     }
-    let left = rect.left() + 7.0;
+    // Two lines, centered as a pair in the button.
+    let (upper, lower) = (rect.top() + 10.0, rect.top() + 22.0);
+    let left = rect.left() + 8.0;
     painter.text(
-        egui::pos2(left, rect.top() + 2.0),
-        egui::Align2::LEFT_TOP,
+        egui::pos2(left, upper),
+        egui::Align2::LEFT_CENTER,
         label,
         egui::FontId::new(10.5, theme::semibold()),
         color,
@@ -261,32 +270,37 @@ fn destination_button(
         let galley = painter.layout_no_wrap(
             tag.to_owned(),
             egui::FontId::new(10.5, theme::semibold()),
-            role::ACCENT,
+            role::accent(),
         );
         let tag_left = tag_right - galley.size().x;
         if tag_left < label_right + 6.0 {
             break;
         }
-        painter.galley(egui::pos2(tag_left, rect.top() + 3.0), galley, role::ACCENT);
+        painter.galley(
+            egui::pos2(tag_left, upper - galley.size().y / 2.0),
+            galley,
+            role::accent(),
+        );
         tag_right = tag_left - 5.0;
     }
     let mut job = egui::text::LayoutJob::simple_singleline(
         name.to_owned(),
-        egui::FontId::proportional(12.0),
-        palette::TEXT,
+        theme::typography::label(),
+        palette::text(),
     );
-    job.wrap = egui::text::TextWrapping::truncate_at_width(width - 25.0);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(width - 28.0);
+    let name = painter.layout_job(job);
     painter.galley(
-        egui::pos2(left, rect.top() + 14.0),
-        painter.layout_job(job),
-        palette::TEXT,
+        egui::pos2(left, lower - name.size().y / 2.0),
+        name,
+        palette::text(),
     );
     theme::paint_icon(
         &painter,
         Icon::ChevronDown,
-        rect.right_center() - egui::vec2(10.0, 0.0),
-        11.0,
-        palette::TEXT_MUTED,
+        rect.right_center() - egui::vec2(11.5, 0.0),
+        7.0,
+        palette::text_muted(),
     );
     response
 }
@@ -435,6 +449,15 @@ pub(crate) fn beat_pulse_intensity(playhead_tick: u64, ticks_per_beat: u64) -> f
     }
 }
 
+/// Reads a typed tempo: "120", "120.5" or "120 BPM".
+fn parse_bpm(text: &str) -> Option<f64> {
+    let text = text.trim().to_ascii_lowercase();
+    text.trim_end_matches("bpm").trim().parse().ok()
+}
+
+/// The loop start and end boxes.
+const LOOP_BOX: egui::Vec2 = egui::vec2(38.0, 20.0);
+
 /// Use the same editors in the strip and its narrow-screen overflow. They
 /// must keep the same engine notifications and recording locks in either home.
 fn timing_fields(
@@ -449,11 +472,7 @@ fn timing_fields(
     let mut chosen = None;
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
-        ui.label(
-            egui::RichText::new("METER")
-                .size(10.5)
-                .color(palette::TEXT_FAINT),
-        );
+        ui.label(theme::micro_heading("Meter"));
         if recording {
             ui.disable();
         }
@@ -470,7 +489,7 @@ fn timing_fields(
                 let clicked = if in_overflow {
                     ui.add(Button::new(name).small().fixed_width(38.0).toggled(
                         selected,
-                        role::ACCENT,
+                        role::accent(),
                         OnStyle::Tint,
                     ))
                     .clicked()
@@ -505,45 +524,41 @@ fn timing_fields(
     let (start, end) = ui
         .vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(
-                egui::RichText::new("LOOP")
-                    .size(10.5)
-                    .color(palette::TEXT_FAINT),
-            );
-            ui.horizontal_centered(|ui| {
+            ui.label(theme::micro_heading("Loop"));
+            ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 // Like the Loop toggle, the loop range is locked
                 // while recording (loop passes become takes).
                 if recording {
                     ui.disable();
                 }
-                let start_resp = ui
-                    .add_sized(
-                        [38.0, 20.0],
-                        egui::DragValue::new(start_beat)
-                            .update_while_editing(false)
-                            .range(0..=max_beats - 1)
-                            .speed(0.2)
-                            .custom_formatter(|v, _| format_loop_start(v as u64, meter))
-                            .custom_parser(|text| parse_loop_start(text, meter)),
-                    )
-                    .on_hover_text("Loop start: bar or bar.beat (2 or 2.3)");
+                let start_resp = theme::value_box_sized(
+                    ui,
+                    LOOP_BOX,
+                    egui::DragValue::new(start_beat)
+                        .update_while_editing(false)
+                        .range(0..=max_beats - 1)
+                        .speed(0.2)
+                        .custom_formatter(|v, _| format_loop_start(v as u64, meter))
+                        .custom_parser(|text| parse_loop_start(text, meter)),
+                )
+                .on_hover_text("Loop start: bar or bar.beat (2 or 2.3)");
                 ui.label(
                     egui::RichText::new("–")
                         .size(13.0)
-                        .color(palette::TEXT_MUTED),
+                        .color(palette::text_muted()),
                 );
-                let end_resp = ui
-                    .add_sized(
-                        [38.0, 20.0],
-                        egui::DragValue::new(end_beat)
-                            .update_while_editing(false)
-                            .range(1..=max_beats)
-                            .speed(0.2)
-                            .custom_formatter(|v, _| format_loop_end(v as u64, meter))
-                            .custom_parser(|text| parse_loop_end(text, meter)),
-                    )
-                    .on_hover_text("Loop end, inclusive: bar or bar.beat (4 = through bar 4)");
+                let end_resp = theme::value_box_sized(
+                    ui,
+                    LOOP_BOX,
+                    egui::DragValue::new(end_beat)
+                        .update_while_editing(false)
+                        .range(1..=max_beats)
+                        .speed(0.2)
+                        .custom_formatter(|v, _| format_loop_end(v as u64, meter))
+                        .custom_parser(|text| parse_loop_end(text, meter)),
+                )
+                .on_hover_text("Loop end, inclusive: bar or bar.beat (4 = through bar 4)");
                 (start_resp, end_resp)
             })
             .inner
@@ -558,7 +573,6 @@ fn tap_button(ui: &mut egui::Ui, taps: &mut Vec<f64>, value: &mut f64, out: &mut
         .add(
             Button::new("Tap")
                 .small()
-                .kind(theme::Kind::Ghost)
                 .tooltip("Tap in time (2+ taps) to set the tempo"),
         )
         .clicked()
@@ -591,7 +605,7 @@ fn toggles(
         Button::icon(Icon::Metronome)
             .large()
             .min_width(40.0)
-            .toggled(click_on, role::METRONOME, OnStyle::Solid)
+            .toggled(click_on, role::METRONOME, OnStyle::Tint)
             .tooltip("Metronome (the count-in always clicks)"),
     );
     if click_resp.clicked() {
@@ -609,7 +623,7 @@ fn toggles(
                 .icon_color(if loop_on {
                     role::LOOP
                 } else {
-                    palette::TEXT_MUTED
+                    palette::text_muted()
                 })
                 .accessible_label("Loop")
                 .tooltip("Repeat the loop range during playback"),
@@ -641,7 +655,7 @@ pub(crate) fn automation_settings(
                 .right_text(
                     egui::RichText::new(detail)
                         .size(12.0)
-                        .color(palette::TEXT_FAINT),
+                        .color(palette::text_faint()),
                 )
                 .min_size(egui::vec2(ui.available_width(), 24.0)),
         );
@@ -652,12 +666,12 @@ pub(crate) fn automation_settings(
     if matches!(*mode, AutoWriteMode::Touch | AutoWriteMode::Trim) {
         ui.horizontal(|ui| {
             theme::caption(ui, "Return");
-            ui.add(
+            ui.add(crate::theme::boxed(
                 egui::DragValue::new(touch_return_ms)
                     .range(0.0..=2_000.0)
                     .speed(5.0)
                     .suffix(" ms"),
-            )
+            ))
             .on_hover_text(
                 "How long a released control glides back to the \
                  automation underneath",
@@ -924,6 +938,7 @@ impl TransportBar {
                 .min_width(button_w)
                 .morph(morph)
                 .toggled(transport.playing, role::PLAY, OnStyle::Solid)
+                .acts()
                 .tooltip(crate::CommandId::Play.hint(ui.ctx(),if playing_target { "Pause" } else { "Play" }));
             let play_resp = ui
                 .add_enabled(
@@ -1001,6 +1016,13 @@ impl TransportBar {
                 // Wide enough for the dot plus a two-digit count-in, so it never resizes.
                 .fixed_width(record_w)
                 .toggled(active, role::RECORD, OnStyle::Solid)
+                .acts()
+                .corners(egui::CornerRadius {
+                    nw: Size::Large.radius(),
+                    sw: Size::Large.radius(),
+                    ne: 0,
+                    se: 0,
+                })
                 .glow(glow)
                 .accessible_label(match counting {
                     Some(beats) => format!("Cancel count-in, {beats} beats left"),
@@ -1067,9 +1089,7 @@ impl TransportBar {
                             role::RECORD,
                         );
 
-                        // Hairline separating the record action from its options.
-                        theme::divider_v(ui, 18.0);
-                        destination_button(ui, destination_w, &record, tracks, &meter)
+                        destination_button(ui, destination_w + 1.0, &record, tracks, &meter)
                     },
                 )
                 .inner;
@@ -1173,7 +1193,7 @@ impl TransportBar {
                                 Icon::Mic,
                                 icon_rect.center(),
                                 13.0,
-                                palette::TEXT_MUTED,
+                                palette::text_muted(),
                             );
                             if ui
                                 .checkbox(record.monitor_audio, "Monitor input")
@@ -1325,25 +1345,21 @@ impl TransportBar {
             } else if playing_target {
                 ("PLAYING", role::PLAY)
             } else if self.playhead_tick > 0 && !(loop_on && self.playhead_tick == region.start_tick) {
-                ("PAUSED", role::DISPLAY)
+                ("PAUSED", role::display())
             } else {
-                ("STOPPED", palette::TEXT_MUTED)
+                ("STOPPED", palette::text_muted())
             };
             egui::Frame::new()
-                .fill(palette::BG0)
+                .fill(palette::bg0())
                 .stroke(egui::Stroke::new(1.0, theme::alpha(theme::palette::HIGHLIGHT, 20)))
-                .corner_radius(egui::CornerRadius::same(10))
+                .corner_radius(egui::CornerRadius::same(theme::radius::MD))
                 .inner_margin(egui::Margin::symmetric(if short_readout { 4 } else { 10 }, 6))
                 .show(ui, |ui| {
                     ui.horizontal_centered(|ui| {
                         ui.spacing_mut().item_spacing.x = if short_readout { 3.0 } else { 8.0 };
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.label(
-                                egui::RichText::new(state)
-                                    .size(10.5)
-                                    .color(state_color),
-                            );
+                            ui.label(theme::micro_heading(state).color(state_color));
                             ui.allocate_ui_with_layout(
                                 egui::vec2(if short_readout { 72.0 } else { 104.0 }, 20.0),
                                 egui::Layout::left_to_right(egui::Align::Center),
@@ -1354,7 +1370,7 @@ impl TransportBar {
                                                 egui::RichText::new(readout.clone())
                                                     .monospace()
                                                     .size(if short_readout { 12.0 } else { 15.0 })
-                                                    .color(role::DISPLAY),
+                                                    .color(role::display()),
                                             )
                                             .truncate()
                                             .sense(egui::Sense::click()),
@@ -1385,7 +1401,7 @@ impl TransportBar {
                                     } else if playing_target {
                                         role::ONLINE
                                     } else {
-                                        palette::TEXT_FAINT
+                                        palette::text_faint()
                                     };
                                     let alpha = if playing_target || record.recording {
                                         (0.25 + 0.75 * pulse).clamp(0.0, 1.0)
@@ -1403,27 +1419,37 @@ impl TransportBar {
                         theme::divider_v(ui, 32.0);
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 1.0;
-                            ui.label(
-                                egui::RichText::new(if short_readout { "BPM" } else { "TEMPO" })
-                                    .size(10.5)
-                                    .color(palette::TEXT_FAINT),
-                            );
+                            ui.label(theme::micro_heading(if short_readout {
+                                "BPM"
+                            } else {
+                                "Tempo"
+                            }));
                             ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 2.0;
+                                ui.spacing_mut().item_spacing.x = 4.0;
                                 // Tempo is locked while a take is recording: the
                                 // take's timing is measured against it.
                                 if recording {
                                     ui.disable();
                                 }
-                                let bpm_resp = ui
-                                    .add_sized(
-                                        [if short_readout { 54.0 } else { 64.0 }, 20.0],
-                                        egui::DragValue::new(&mut transport.bpm).update_while_editing(false)
-                                            .range(MIN_BPM..=MAX_BPM)
-                                            .speed(0.2)
-                                            .fixed_decimals(1)
-                                            .suffix(if short_readout { "" } else { " BPM" }),
-                                    )
+                                // The unit is part of the text, so both are set in the
+                                // same face and sit in the middle of the box together.
+                                let unit = if short_readout { "" } else { " BPM" };
+                                let bpm = transport.bpm;
+                                let bpm_resp = theme::value_box_sized(
+                                    ui,
+                                    egui::vec2(if short_readout { 54.0 } else { 80.0 }, 20.0),
+                                    egui::DragValue::new(&mut transport.bpm)
+                                        .update_while_editing(false)
+                                        .range(MIN_BPM..=MAX_BPM)
+                                        .speed(0.2)
+                                        .fixed_decimals(1)
+                                        .custom_formatter(move |v, _| format!("{v:.1}{unit}"))
+                                        .custom_parser(theme::keep_unedited(
+                                            bpm,
+                                            format!("{bpm:.1}{unit}"),
+                                            parse_bpm,
+                                        )),
+                                )
                                     .on_hover_text(
                                         "Drag or click to set the tempo at the start of the song",
                                     );
@@ -1676,7 +1702,7 @@ impl TransportBar {
 
         let painter = ui.painter_at(rect);
         // A minimap, not a second ruler: quiet background, small labels, loop as a thin band.
-        painter.rect_filled(rect, 3.0, theme::palette::BG1);
+        painter.rect_filled(rect, 3.0, theme::palette::bg1());
         painter.rect_stroke(
             rect,
             3.0,
@@ -1730,7 +1756,7 @@ impl TransportBar {
             let color = if is_bar {
                 theme::palette::BORDER
             } else {
-                theme::palette::BG2
+                theme::palette::bg2()
             };
             painter.line_segment(
                 [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
@@ -1747,7 +1773,7 @@ impl TransportBar {
                     egui::Align2::LEFT_CENTER,
                     bar_num.to_string(),
                     egui::FontId::proportional(10.5),
-                    theme::palette::TEXT_FAINT,
+                    theme::palette::text_faint(),
                 );
             }
         }
@@ -1763,15 +1789,15 @@ impl TransportBar {
                 continue;
             }
             let color = crate::timeline::section_color(&section.name);
-            painter.rect_filled(span, 2.0, theme::mix(palette::BG1, color, 0.38));
+            painter.rect_filled(span, 2.0, theme::mix(palette::bg1(), color, 0.38));
             painter.vline(span.left(), span.y_range(), egui::Stroke::new(1.5, color));
             let label = painter.layout_no_wrap(
                 section.name.clone(),
                 egui::FontId::new(10.5, theme::semibold()),
-                palette::TEXT,
+                palette::text(),
             );
             if label.size().x + 6.0 <= span.width() {
-                painter.galley(span.center() - label.size() * 0.5, label, palette::TEXT);
+                painter.galley(span.center() - label.size() * 0.5, label, palette::text());
             }
         }
 
@@ -1872,7 +1898,7 @@ fn draw_master_meter(
     painter.rect(
         rect,
         4.0,
-        palette::BG0,
+        palette::bg0(),
         egui::Stroke::new(1.0, palette::BORDER),
         egui::StrokeKind::Inside,
     );
@@ -1887,7 +1913,15 @@ fn draw_master_meter(
             },
         ),
     );
-    painter.rect_filled(led, 2.0, if *clipped { role::DANGER } else { palette::BG3 });
+    painter.rect_filled(
+        led,
+        2.0,
+        if *clipped {
+            role::DANGER
+        } else {
+            palette::bg3()
+        },
+    );
     let bars = egui::Rect::from_min_max(
         egui::pos2(rect.left() + 4.0, rect.top() + 4.0),
         egui::pos2(
@@ -1905,7 +1939,7 @@ fn draw_master_meter(
             painter.vline(
                 x,
                 egui::Rangef::new(bars.bottom() + 1.0, bars.bottom() + 3.0),
-                egui::Stroke::new(1.0, palette::TEXT_FAINT),
+                egui::Stroke::new(1.0, palette::text_faint()),
             );
             painter.text(
                 egui::pos2(x, rect.bottom() - 2.0),
@@ -1916,7 +1950,7 @@ fn draw_master_meter(
                 },
                 format!("{}", db.abs()),
                 egui::FontId::monospace(10.5),
-                palette::TEXT_FAINT,
+                palette::text_faint(),
             );
         }
     }

@@ -496,14 +496,14 @@ pub(super) fn paint_placement(ui: &egui::Ui, rect: egui::Rect, label: &str) {
     ui.painter().vline(
         rect.left(),
         ui.clip_rect().y_range(),
-        egui::Stroke::new(1.0, theme::role::ACCENT),
+        egui::Stroke::new(1.0, theme::role::accent()),
     );
     let painter = ui.painter_at(rect.intersect(ui.clip_rect()));
     painter.rect_filled(rect, 4.0, theme::alpha(theme::role::PLACEMENT, 95));
     painter.rect_stroke(
         rect,
         4.0,
-        egui::Stroke::new(1.0, theme::role::ACCENT_HOVER),
+        egui::Stroke::new(1.0, theme::role::accent_hover()),
         egui::StrokeKind::Inside,
     );
     ui.painter().text(
@@ -535,7 +535,7 @@ pub(super) fn paint_placement(ui: &egui::Ui, rect: egui::Rect, label: &str) {
             painter.rect_stroke(
                 badge,
                 9.0,
-                egui::Stroke::new(1.0, theme::role::ACCENT_HOVER.gamma_multiply(0.7)),
+                egui::Stroke::new(1.0, theme::role::accent_hover().gamma_multiply(0.7)),
                 egui::StrokeKind::Inside,
             );
             painter.galley(

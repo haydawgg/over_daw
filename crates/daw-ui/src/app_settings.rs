@@ -114,6 +114,8 @@ pub(crate) struct AppSettings {
     /// View > Reduce Motion: no eased glides or pulsing indicators.
     #[serde(default)]
     pub reduce_motion: bool,
+    /// View > Appearance: color theme and accent.
+    pub appearance: crate::theme::themes::Appearance,
     /// View > Devices Under Clip Editor: the selected track's device chain
     /// shows as a strip below the clip editor.
     #[serde(default)]
@@ -194,6 +196,7 @@ impl Default for AppSettings {
             coproducer_read_only: false,
             coproducer_propose_only: false,
             reduce_motion: false,
+            appearance: Default::default(),
             devices_under_editor: false,
             devices_under_height: DEVICES_UNDER_DEFAULT_HEIGHT,
             favorite_plugins: Vec::new(),
@@ -388,6 +391,10 @@ mod tests {
             coproducer_read_only: true,
             coproducer_propose_only: true,
             reduce_motion: true,
+            appearance: crate::theme::themes::Appearance {
+                theme: crate::theme::themes::Theme::Ember,
+                accent: Some(crate::theme::themes::Accent::Ice),
+            },
             devices_under_editor: true,
             devices_under_height: 300.0,
             favorite_plugins: vec!["org.overdaw.eq".to_owned()],
@@ -404,6 +411,8 @@ mod tests {
         )
         .unwrap();
         let loaded = AppSettings::load_from(&path).unwrap();
+        // Settings from before themes keep the look they had.
+        assert_eq!(loaded.appearance, Default::default());
         assert!(loaded.audio_setup_complete);
         assert!(!AppSettings::default().audio_setup_complete);
         assert_eq!(loaded.metronome_gain, 1.0);

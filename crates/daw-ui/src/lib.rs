@@ -8,6 +8,7 @@
 
 mod app_settings;
 mod app_state;
+mod appearance;
 mod audio_clip_editor;
 mod audio_device;
 mod audio_settings;
@@ -239,6 +240,7 @@ pub fn run() -> eframe::Result {
             if let Some(capture) = capture {
                 capture::Capture::apply_scale(&cc.egui_ctx);
                 app.coproducer.enabled = false;
+                app.set_appearance(&cc.egui_ctx, capture::Capture::appearance());
                 app.apply_capture_scenario(capture.scenario);
                 app.capture = Some(capture);
             } else {
@@ -535,6 +537,8 @@ impl DawApp {
                 arrange_height: None,
                 tips_dismissed: settings.tips_dismissed,
                 reduce_motion: settings.reduce_motion,
+                appearance: Default::default(),
+                show_appearance: false,
                 tip_index: 0,
                 window_title: "OverDAW — Untitled".to_owned(),
                 show_shortcuts: false,
@@ -904,6 +908,7 @@ impl eframe::App for DawApp {
         self.drain_auto_write_requests(ui_time, frame_before.as_ref());
         self.draw_shortcuts_window(&ctx);
         self.draw_guide_window(&ctx, ui_time);
+        self.draw_appearance_window(&ctx);
         self.draw_ideas_window(&ctx, ui_time);
         if self
             .capture
@@ -1037,7 +1042,7 @@ fn arrange_divider(ui: &mut egui::Ui, current: f32, min: f32, max: f32) -> Optio
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
     let color = if active {
-        theme::role::ACCENT
+        theme::role::accent()
     } else {
         theme::palette::BORDER
     };
@@ -1051,7 +1056,7 @@ fn arrange_divider(ui: &mut egui::Ui, current: f32, min: f32, max: f32) -> Optio
         grip,
         1.5,
         if active {
-            theme::role::ACCENT
+            theme::role::accent()
         } else {
             theme::palette::BORDER_STRONG
         },

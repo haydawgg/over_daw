@@ -153,7 +153,7 @@ impl TimelineView {
                                         "No templates yet. Right-click a track header and \
                                          choose “Save as Track Template”.",
                                     )
-                                    .color(theme::palette::TEXT_MUTED),
+                                    .color(theme::palette::text_muted()),
                                 );
                             }
                             for template in &self.track_templates {
@@ -322,7 +322,7 @@ impl TimelineView {
                 .add(
                     Button::new("Follow")
                         .small()
-                        .toggled(self.follow_playhead, role::ACCENT, OnStyle::Tint)
+                        .toggled(self.follow_playhead, role::accent(), OnStyle::Tint)
                         .tooltip("Scroll to keep the playhead in view while playing"),
                 )
                 .clicked()
@@ -369,7 +369,7 @@ impl TimelineView {
                         ui.label(
                             egui::RichText::new("Or Alt+scroll over the tracks")
                                 .size(12.0)
-                                .color(theme::palette::TEXT_FAINT),
+                                .color(theme::palette::text_faint()),
                         );
                     });
                 let group_len = self.selection.len();
@@ -496,17 +496,34 @@ impl TimelineView {
             let (spacer_rect, _) = ui
                 .allocate_exact_size(egui::vec2(gutter_width, ruler_height), egui::Sense::hover());
             ui.painter()
-                .rect_filled(spacer_rect, 0.0, theme::palette::SPACER);
-            let master_button = egui::Rect::from_center_size(
-                egui::pos2(spacer_rect.right() - 84.0, spacer_rect.center().y),
-                egui::vec2(54.0, 20.0),
-            );
+                .rect_filled(spacer_rect, 0.0, theme::palette::spacer());
+            let master = Button::new("Master")
+                .small()
+                .toggled(
+                    self.show_master_automation,
+                    AutoParam::Volume.color(),
+                    OnStyle::Tint,
+                )
+                .tooltip("Show master volume and master plug-in automation lanes");
+            let tempo = Button::new("Tempo")
+                .small()
+                .toggled(self.tempo_lane.visible, role::accent(), OnStyle::Tint)
+                .tooltip("Show tempo and meter changes");
+            // Right-aligned with the section buttons below, each as wide as its name.
+            let slot = |right: f32, button: &Button| {
+                egui::Rect::from_min_size(
+                    egui::pos2(right - button.width(ui), spacer_rect.center().y - 10.0),
+                    egui::vec2(button.width(ui), 20.0),
+                )
+            };
+            let tempo_button = slot(spacer_rect.right() - HEADER_INSET, &tempo);
+            let master_button = slot(tempo_button.left() - HEADER_INSET, &master);
             // A narrow gutter leaves no room beside Master and Tempo: drop the
             // caption rather than paint "TRACK" under the Master button.
             let caption = ui.painter().layout_no_wrap(
                 "TRACKS".to_owned(),
-                egui::FontId::proportional(10.5),
-                theme::palette::TEXT_FAINT,
+                egui::FontId::new(10.5, theme::semibold()),
+                theme::palette::text_faint(),
             );
             if spacer_rect.left() + 8.0 + caption.size().x + 6.0 <= master_button.left() {
                 ui.painter().galley(
@@ -515,41 +532,18 @@ impl TimelineView {
                         spacer_rect.center().y - caption.size().y / 2.0,
                     ),
                     caption,
-                    theme::palette::TEXT_FAINT,
+                    theme::palette::text_faint(),
                 );
             }
-            if ui
-                .put(
-                    master_button,
-                    Button::new("Master")
-                        .small()
-                        .toggled(
-                            self.show_master_automation,
-                            AutoParam::Volume.color(),
-                            OnStyle::Tint,
-                        )
-                        .tooltip("Show master volume and master plug-in automation lanes"),
-                )
-                .clicked()
-            {
+            if ui.put(master_button, master).clicked() {
                 self.show_master_automation = !self.show_master_automation;
             }
-            let tempo_button = egui::Rect::from_center_size(
-                egui::pos2(spacer_rect.right() - 26.0, spacer_rect.center().y),
-                egui::vec2(46.0, 20.0),
-            );
-            if ui
-                .put(
-                    tempo_button,
-                    Button::new("Tempo")
-                        .small()
-                        .toggled(self.tempo_lane.visible, role::ACCENT, OnStyle::Tint)
-                        .tooltip("Show tempo and meter changes"),
-                )
-                .clicked()
-            {
+            if ui.put(tempo_button, tempo).clicked() {
                 self.tempo_lane.visible = !self.tempo_lane.visible;
             }
+            // `put` leaves the cursor at the last button. The ruler starts where
+            // the header column ends, exactly above the lanes.
+            ui.advance_cursor_after_rect(spacer_rect);
 
             let ruler_w = ui.available_width().max(120.0);
             let (r_rect, r_resp) = ui.allocate_exact_size(
@@ -581,7 +575,7 @@ Right-click: set a punch locator or add a marker",
                     egui::Sense::hover(),
                 );
                 ui.painter()
-                    .rect_filled(header, 0.0, theme::palette::SPACER);
+                    .rect_filled(header, 0.0, theme::palette::spacer());
                 // A narrow gutter has room for one word: the lock wins.
                 let roomy = header.width() >= 176.0;
                 if roomy || !section_time_locked {
@@ -589,13 +583,31 @@ Right-click: set a punch locator or add a marker",
                         header.left_center() + egui::vec2(8.0, 0.0),
                         egui::Align2::LEFT_CENTER,
                         "SECTIONS",
-                        egui::FontId::proportional(10.5),
-                        theme::palette::TEXT_MUTED,
+                        egui::FontId::new(10.5, theme::semibold()),
+                        theme::palette::text_faint(),
                     );
                 }
+                let cue_button = Button::new("Cue")
+                    .small()
+                    .toggled(self.cue_panel_open, role::accent(), OnStyle::Tint)
+                    .accessible_label("Cue Desk")
+                    .tooltip(
+                        "Cue Desk: launch the next section on the downbeat while the song plays",
+                    );
+                let plus = egui::Rect::from_center_size(
+                    header.right_center() - egui::vec2(HEADER_INSET + 10.0, 0.0),
+                    egui::vec2(20.0, 20.0),
+                );
+                let cue = egui::Rect::from_min_size(
+                    egui::pos2(
+                        plus.left() - HEADER_INSET - cue_button.width(ui),
+                        plus.top(),
+                    ),
+                    egui::vec2(cue_button.width(ui), 20.0),
+                );
                 if section_time_locked {
                     let at = if roomy {
-                        header.right_center() - egui::vec2(72.0, 0.0)
+                        cue.left_center() - egui::vec2(6.0, 0.0)
                     } else {
                         header.left_center() + egui::vec2(8.0, 0.0)
                     };
@@ -611,29 +623,9 @@ Right-click: set a punch locator or add a marker",
                         role::SOLO,
                     );
                 }
-                let cue = egui::Rect::from_center_size(
-                    header.right_center() - egui::vec2(48.0, 0.0),
-                    egui::vec2(34.0, (sections_h - 4.0).max(16.0)),
-                );
-                if ui
-                    .put(
-                        cue,
-                        Button::new("Cue")
-                            .small()
-                            .toggled(self.cue_panel_open, role::ACCENT, OnStyle::Tint)
-                            .accessible_label("Cue Desk")
-                            .tooltip(
-                                "Cue Desk: launch the next section on the downbeat while the song plays",
-                            ),
-                    )
-                    .clicked()
-                {
+                if ui.put(cue, cue_button).clicked() {
                     self.cue_panel_open = !self.cue_panel_open;
                 }
-                let plus = egui::Rect::from_center_size(
-                    header.right_center() - egui::vec2(16.0, 0.0),
-                    egui::vec2(24.0, (sections_h - 4.0).max(16.0)),
-                );
                 let append = project.markers.iter().any(|m| m.tick == playhead_tick);
                 if ui
                     .put(
@@ -657,6 +649,7 @@ Right-click: set a punch locator or add a marker",
                     self.add_song_section(project, tick, &mut out);
                     *editor_focus = EditorFocus::Timeline;
                 }
+                ui.advance_cursor_after_rect(header);
                 ui.allocate_exact_size(
                     egui::vec2(ruler_viewport_rect.width(), sections_h),
                     // Keyboard targets belong to the sections, not this pointer surface.
@@ -673,13 +666,13 @@ Right-click: set a punch locator or add a marker",
                     egui::Sense::hover(),
                 );
                 ui.painter()
-                    .rect_filled(name_rect, 0.0, theme::palette::BG0);
+                    .rect_filled(name_rect, 0.0, theme::palette::bg0());
                 ui.painter().text(
                     name_rect.left_center() + egui::vec2(8.0, 0.0),
                     egui::Align2::LEFT_CENTER,
                     "Tempo",
                     egui::FontId::proportional(12.0),
-                    theme::palette::TEXT_MUTED,
+                    theme::palette::text_muted(),
                 );
                 ui.allocate_exact_size(
                     egui::vec2(ruler_viewport_rect.width(), tempo_lane::HEIGHT),
@@ -699,13 +692,13 @@ Right-click: set a punch locator or add a marker",
                 let (name_rect, _) =
                     ui.allocate_exact_size(egui::vec2(gutter_width, 22.0), egui::Sense::hover());
                 ui.painter()
-                    .rect_filled(name_rect, 0.0, theme::palette::BG0);
+                    .rect_filled(name_rect, 0.0, theme::palette::bg0());
                 ui.painter().text(
                     name_rect.left_center() + egui::vec2(8.0, 0.0),
                     egui::Align2::LEFT_CENTER,
                     "Meter",
                     egui::FontId::proportional(12.0),
-                    theme::palette::TEXT_MUTED,
+                    theme::palette::text_muted(),
                 );
                 ui.allocate_exact_size(
                     egui::vec2(ruler_viewport_rect.width(), 22.0),
@@ -794,6 +787,16 @@ Right-click: set a punch locator or add a marker",
         #[cfg(test)]
         {
             self.last_tracks_viewport = (_tracks.inner_rect, given_bottom);
+            self.last_bar_one = [
+                Some(ruler_viewport_rect),
+                Some(section_response.rect),
+                tempo_response.as_ref().map(|r| r.rect),
+                meter_response.as_ref().map(|r| r.rect),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|row| (row.left(), lanes_viewport.left()))
+            .collect();
         }
         // Scrolled down, the top edge cuts through a track row. A short shade
         // there says "more above" instead of leaving a stray sliver of buttons.

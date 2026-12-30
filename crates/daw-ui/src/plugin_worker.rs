@@ -111,19 +111,28 @@ fn configure_worker_group(command: &mut Command) {
 #[cfg(not(unix))]
 fn configure_worker_group(_command: &mut Command) {}
 
+/// `kill` for the process group led by `leader`.
+///
+/// The `--` is what makes this safe. Without it, procps `kill` (Debian and
+/// Ubuntu) reads `-1234` as an option and keeps only its first digit, so the
+/// signal goes to `-1`: every process the user owns.
+#[cfg(unix)]
+fn signal_group(signal: &str, leader: u32) -> Command {
+    let mut command = Command::new("kill");
+    command
+        .args([&format!("-{signal}"), "--", &format!("-{leader}")])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    command
+}
+
 /// Kills a worker and every child it spawned (e.g. ffmpeg). On Unix the
 /// worker is started in its own process group; on Windows taskkill /T walks
 /// the tree. Falls back to killing the worker process itself.
 fn kill_worker_tree(process: &mut std::process::Child) {
     #[cfg(unix)]
     {
-        let pid = process.id();
-        let _ = Command::new("kill")
-            .arg("-KILL")
-            .arg(format!("-{pid}"))
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
+        let _ = signal_group("KILL", process.id()).status();
     }
     #[cfg(windows)]
     {
@@ -1302,6 +1311,82 @@ pub fn scan() -> Vec<DiscoveredClapPlugin> {
 mod tests {
     use super::*;
 
+    /// Fails before any real signal is sent if the group's number could be
+    /// read as `-1`, "every process I own". Signal 0 only asks whether the
+    /// target exists and delivers nothing, so this is harmless even when the
+    /// command is wrong: no group can have this number (it is above every
+    /// system's limit), while "everything" always exists.
+    #[cfg(unix)]
+    fn assert_group_number_is_read_whole() {
+        let command = signal_group("0", 1_999_999_999);
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args, ["-0", "--", "-1999999999"]);
+        let mut command = command;
+        assert!(
+            !command.status().unwrap().success(),
+            "kill found a group that cannot exist, so it reached other processes"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopping_a_worker_ends_its_helpers_and_nothing_else() {
+        use std::io::{BufRead, BufReader};
+
+        // Nothing below runs unless the command is known to stay in its group.
+        assert_group_number_is_read_whole();
+        let exists = |pid: u32| {
+            Command::new("kill")
+                .args(["-0", "--", &pid.to_string()])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        // Another program of the user's, in a group of its own.
+        let mut bystander = Command::new("sleep");
+        bystander.arg("60");
+        configure_worker_group(&mut bystander);
+        let mut bystander = bystander.spawn().unwrap();
+        // A worker with a helper process, as an export has ffmpeg.
+        let mut worker = Command::new("sh");
+        worker
+            .args(["-c", "sleep 60 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped());
+        configure_worker_group(&mut worker);
+        let mut worker = worker.spawn().unwrap();
+        let mut line = String::new();
+        BufReader::new(worker.stdout.take().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        let helper: u32 = line.trim().parse().unwrap();
+        assert!(exists(helper));
+
+        kill_worker_tree(&mut worker);
+
+        // The helper is reparented and reaped by the system, not by this test.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while exists(helper) && !is_zombie(helper) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let helper_ended = !exists(helper) || is_zombie(helper);
+        let bystander_lives = bystander.try_wait().unwrap().is_none();
+        let _ = bystander.kill();
+        let _ = bystander.wait();
+        assert!(helper_ended, "the worker's helper was left running");
+        assert!(bystander_lives, "an unrelated program was stopped");
+    }
+
+    /// Ended, but not yet collected by its new parent (containers without an
+    /// init process never collect it).
+    #[cfg(unix)]
+    fn is_zombie(pid: u32) -> bool {
+        Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .is_ok_and(|out| out.stdout.trim_ascii_start().starts_with(b"Z"))
+    }
+
     #[test]
     fn mcp_worker_exit_and_stall_are_contained() {
         // Run the fixture only in a spawned copy of this test executable.
@@ -1311,6 +1396,8 @@ mod tests {
             Ok("stall") => std::thread::sleep(Duration::from_secs(30)),
             _ => {}
         }
+        #[cfg(unix)]
+        assert_group_number_is_read_whole();
         for (mode, timeout, kind) in [
             ("exit", Duration::from_secs(10), io::ErrorKind::Other),
             ("stall", Duration::from_millis(250), io::ErrorKind::TimedOut),

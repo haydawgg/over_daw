@@ -132,7 +132,7 @@ impl TimelineView {
             self.file_drop_target = Some((track, tick));
             if self.browser_file_dragging || ui.input(|input| !input.raw.hovered_files.is_empty()) {
                 ui.painter()
-                    .rect_filled(rect, 2.0, theme::role::ACCENT.gamma_multiply(0.18));
+                    .rect_filled(rect, 2.0, theme::role::accent().gamma_multiply(0.18));
                 let x = rect.left() + tick as f32 * px_per_tick;
                 ui.painter().vline(
                     x,
@@ -167,7 +167,7 @@ impl TimelineView {
                     egui::pos2(last_rect.right(), last_rect.bottom() + 28.0),
                 );
                 ui.painter()
-                    .rect_filled(zone, 2.0, theme::role::ACCENT.gamma_multiply(0.18));
+                    .rect_filled(zone, 2.0, theme::role::accent().gamma_multiply(0.18));
                 ui.painter().text(
                     egui::pos2(zone.left() + 6.0, zone.center().y),
                     egui::Align2::LEFT_CENTER,

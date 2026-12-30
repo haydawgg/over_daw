@@ -25,7 +25,7 @@ fn sound_field_sits_in_the_mixer_and_cue_desk_by_the_sections() {
         // Sound Field: the Mixer header's Faders | Field toggle.
         w.view(true);
         w.settle();
-        let field = w.find("Field");
+        let field = w.segment("Field");
         w.click_at(field.center());
         w.settle();
         assert!(w.app.mixer.field_mode);
@@ -36,7 +36,7 @@ fn sound_field_sits_in_the_mixer_and_cue_desk_by_the_sections() {
                 .any(|(label, _, _)| label.starts_with("Stereo field")),
             "the field replaces the strips"
         );
-        let faders = w.find("Faders");
+        let faders = w.segment("Faders");
         w.click_at(faders.center());
         w.settle();
         assert!(!w.app.mixer.field_mode);
@@ -97,6 +97,29 @@ fn a_short_window_keeps_a_visible_track_row_with_or_without_the_cue_desk() {
                 "{width}x{height} cue={cue}: only {} of the tracks shows",
                 tracks.height()
             );
+        }
+    }
+}
+
+/// The ruler, sections and tempo rows are laid out apart from the lanes, after
+/// buttons placed by hand in the header column. Bar 1 has to land on the same
+/// pixel in all of them, or every clip looks early or late.
+#[test]
+fn the_ruler_sections_and_tempo_rows_start_exactly_above_the_lanes() {
+    for (width, height) in [(1440., 900.), (1280., 800.), (900., 600.), (600., 480.)] {
+        for tempo in [false, true] {
+            let mut w = Window::new(width, height);
+            w.view(false);
+            w.app.timeline.tempo_lane.visible = tempo;
+            w.settle();
+            let rows = &w.app.timeline.last_bar_one;
+            assert_eq!(rows.len(), if tempo { 4 } else { 2 });
+            for (row, (left, lanes)) in rows.iter().enumerate() {
+                assert!(
+                    (left - lanes).abs() < 0.1,
+                    "{width}x{height} tempo={tempo}: row {row} starts at {left}, the lanes at {lanes}"
+                );
+            }
         }
     }
 }
@@ -180,7 +203,7 @@ fn release_regression_record_into_timeline_from_mixer_reveals_destination() {
     w.app.selected_track_id = Some(edited);
     w.app.set_desk_open(true);
     w.settle();
-    w.click_at(w.find("● Record into timeline").center());
+    w.click_at(w.find("Record into Timeline").center());
     w.settle();
     assert!(!w.app.desk.open);
     assert_eq!(w.app.selected_track_id, Some(armed));
@@ -233,7 +256,7 @@ fn field_two_axis_touch_drag_returns_pan_and_gain_to_the_audible_mix() {
     let mut w = Window::new(1280., 800.);
     w.view(true);
     w.settle();
-    w.click_at(w.find("Field").center());
+    w.click_at(w.segment("Field").center());
     w.settle();
     let id = w.app.project.tracks[0].id;
     w.app.selected_track_id = Some(id);

@@ -403,7 +403,7 @@ impl DawApp {
                      sync app saved it since. Replacing it keeps that version as a copy \
                      in the same folder."
                 ))
-                .color(crate::theme::palette::TEXT_MUTED),
+                .color(crate::theme::palette::text_muted()),
             );
             ui.add_space(12.0);
             crate::theme::footer(ui, |ui| {

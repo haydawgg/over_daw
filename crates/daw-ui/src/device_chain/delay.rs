@@ -139,7 +139,7 @@ fn grid_picker(
             });
         ui.label(
             egui::RichText::new(format!("{millis:.1} ms"))
-                .color(role::ACCENT)
+                .color(role::accent())
                 .strong(),
         );
         theme::caption(ui, &format!("at {bpm:.1} BPM"));
@@ -147,7 +147,7 @@ fn grid_picker(
             ui.label(
                 egui::RichText::new(duck_label(db))
                     .size(12.0)
-                    .color(palette::TEXT),
+                    .color(palette::text()),
             );
         }
     });
@@ -182,7 +182,7 @@ fn delay_slider(
             let color = if live.is_some() {
                 role::AUTO_PARAM
             } else {
-                palette::TEXT
+                palette::text()
             };
             ui.label(egui::RichText::new(label).size(12.0).color(color));
         });
@@ -225,7 +225,7 @@ fn echo_map(ui: &mut egui::Ui, spacing: f64, feedback: f32, reduction: Option<f3
         return;
     }
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, 4., palette::WELL);
+    p.rect_filled(rect, 4., palette::well());
     let chart = rect.shrink2(egui::vec2(10., if compact { 2. } else { 7. }));
     let width = chart.width() - if compact { 0. } else { 92. };
     for i in 0..=4 {
@@ -235,7 +235,11 @@ fn echo_map(ui: &mut egui::Ui, spacing: f64, feedback: f32, reduction: Option<f3
             chart.y_range(),
             (
                 if i == 0 { 2. } else { 1. },
-                if i == 0 { palette::TEXT } else { palette::LINE },
+                if i == 0 {
+                    palette::text()
+                } else {
+                    palette::line()
+                },
             ),
         );
     }
@@ -248,7 +252,7 @@ fn echo_map(ui: &mut egui::Ui, spacing: f64, feedback: f32, reduction: Option<f3
         p.vline(
             x,
             chart.bottom() - chart.height() * level..=chart.bottom(),
-            (3., role::ACCENT),
+            (3., role::accent()),
         );
         level *= feedback;
     }
@@ -259,21 +263,21 @@ fn echo_map(ui: &mut egui::Ui, spacing: f64, feedback: f32, reduction: Option<f3
         egui::pos2(chart.right() - 78., chart.bottom() - 6.),
         egui::vec2(78., 5.),
     );
-    p.rect_filled(meter, 2., palette::LINE);
+    p.rect_filled(meter, 2., palette::line());
     p.rect_filled(
         egui::Rect::from_min_size(
             meter.min,
             egui::vec2(meter.width() * (reduction / 24.).clamp(0., 1.), 5.),
         ),
         2.,
-        role::ACCENT,
+        role::accent(),
     );
     p.text(
         chart.right_top(),
         egui::Align2::RIGHT_TOP,
         duck_label(reduction),
         egui::FontId::proportional(12.0),
-        palette::TEXT,
+        palette::text(),
     );
 }
 

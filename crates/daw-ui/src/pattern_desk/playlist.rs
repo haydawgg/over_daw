@@ -44,16 +44,23 @@ impl DawApp {
                 heading(ui, "Playlist");
                 self.pattern_actions(ui, time);
                 ui.separator();
-                for (tool, label, hint) in [
-                    (Tool::Select, "Select", "Click to select or drag a pattern to copy it"),
-                    (Tool::Paint, "Paint", "Drag across free bars to repeat the selected phrase"),
-                    (Tool::Erase, "Erase", "Remove whole MIDI clips touching these bars. Undo restores the stroke"),
-                ] {
-                    if ui.selectable_value(&mut self.desk.tool, tool, label)
-                        .on_hover_text(hint).clicked()
-                    {
-                        self.desk.gesture = None;
-                    }
+                if theme::segmented_with_tips(
+                    ui,
+                    "desk_tool",
+                    &mut self.desk.tool,
+                    &[
+                        (Tool::Select, "Select"),
+                        (Tool::Paint, "Paint"),
+                        (Tool::Erase, "Erase"),
+                    ],
+                    &[
+                        "Click to select or drag a pattern to copy it",
+                        "Drag across free bars to repeat the selected phrase",
+                        "Remove whole MIDI clips touching these bars. Undo restores the stroke",
+                    ],
+                    theme::Size::Medium,
+                ) {
+                    self.desk.gesture = None;
                 }
             });
             let columns = if ui.available_width() < 380. {
@@ -66,7 +73,7 @@ impl DawApp {
             let first = self.desk.first_bar;
             ui.horizontal_wrapped(|ui| {
                 if ui
-                    .add_enabled(first > 0, egui::Button::new("‹ Bars"))
+                    .add_enabled(first > 0, theme::Button::icon(theme::Icon::ChevronLeft).tooltip("Earlier bars"))
                     .clicked()
                 {
                     self.desk.first_bar = first.saturating_sub(columns);
@@ -75,12 +82,12 @@ impl DawApp {
                     ui,
                     format!("BARS {:02} — {:02}", first + 1, first + columns),
                 );
-                if ui.button("Bars ›").clicked() {
+                if ui.add(theme::Button::icon(theme::Icon::ChevronRight).tooltip("Later bars")).clicked() {
                     self.desk.first_bar =
                         first.saturating_add(columns).min(u64::from(u32::MAX) - 16);
                 }
                 if ui
-                    .add(crate::theme::Button::new("To source").small())
+                    .add(crate::theme::Button::new("To Source").small())
                     .clicked()
                 {
                     self.desk.first_bar = self
@@ -107,7 +114,7 @@ impl DawApp {
             ui.horizontal(|ui| {
                 ui.add_sized(
                     [label_w, 17.],
-                    egui::Label::new(RichText::new("CHANNEL").size(12.0).color(SOFT)).truncate(),
+                    egui::Label::new(RichText::new("CHANNEL").size(12.0).color(soft())).truncate(),
                 );
                 for bar in first..first + columns {
                     if ui
@@ -196,18 +203,18 @@ impl DawApp {
                                             && selected_row == Some(t.id)
                                     });
                                     let color = if selected {
-                                        MINT
+                                        mint()
                                     } else if b.is_some() {
                                         track_accent_color(t)
                                     } else if active_target {
                                         BRASS
                                     } else {
-                                        SLATE
+                                        slate()
                                     };
                                     let txt = if b.is_some() || active_target {
-                                        INK
+                                        ink()
                                     } else {
-                                        SOFT
+                                        soft()
                                     };
                                     let hint = if let Some(c) = b {
                                         format!("Select {} · {} · bar {}", c.name, t.name, bar + 1)
@@ -225,7 +232,7 @@ impl DawApp {
                                             .sense(egui::Sense::click_and_drag())
                                             .fill(color)
                                             .truncate()
-                                            .corner_radius(3),
+                                            .corner_radius(crate::theme::radius::XS),
                                         )
                                         .on_hover_text(&hint);
                                     response.widget_info(|| {
@@ -307,14 +314,14 @@ impl DawApp {
                     |c| source_label(&c.name, meter.position(c.start_tick)),
                 );
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(name).strong().color(PAPER));
+                ui.label(RichText::new(name).strong().color(paper()));
                 ui.label(format!("→  bar {}", dest.saturating_add(1)));
             });
             let plan = self.desk_place_plan(dest);
             if ui
                 .add_enabled(
                     plan.is_ok(),
-                    egui::Button::new(RichText::new("Place copy").strong()),
+                    egui::Button::new(RichText::new("Place Copy").strong()),
                 )
                 .on_hover_text(
                     "Keep the source and its routing. Undo removes only the new independent copy.",

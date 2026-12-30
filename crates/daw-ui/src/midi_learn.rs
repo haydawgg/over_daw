@@ -186,14 +186,14 @@ pub(crate) fn paint_learn_overlay(
     } else if mapped_badge.is_some() {
         crate::theme::alpha(crate::theme::role::MAPPED, 42)
     } else {
-        crate::theme::alpha(crate::theme::role::ACCENT, 28)
+        crate::theme::alpha(crate::theme::role::accent(), 28)
     };
     let stroke_color = if armed {
         crate::theme::role::LEARN_LINE
     } else if mapped_badge.is_some() {
         crate::theme::role::PLAYHEAD
     } else {
-        crate::theme::role::ACCENT.gamma_multiply(0.75)
+        crate::theme::role::accent().gamma_multiply(0.75)
     };
     painter.rect_filled(rect, 4.0, fill);
     painter.rect_stroke(
@@ -239,7 +239,7 @@ impl DawApp {
         }
         egui::Frame::new()
             .fill(crate::theme::alpha(crate::theme::role::LEARN_PANEL, 110))
-            .corner_radius(8.0)
+            .corner_radius(crate::theme::radius::MD)
             .inner_margin(egui::Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {

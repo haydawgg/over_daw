@@ -471,6 +471,13 @@ and removes the bus together. Stop playback or recording before creating it.
 
 On a Mac, use **⌘** for Ctrl and **⌥** for Alt.
 
+## Choosing a color theme
+
+**View > Appearance** has five dark themes: Midnight (the default), Graphite, Ember, Pine and Plum.
+Each brings its own accent color, or you can pick one yourself. The choice applies at once and comes
+back the next time you start OverDAW. Record, mute, solo, meter and track colors are the same in
+every theme.
+
 ## Record a specific passage with Auto Punch
 
 Hold **Ctrl+Shift** (**⌘⇧** on Mac) and drag on the arrangement ruler.

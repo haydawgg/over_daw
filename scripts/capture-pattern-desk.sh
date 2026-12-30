@@ -43,7 +43,7 @@ frames=[]
 def idle(n): frames.extend([{"x":16,"y":16}]*n)
 def click(target):
     frames.extend([{"target":target},{"target":target,"left":True},{"target":target}])
-idle(14); click("Kick step 2: off"); idle(10); click("Playlist"); idle(10); click("Place copy"); idle(14); click("Clip editor"); idle(10); click("Mixer"); idle(15); click("Rack"); idle(10)
+idle(14); click("Kick step 2: off"); idle(10); click("Playlist"); idle(10); click("Place Copy"); idle(14); click("Clip Editor"); idle(10); click("Mixer"); idle(15); click("Rack"); idle(10)
 open(sys.argv[1],"w").write(json.dumps(frames))
 PY
 OVERDAW_CAPTURE=- OVERDAW_CAPTURE_SIZE=1280x800 OVERDAW_CAPTURE_SCALE=1 OVERDAW_CAPTURE_SCRIPT="$profile/input.json" timeout 140 "$bin" --pattern-desk |

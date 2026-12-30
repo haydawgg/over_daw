@@ -163,9 +163,9 @@ impl DawApp {
                 let filter = prompt.filter.trim().to_lowercase();
                 let list_h = (height - if compact { 216. } else { 268. }).clamp(48., 166.);
                 egui::Frame::new()
-                    .fill(theme::palette::SUNKEN)
+                    .fill(theme::palette::sunken())
                     .inner_margin(6.)
-                    .corner_radius(5.)
+                    .corner_radius(crate::theme::radius::SM)
                     .show(ui, |ui| {
                         // Reserve the scrollbar gutter and give *all* rows
                         // the same width, independent of channel name length.
@@ -225,7 +225,7 @@ impl DawApp {
                                                 |ui| {
                                                     ui.set_width(output_width);
                                                     ui.add(egui::Label::new(
-                                                        egui::RichText::new(&output).color(theme::palette::TEXT_MUTED),
+                                                        egui::RichText::new(&output).color(theme::palette::text_muted()),
                                                     ).truncate()).on_hover_text(&output);
                                                 },
                                             );
@@ -260,7 +260,7 @@ impl DawApp {
                     egui::RichText::new(hint).color(if reason.is_some() && !pending_selection {
                         theme::role::ON_DANGER_CONTAINER
                     } else {
-                        theme::palette::TEXT_MUTED
+                        theme::palette::text_muted()
                     }),
                 );
                 ui.horizontal(|ui| {

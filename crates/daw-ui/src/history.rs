@@ -140,7 +140,7 @@ impl DawApp {
         let undo = self.edits.undo_labels(&self.project);
         let redo = self.edits.redo_labels(&self.project);
         if undo.is_empty() && redo.is_empty() {
-            ui.label(egui::RichText::new("No edits yet").color(theme::palette::TEXT_FAINT));
+            ui.label(egui::RichText::new("No edits yet").color(theme::palette::text_faint()));
             return None;
         }
         let mut jump = None;
@@ -150,7 +150,7 @@ impl DawApp {
                 // Undone steps (redo), furthest first, dimmed.
                 for (index, label) in redo.iter().enumerate().take(SHOWN).rev() {
                     let text = egui::RichText::new(label)
-                        .color(theme::palette::TEXT_FAINT)
+                        .color(theme::palette::text_faint())
                         .italics();
                     if ui
                         .add(egui::Button::selectable(false, text))
@@ -177,7 +177,7 @@ impl DawApp {
                     ui.label(
                         egui::RichText::new(format!("{} older edits", undo.len() - SHOWN))
                             .size(12.0)
-                            .color(theme::palette::TEXT_FAINT),
+                            .color(theme::palette::text_faint()),
                     );
                 }
                 ui.separator();

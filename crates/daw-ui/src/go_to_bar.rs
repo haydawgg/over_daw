@@ -91,7 +91,7 @@ impl DawApp {
                             "Bars 1–{last}  ·  Now {}",
                             meter.position(self.transport.playhead_tick)
                         ),
-                        theme::palette::TEXT_MUTED,
+                        theme::palette::text_muted(),
                     ));
                     None
                 } else {
@@ -105,7 +105,7 @@ impl DawApp {
                                 local.numerator,
                                 local.denominator
                             );
-                            ui.add(tip(preview, theme::role::DISPLAY));
+                            ui.add(tip(preview, theme::role::display()));
                             Some(tick)
                         }
                         Err(reason) => {
@@ -128,7 +128,7 @@ impl DawApp {
                         }
                         let region = self.project.transport.loop_region;
                         if region.enabled && target.is_some_and(|tick| tick >= region.end_tick) {
-                            ui.add(tip("Playback wraps".into(), theme::role::ACCENT))
+                            ui.add(tip("Playback wraps".into(), theme::role::accent()))
                                 .on_hover_text("This position is past the loop. Turn off Loop to play from here.");
                         }
                     });

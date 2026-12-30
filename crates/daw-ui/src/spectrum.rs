@@ -297,7 +297,7 @@ pub(crate) fn paint_eq_crosshair(
     let galley = painter.layout_no_wrap(
         label,
         egui::FontId::monospace(10.5),
-        crate::theme::palette::TEXT,
+        crate::theme::palette::text(),
     );
     let pill = align
         .anchor_size(text_pos, galley.size())
@@ -305,7 +305,7 @@ pub(crate) fn paint_eq_crosshair(
     painter.rect_filled(
         pill,
         4.0,
-        crate::theme::alpha(crate::theme::palette::BG0, 215),
+        crate::theme::alpha(crate::theme::palette::bg0(), 215),
     );
     painter.rect_stroke(
         pill,
@@ -316,7 +316,7 @@ pub(crate) fn paint_eq_crosshair(
     painter.galley(
         pill.min + egui::vec2(5.0, 2.0),
         galley,
-        crate::theme::palette::TEXT,
+        crate::theme::palette::text(),
     );
 }
 

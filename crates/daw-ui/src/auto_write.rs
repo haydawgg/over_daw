@@ -5,6 +5,7 @@
 //! from play start, and Trim offsets the existing points instead of
 //! replacing them.
 
+use crate::theme::PickerExt as _;
 use daw_core::{AutomationLane, ParamLane, Project};
 
 use crate::DawApp;
@@ -77,10 +78,9 @@ pub(crate) fn automation_mode_picker(
     };
     let mut changed = false;
     egui::ComboBox::from_id_salt(id_salt)
-        .icon(crate::theme::combo_icon)
         .selected_text(selected)
         .width(120.0)
-        .show_ui(ui, |ui| {
+        .show_picker(ui, |ui| {
             let global_label = format!("Global ({})", automation_mode_label(global));
             let modes = AUTOMATION_MODES
                 .iter()

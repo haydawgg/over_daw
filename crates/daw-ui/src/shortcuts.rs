@@ -1,5 +1,6 @@
 //! User bindings are sparse overrides. Missing entries follow registry defaults,
 //! including future additions. An explicit empty binding disables every alternate.
+use crate::theme::PickerExt as _;
 use crate::{CommandId as Id, DawApp, theme};
 use egui::{Context, Event, Key, KeyboardShortcut as Shortcut, Modifiers};
 use serde::{Deserialize, Serialize};
@@ -394,10 +395,9 @@ impl Editor {
             ui.weak("Preset");
             let mut choice = None;
             egui::ComboBox::from_id_salt("shortcut preset")
-                .icon(crate::theme::combo_icon)
                 .selected_text(self.preset_name())
                 .width(154.)
-                .show_ui(ui, |ui| {
+                .show_picker(ui, |ui| {
                     if ui
                         .selectable_label(self.preferences.current.is_empty(), "Default")
                         .clicked()
@@ -501,7 +501,7 @@ impl Editor {
         if let Some(id) = self.recording {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(
-                    theme::role::ACCENT,
+                    theme::role::accent(),
                     format!("Press a shortcut for {}", id.spec().label),
                 );
                 if ui.button("Cancel (Esc)").clicked() {
@@ -594,13 +594,13 @@ impl Editor {
                             egui::Align2::LEFT_CENTER,
                             *group,
                             egui::FontId::new(12.0, theme::semibold()),
-                            theme::palette::TEXT_MUTED,
+                            theme::palette::text_muted(),
                         );
                     }
                     let color = if *modified {
-                        theme::role::ACCENT
+                        theme::role::accent()
                     } else {
-                        theme::palette::TEXT
+                        theme::palette::text()
                     };
                     ui.scope_builder(
                         egui::UiBuilder::new()
@@ -635,9 +635,9 @@ impl Editor {
                         continue;
                     }
                     let color = if keys.is_empty() && !active {
-                        theme::palette::TEXT_MUTED
+                        theme::palette::text_muted()
                     } else {
-                        theme::role::ACCENT
+                        theme::role::accent()
                     };
                     let button = egui::Button::new(
                         egui::RichText::new(text)

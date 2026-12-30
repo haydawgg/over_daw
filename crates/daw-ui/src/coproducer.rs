@@ -554,7 +554,7 @@ impl DawApp {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add(
-                        theme::Button::new("×")
+                        theme::Button::icon(theme::Icon::Close)
                             .small()
                             .kind(theme::Kind::Ghost)
                             .tooltip("Close Co-Producer"),
@@ -565,33 +565,33 @@ impl DawApp {
                     producer.ideas_open = false;
                 }
                 if producer.enabled {
-                    ui.colored_label(theme::role::ACCENT, "AI enabled");
+                    ui.colored_label(theme::role::accent(), "AI enabled");
                 }
             });
         });
         if !producer.visible() {
             return;
         }
-        ui.horizontal_wrapped(|ui| {
-            for (tab, label) in [
+        let review = if producer.preview.is_some() {
+            "Review •"
+        } else {
+            "Review"
+        };
+        if theme::segmented(
+            ui,
+            "producer_tabs",
+            &mut producer.tab,
+            &[
                 (Ideas, "Ideas"),
-                (
-                    Review,
-                    if producer.preview.is_some() {
-                        "Review •"
-                    } else {
-                        "Review"
-                    },
-                ),
+                (Review, review),
                 (History, "History"),
                 (Setup, "Setup"),
-            ] {
-                if ui.selectable_value(&mut producer.tab, tab, label).changed() {
-                    producer.ideas_open = tab == Ideas;
-                    producer.panel_open = tab != Ideas;
-                }
-            }
-        });
+            ],
+            theme::Size::Medium,
+        ) {
+            producer.ideas_open = producer.tab == Ideas;
+            producer.panel_open = producer.tab != Ideas;
+        }
         ui.separator();
         let tab = producer.tab;
         if tab == Review && self.coproducer.preview.is_some() {
@@ -676,7 +676,7 @@ impl DawApp {
         ui.horizontal(|ui| {
             let running = self.coproducer.is_running();
             let status = if !self.coproducer.enabled {
-                ("Stopped", theme::palette::TEXT_FAINT)
+                ("Stopped", theme::palette::text_faint())
             } else if !running {
                 ("Error", theme::role::DANGER)
             } else if self.coproducer.read_only {

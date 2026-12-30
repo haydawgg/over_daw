@@ -99,9 +99,17 @@ impl DawApp {
         let mut mode = self.coproducer.access_mode();
         ui.horizontal_wrapped(|ui| {
             ui.label("AI access");
-            ui.selectable_value(&mut mode, "read_only", "Read-Only Lock");
-            ui.selectable_value(&mut mode, "propose_only", "Propose only");
-            ui.selectable_value(&mut mode, "edit", "Edit");
+            crate::theme::segmented(
+                ui,
+                "ai_access",
+                &mut mode,
+                &[
+                    ("read_only", "Read-Only Lock"),
+                    ("propose_only", "Propose only"),
+                    ("edit", "Edit"),
+                ],
+                crate::theme::Size::Small,
+            );
         });
         if mode != self.coproducer.access_mode() {
             // Don't install a repair or revision requested with older permissions.

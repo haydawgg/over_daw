@@ -81,22 +81,22 @@ impl PianoRollView {
                 if self.show_raw_values {
                     let pitch = ui.label("Pitch (MIDI)");
                     responses.push(
-                        ui.add(egui::DragValue::new(&mut value.pitch).range(0..=127))
+                        ui.add(crate::theme::boxed(egui::DragValue::new(&mut value.pitch).range(0..=127)))
                             .labelled_by(pitch.id),
                     );
                     let start = ui.label("Start (ticks)");
                     responses.push(
                         ui.add(
-                            egui::DragValue::new(&mut value.start_tick)
-                                .range(0..=length.saturating_sub(1)),
+                            crate::theme::boxed(egui::DragValue::new(&mut value.start_tick)
+                                .range(0..=length.saturating_sub(1))),
                         )
                         .labelled_by(start.id),
                     );
                     let duration = ui.label("Length (ticks)");
                     responses.push(
                         ui.add(
-                            egui::DragValue::new(&mut value.duration_ticks)
-                                .range(1..=length.saturating_sub(value.start_tick).max(1)),
+                            crate::theme::boxed(egui::DragValue::new(&mut value.duration_ticks)
+                                .range(1..=length.saturating_sub(value.start_tick).max(1))),
                         )
                         .labelled_by(duration.id),
                     );
@@ -105,12 +105,12 @@ impl PianoRollView {
                     let scale = self.scale;
                     responses.push(
                         ui.add(
-                            egui::DragValue::new(&mut value.pitch)
+                            crate::theme::boxed(egui::DragValue::new(&mut value.pitch)
                                 .range(0..=127)
                                 .custom_formatter(move |v, _| {
                                     pitch_name_for_scale(v.round().clamp(0.0, 127.0) as u8, scale)
                                 })
-                                .custom_parser(|text| parse_pitch_name(text).map(f64::from)),
+                                .custom_parser(|text| parse_pitch_name(text).map(f64::from))),
                         )
                         .labelled_by(pitch.id),
                     );
@@ -124,7 +124,7 @@ impl PianoRollView {
                     let mut sub = pos.tick;
                     let bar_lbl = ui.label("Bar");
                     let bar_resp = ui
-                        .add(egui::DragValue::new(&mut bar).range(first_bar..=max_bars))
+                        .add(crate::theme::boxed(egui::DragValue::new(&mut bar).range(first_bar..=max_bars)))
                         .labelled_by(bar_lbl.id);
                     let base = meter.bar_tick(u64::from(bar - 1));
                     let next = meter.bar_tick(u64::from(bar));
@@ -132,15 +132,15 @@ impl PianoRollView {
                     let beat_lbl = ui.label("Beat");
                     let beat_resp = ui
                         .add(
-                            egui::DragValue::new(&mut beat)
-                                .range(1..=(next - base).div_ceil(ticks_per_beat) as u32),
+                            crate::theme::boxed(egui::DragValue::new(&mut beat)
+                                .range(1..=(next - base).div_ceil(ticks_per_beat) as u32)),
                         )
                         .labelled_by(beat_lbl.id);
                     let sub_lbl = ui.label("Tick");
                     let sub_resp = ui
                         .add(
-                            egui::DragValue::new(&mut sub)
-                                .range(0..=(ticks_per_beat.saturating_sub(1) as u32)),
+                            crate::theme::boxed(egui::DragValue::new(&mut sub)
+                                .range(0..=(ticks_per_beat.saturating_sub(1) as u32))),
                         )
                         .labelled_by(sub_lbl.id);
                     if bar_resp.changed() || beat_resp.changed() || sub_resp.changed() {
@@ -162,10 +162,10 @@ impl PianoRollView {
                     let len_lbl = ui.label("Length (beats)");
                     let len_resp = ui
                         .add(
-                            egui::DragValue::new(&mut beats)
+                            crate::theme::boxed(egui::DragValue::new(&mut beats)
                                 .range((1.0 / ticks_per_beat as f64)..=max_beats)
                                 .speed(0.05)
-                                .fixed_decimals(2),
+                                .fixed_decimals(2)),
                         )
                         .labelled_by(len_lbl.id);
                     if len_resp.changed() {
@@ -175,12 +175,12 @@ impl PianoRollView {
                     responses.push(len_resp);
                 }
                 let mut channel=value.channel.map_or(0,|ch|ch+1);
-                let response=ui.add(egui::DragValue::new(&mut channel).range(0..=16).prefix("Ch ")).on_hover_text("MIDI channel (0 uses the track default). Give overlapping MPE notes separate member channels.");
+                let response=ui.add(crate::theme::boxed(egui::DragValue::new(&mut channel).range(0..=16).prefix("Ch "))).on_hover_text("MIDI channel (0 uses the track default). Give overlapping MPE notes separate member channels.");
                 if response.changed(){value.channel=channel.checked_sub(1);}
                 responses.push(response);
                 let velocity = ui.label("Velocity");
                 responses.push(
-                    ui.add(egui::DragValue::new(&mut value.velocity).range(1..=127))
+                    ui.add(crate::theme::boxed(egui::DragValue::new(&mut value.velocity).range(1..=127)))
                         .labelled_by(velocity.id),
                 );
                 for response in responses {

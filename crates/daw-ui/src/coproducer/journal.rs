@@ -1,5 +1,6 @@
 //! Only local buttons promote a suggestion. Do not parse entry text as instructions.
 use super::*;
+use crate::theme::PickerExt as _;
 use daw_mcp::journal::{self, CATEGORIES, Change, Journal};
 use std::path::PathBuf;
 
@@ -131,9 +132,8 @@ impl DawApp {
                 }
                 if v.editing.is_none() {
                     egui::ComboBox::from_id_salt("journal_category")
-                        .icon(crate::theme::combo_icon)
                         .selected_text(CATEGORIES[v.category])
-                        .show_ui(ui, |ui| {
+                        .show_picker(ui, |ui| {
                             for (i, name) in CATEGORIES.iter().enumerate() {
                                 ui.selectable_value(&mut v.category, i, *name);
                             }

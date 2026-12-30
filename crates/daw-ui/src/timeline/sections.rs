@@ -32,7 +32,7 @@ pub(super) fn menu_entry(
 ) -> egui::Response {
     let mut label = label.into();
     if !enabled {
-        label = label.color(theme::palette::TEXT_FAINT);
+        label = label.color(theme::palette::text_faint());
     }
     let mut button = egui::Button::new(label);
     if !shortcut.is_empty() && enabled {
@@ -58,7 +58,7 @@ fn more_button(block: egui::Rect) -> Option<egui::Rect> {
 /// Section colours. Sections with the same name share a colour, so every
 /// Chorus reads as a chorus at a glance.
 const SECTION_COLORS: [egui::Color32; 6] = [
-    role::ACCENT,
+    role::SECTION,
     role::SOLO,
     role::METRONOME,
     role::MONITOR,
@@ -172,7 +172,7 @@ impl TimelineView {
                     egui::Label::new(
                         egui::RichText::new(&section.name)
                             .family(theme::semibold())
-                            .color(theme::palette::TEXT_BRIGHT)
+                            .color(theme::palette::text_bright())
                             .size(13.0),
                     )
                     .truncate(),
@@ -515,7 +515,7 @@ impl TimelineView {
 
         // Paint.
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, theme::palette::BG0);
+        painter.rect_filled(rect, 0.0, theme::palette::bg0());
         // The empty-lane hint shows on hover only, so it guides without
         // nagging projects that don't use sections.
         if blocks.is_empty() && response.hovered() {
@@ -524,7 +524,7 @@ impl TimelineView {
                 egui::Align2::LEFT_CENTER,
                 "No sections yet: click + to add one, or right-click here",
                 egui::FontId::proportional(12.0),
-                theme::palette::TEXT_FAINT,
+                theme::palette::text_faint(),
             );
         }
         let font = egui::FontId::new(12.0, theme::semibold());
@@ -539,7 +539,7 @@ impl TimelineView {
             let hovered = response.hover_pos().filter(|p| visible.contains(*p));
             let focused = ui.memory(|m| m.has_focus(section_id(section.marker_id)));
             let fill = theme::mix(
-                theme::palette::BG1,
+                theme::palette::bg1(),
                 color,
                 if lifted {
                     0.12
@@ -556,7 +556,7 @@ impl TimelineView {
                 painter.rect_stroke(
                     visible,
                     4.0,
-                    (if focused { 2.0 } else { 1.0 }, role::FOCUS),
+                    (if focused { 2.0 } else { 1.0 }, role::focus()),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -581,25 +581,25 @@ impl TimelineView {
                     Icon::MoreVert,
                     button.center(),
                     11.0,
-                    theme::palette::TEXT,
+                    theme::palette::text(),
                 );
                 right = button.left() - 3.;
             }
             let name = clipped.layout_no_wrap(
                 section.name.clone(),
                 font.clone(),
-                theme::palette::TEXT_BRIGHT,
+                theme::palette::text_bright(),
             );
             let bars = clipped.layout_no_wrap(
                 bar_span(&meter, section),
                 egui::FontId::proportional(12.0),
-                theme::palette::TEXT,
+                theme::palette::text(),
             );
             if left + name.size().x + bars.size().x + 12.0 <= right {
                 clipped.galley(
                     egui::pos2(right - bars.size().x, y - bars.size().y / 2.),
                     bars,
-                    theme::palette::TEXT,
+                    theme::palette::text(),
                 );
             }
             if right > left {
@@ -608,7 +608,7 @@ impl TimelineView {
                 text.galley(
                     egui::pos2(left, y - name.size().y / 2.),
                     name,
-                    theme::palette::TEXT_BRIGHT,
+                    theme::palette::text_bright(),
                 );
             }
         }
@@ -627,7 +627,7 @@ impl TimelineView {
                 lanes.vline(
                     edge,
                     lanes_viewport.y_range(),
-                    egui::Stroke::new(1.0, theme::role::FOCUS.gamma_multiply(0.5)),
+                    egui::Stroke::new(1.0, theme::role::focus().gamma_multiply(0.5)),
                 );
             }
         }
@@ -643,7 +643,7 @@ impl TimelineView {
             );
             painter.rect_filled(ghost, 4.0, theme::alpha(section_color(&section.name), 90));
             if let Some(tick) = drop_target {
-                let line = egui::Stroke::new(2.0, theme::role::FOCUS);
+                let line = egui::Stroke::new(2.0, theme::role::focus());
                 painter.vline(x(tick), rect.y_range(), line);
                 ui.painter().with_clip_rect(lanes_viewport).vline(
                     x(tick),

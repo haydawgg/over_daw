@@ -443,8 +443,8 @@ impl DawApp {
                                 .small()
                                 .toggled(
                                     self.keys.computer_keyboard_enabled,
-                                    role::ACCENT,
-                                    OnStyle::Solid,
+                                    role::accent(),
+                                    OnStyle::Tint,
                                 )
                                 .tooltip(format!(
                                     "Play notes with A–; on your keyboard.\n{} · {}",
@@ -648,21 +648,16 @@ impl DawApp {
             .max_height(window_height)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(!self.shortcuts.customize, "Reference")
-                        .clicked()
-                    {
-                        self.shortcuts.customize = false;
-                        self.shortcuts.cancel();
-                    }
-                    if ui
-                        .selectable_label(self.shortcuts.customize, "Customize")
-                        .clicked()
-                    {
-                        self.shortcuts.customize = true;
-                    }
-                });
+                if theme::segmented(
+                    ui,
+                    "shortcut_tabs",
+                    &mut self.shortcuts.customize,
+                    &[(false, "Reference"), (true, "Customize")],
+                    theme::Size::Medium,
+                ) && !self.shortcuts.customize
+                {
+                    self.shortcuts.cancel();
+                }
                 ui.separator();
                 if self.shortcuts.customize {
                     self.draw_binding_editor(ui, window_height);
@@ -687,7 +682,7 @@ impl DawApp {
                                                     egui::RichText::new(keys)
                                                         .monospace()
                                                         .size(12.0)
-                                                        .color(theme::palette::TEXT),
+                                                        .color(theme::palette::text()),
                                                 )
                                                 .wrap(),
                                             );
@@ -695,7 +690,7 @@ impl DawApp {
                                                 egui::Label::new(
                                                     egui::RichText::new(*action)
                                                         .size(12.0)
-                                                        .color(theme::palette::TEXT_MUTED),
+                                                        .color(theme::palette::text_muted()),
                                                 )
                                                 .wrap(),
                                             );

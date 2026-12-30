@@ -414,12 +414,12 @@ impl TimelineView {
             }
 
             let rp = ui.painter_at(ruler_viewport_rect);
-            rp.rect_filled(ruler_viewport_rect, 0.0, theme::palette::SUNKEN);
+            rp.rect_filled(ruler_viewport_rect, 0.0, theme::palette::sunken());
             if ruler_resp.has_focus() {
                 rp.rect_stroke(
                     ruler_viewport_rect,
                     2.0,
-                    egui::Stroke::new(2.0, theme::role::FOCUS),
+                    egui::Stroke::new(2.0, theme::role::focus()),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -457,7 +457,7 @@ impl TimelineView {
                         ruler_viewport_rect.bottom(),
                     ),
                 );
-                rp.rect_filled(band, 0.0, theme::role::ACCENT);
+                rp.rect_filled(band, 0.0, theme::role::accent());
             }
 
             if let Some((x0, x1)) = loop_new_preview {
@@ -494,9 +494,9 @@ impl TimelineView {
                     egui::Stroke::new(
                         if is_bar { 1.5 } else { 1.0 },
                         if is_bar {
-                            theme::grid::RULER_BAR
+                            theme::grid::ruler_bar()
                         } else {
-                            theme::grid::RULER_BEAT
+                            theme::grid::ruler_beat()
                         },
                     ),
                 );
@@ -508,7 +508,7 @@ impl TimelineView {
                         egui::Align2::LEFT_TOP,
                         format!("{bar_num}"),
                         egui::FontId::monospace(12.0),
-                        theme::grid::RULER_TEXT,
+                        theme::grid::ruler_text(),
                     );
                 }
             }
@@ -578,7 +578,7 @@ fn draw_meter_lane(
 ) -> bool {
     let rect = response.rect;
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 0.0, theme::palette::BG0);
+    painter.rect_filled(rect, 0.0, theme::palette::bg0());
     let points = std::iter::once(daw_core::SignaturePoint {
         tick: 0,
         signature: project.transport.time_signature,
@@ -595,7 +595,7 @@ fn draw_meter_lane(
         painter.vline(
             x,
             rect.y_range(),
-            egui::Stroke::new(1.5, theme::role::ACCENT),
+            egui::Stroke::new(1.5, theme::role::accent()),
         );
         painter.text(
             egui::pos2(x + 5.0, rect.center().y),
@@ -605,7 +605,7 @@ fn draw_meter_lane(
                 point.signature.numerator, point.signature.denominator
             ),
             egui::FontId::monospace(12.0),
-            theme::role::ACCENT,
+            theme::role::accent(),
         );
     }
     if locked {

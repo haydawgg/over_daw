@@ -157,7 +157,7 @@ impl DawApp {
                         }
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new("No results").color(palette::TEXT_MUTED),
+                                egui::RichText::new("No results").color(palette::text_muted()),
                             )
                             .truncate(),
                         );
@@ -286,7 +286,7 @@ impl DawApp {
             ui.label(
                 egui::RichText::new(format!("{}/{}", self.palette.selected + 1, count))
                     .size(12.0)
-                    .color(palette::TEXT_MUTED),
+                    .color(palette::text_muted()),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let run = ui.add_enabled(
@@ -303,7 +303,7 @@ impl DawApp {
                     egui::Label::new(
                         egui::RichText::new(detail)
                             .size(12.0)
-                            .color(palette::TEXT_MUTED),
+                            .color(palette::text_muted()),
                     )
                     .truncate(),
                 )
@@ -539,9 +539,9 @@ fn palette_row(
         return response;
     }
     let fill = if selected {
-        role::PRIMARY_CONTAINER
+        role::primary_container()
     } else if response.hovered() && entry.enabled {
-        palette::BG3
+        palette::bg3()
     } else {
         egui::Color32::TRANSPARENT
     };
@@ -551,14 +551,14 @@ fn palette_row(
         fill,
     );
     let base = if !entry.enabled {
-        palette::TEXT_MUTED
+        palette::text_muted()
     } else if selected {
-        role::ON_PRIMARY_CONTAINER
+        role::on_primary_container()
     } else {
-        palette::TEXT
+        palette::text()
     };
     let highlight = if entry.enabled {
-        role::ACCENT_HOVER
+        role::accent_hover()
     } else {
         base
     };
@@ -568,14 +568,14 @@ fn palette_row(
         let galley = ui.painter().layout_no_wrap(
             tag.to_owned(),
             typography::label_regular(),
-            palette::TEXT_FAINT,
+            palette::text_faint(),
         );
         // On the narrowest windows keep the name, and show the reason in
         // the footer, the hover text and the accessible name instead.
         if galley.size().x <= rect.width() * 0.55 {
             right -= galley.size().x;
             let pos = egui::pos2(right, rect.center().y - galley.size().y / 2.);
-            ui.painter().galley(pos, galley, palette::TEXT_FAINT);
+            ui.painter().galley(pos, galley, palette::text_faint());
             right -= 8.;
         }
     } else if !entry.shortcut.is_empty() {

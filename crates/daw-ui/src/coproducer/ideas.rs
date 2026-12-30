@@ -300,10 +300,13 @@ impl DawApp {
                 ..Default::default()
             };
         }
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.coproducer.arrangement_open, false, "Clip");
-            ui.selectable_value(&mut self.coproducer.arrangement_open, true, "Arrangement");
-        });
+        crate::theme::segmented(
+            ui,
+            "ideas_scope",
+            &mut self.coproducer.arrangement_open,
+            &[(false, "Clip"), (true, "Arrangement")],
+            crate::theme::Size::Small,
+        );
         ui.add_space(8.);
         if self.coproducer.arrangement_open {
             self.coproducer.arrangement.draw(
@@ -403,7 +406,7 @@ impl Sidebar {
                 .strong()
                 .color(passage.accent),
         );
-        ui.label(egui::RichText::new(&passage.detail).color(theme::palette::TEXT_MUTED));
+        ui.label(egui::RichText::new(&passage.detail).color(theme::palette::text_muted()));
         ui.add_space(12.);
         if let Some(msg) = blocked {
             ui.label(msg);
@@ -420,8 +423,8 @@ impl Sidebar {
             }
             ui.push_id((focus, index), |ui| {
                 egui::Frame::new()
-                    .fill(theme::palette::CARD)
-                    .corner_radius(9)
+                    .fill(theme::palette::card())
+                    .corner_radius(crate::theme::radius::MD)
                     .inner_margin(12)
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -429,7 +432,7 @@ impl Sidebar {
                         ui.add_space(4.);
                         ui.label(&idea.reason);
                         ui.add_space(5.);
-                        ui.colored_label(theme::role::ACCENT, &idea.change);
+                        ui.colored_label(theme::role::accent(), &idea.change);
                         ui.add_space(8.);
                         ui.horizontal(|ui| {
                             if ui
@@ -601,7 +604,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(labels.iter().any(|n| n == "Technical details"));
         assert!(!labels.iter().any(|n| n.contains("renders reused")));
-        assert!(labels.iter().any(|n| n == "▶ Original"));
+        assert!(labels.iter().any(|n| n == "Original"));
         assert_eq!(app.verification_status(&id).unwrap()["state"], "verified");
         let mut host = DawAppMcpAdapter {
             app: &mut app,

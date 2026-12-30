@@ -224,7 +224,7 @@ impl DawApp {
         let hint = ui.painter().layout(
             FIELD_HINT.to_owned(),
             FontId::proportional(12.),
-            MUTED,
+            muted(),
             ui.available_width(),
         );
         let h = (height - hint.size().y - ui.spacing().item_spacing.y).max(140.);
@@ -260,7 +260,7 @@ impl DawApp {
                 Align2::RIGHT_CENTER,
                 label,
                 FontId::monospace(10.5),
-                MUTED,
+                muted(),
             );
         }
         for (x, s) in [
@@ -304,7 +304,7 @@ impl DawApp {
                 .filter(|(_, s)| (Some(s.id) == source) == selected)
             {
                 let p = dots[n];
-                let c = if s.muted { MUTED } else { s.color };
+                let c = if s.muted { muted() } else { s.color };
                 let r = if selected { 14. } else { 11. };
                 if s.vca {
                     // A group handle: a bar across the centre, level only.
@@ -762,9 +762,9 @@ fn field_labels(
             let color = if priority {
                 FIELD
             } else if s.muted {
-                MUTED
+                muted()
             } else {
-                theme::palette::TEXT
+                theme::palette::text()
             };
             let name: String = s.name.chars().take(24).collect();
             let galley = painter.layout_no_wrap(name, FontId::proportional(12.0), color);
@@ -785,7 +785,7 @@ fn field_labels(
                 if plot.contains_rect(tag) && !used.iter().any(|r| r.intersects(tag)) {
                     used.push(tag.expand(2.));
                     painter.line_segment([*p, tag.clamp(*p)], (1., theme::alpha(s.color, 165)));
-                    painter.rect_filled(tag, 4., theme::palette::BG1);
+                    painter.rect_filled(tag, 4., theme::palette::bg1());
                     painter.galley(tag.min + vec2(5., 2.), galley, color);
                     break;
                 }

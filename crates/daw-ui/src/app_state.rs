@@ -162,6 +162,9 @@ pub(crate) struct Layout {
     pub(crate) tips_dismissed: bool,
     /// View > Reduce Motion (persisted in app settings).
     pub(crate) reduce_motion: bool,
+    /// View > Appearance (persisted in app settings).
+    pub(crate) appearance: crate::theme::themes::Appearance,
+    pub(crate) show_appearance: bool,
     pub(crate) tip_index: usize,
     pub(crate) window_title: String,
     /// Keyboard Shortcuts window (F1).

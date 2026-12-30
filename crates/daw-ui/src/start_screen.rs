@@ -47,7 +47,7 @@ fn lanes(starter: Option<Starter>) -> Vec<Lane> {
             (2, 0.22, 0.98, role::MUTE),
         ],
         Some(Starter::Record) => vec![(1, 0.02, 0.98, role::SOLO)],
-        None => vec![(1, 0.02, 0.3, role::ACCENT)],
+        None => vec![(1, 0.02, 0.3, role::accent())],
     }
 }
 
@@ -70,56 +70,60 @@ fn card(
     }
     let hot = response.hovered() || response.has_focus();
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 12.0, if hot { palette::BG2 } else { palette::CARD });
+    painter.rect_filled(
+        rect,
+        12.0,
+        if hot { palette::bg2() } else { palette::card() },
+    );
     painter.rect_stroke(
         rect,
         12.0,
         Stroke::new(
             1.0,
             if hot {
-                role::ACCENT
+                role::accent()
             } else {
-                palette::BORDER_STRONG
+                palette::BORDER_SOFT
             },
         ),
         StrokeKind::Inside,
     );
     let inner = rect.shrink(16.0);
     let preview = Rect::from_min_size(inner.min, vec2(inner.width(), 58.0));
-    painter.rect_filled(preview, 8.0, palette::BG0);
+    painter.rect_filled(preview, 9.0, palette::bg0());
     for &(row, from, to, color) in lanes {
         let top = preview.top() + 7.0 + row as f32 * 16.0;
         let lane = Rect::from_min_max(
             pos2(egui::lerp(preview.x_range(), from), top),
             pos2(egui::lerp(preview.x_range(), to), top + 12.0),
         );
-        painter.rect_filled(lane, 3.0, theme::mix(palette::BG1, color, 0.35));
+        painter.rect_filled(lane, 3.0, theme::mix(palette::bg1(), color, 0.35));
         painter.rect_stroke(lane, 3.0, Stroke::new(1.0, color), StrokeKind::Inside);
     }
     let mut y = preview.bottom() + 12.0;
     let title = painter.layout_no_wrap(
         title.to_owned(),
         FontId::new(15.0, theme::semibold()),
-        palette::TEXT,
+        palette::text(),
     );
     let detail = painter.layout_no_wrap(
         detail.to_owned(),
         FontId::monospace(12.0),
-        palette::TEXT_MUTED,
+        palette::text_muted(),
     );
     let title_h = title.size().y;
-    painter.galley(pos2(inner.left(), y), title, palette::TEXT);
+    painter.galley(pos2(inner.left(), y), title, palette::text());
     y += title_h + 3.0;
     let detail_h = detail.size().y;
-    painter.galley(pos2(inner.left(), y), detail, palette::TEXT_MUTED);
+    painter.galley(pos2(inner.left(), y), detail, palette::text_muted());
     y += detail_h + 8.0;
     let summary = painter.layout(
         summary.to_owned(),
         FontId::proportional(13.0),
-        palette::TEXT_MUTED,
+        palette::text_muted(),
         inner.width(),
     );
-    painter.galley(pos2(inner.left(), y), summary, palette::TEXT_MUTED);
+    painter.galley(pos2(inner.left(), y), summary, palette::text_muted());
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
@@ -145,13 +149,13 @@ fn recent_row(ui: &mut egui::Ui, path: &Path, width: f32) -> egui::Response {
     }
     let painter = ui.painter_at(rect);
     if response.hovered() || response.has_focus() {
-        painter.rect_filled(rect, 7.0, palette::BG2);
+        painter.rect_filled(rect, 5.0, palette::bg2());
     }
     if response.has_focus() {
         painter.rect_stroke(
             rect,
-            7.0,
-            Stroke::new(1.0, role::ACCENT),
+            5.0,
+            Stroke::new(1.0, role::accent()),
             StrokeKind::Inside,
         );
     }
@@ -160,13 +164,13 @@ fn recent_row(ui: &mut egui::Ui, path: &Path, width: f32) -> egui::Response {
         (
             name.to_owned(),
             FontId::new(13.0, theme::semibold()),
-            palette::TEXT,
+            palette::text(),
             0.0,
         ),
         (
             folder,
             FontId::proportional(12.0),
-            palette::TEXT_MUTED,
+            palette::text_muted(),
             19.0,
         ),
     ] {
@@ -184,7 +188,7 @@ fn recent_projects(ui: &mut egui::Ui, recent: &[PathBuf], choice: &mut Option<Ch
     if recent.is_empty() {
         ui.label(
             egui::RichText::new("Projects you open or save will appear here.")
-                .color(palette::TEXT_MUTED),
+                .color(palette::text_muted()),
         );
     }
     const SETUP_WIDTH: f32 = 92.;
@@ -227,7 +231,7 @@ fn recent_projects(ui: &mut egui::Ui, recent: &[PathBuf], choice: &mut Option<Ch
     ui.label(
         egui::RichText::new("Reuse the tracks and mix. Start with an empty timeline.")
             .size(12.0)
-            .color(palette::TEXT_MUTED),
+            .color(palette::text_muted()),
     );
 }
 
@@ -274,7 +278,7 @@ fn starting_points(ui: &mut egui::Ui, choice: &mut Option<Choice>) {
 fn start_footer(ui: &mut egui::Ui, at_launch: &mut bool, choice: &mut Option<Choice>) {
     ui.separator();
     ui.horizontal_wrapped(|ui| {
-        ui.label(egui::RichText::new("New here?").color(palette::TEXT_MUTED));
+        ui.label(egui::RichText::new("New here?").color(palette::text_muted()));
         if ui.link("Open the demo song").clicked() {
             *choice = Some(Choice::Demo);
         }
@@ -337,7 +341,7 @@ impl DawApp {
                     ui.label(
                         egui::RichText::new("What are you making?")
                             .font(FontId::new(24.0, theme::semibold()))
-                            .color(palette::TEXT),
+                            .color(palette::text()),
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -363,7 +367,7 @@ impl DawApp {
                     egui::Label::new(
                         egui::RichText::new(text)
                             .size(12.0)
-                            .color(palette::TEXT_MUTED),
+                            .color(palette::text_muted()),
                     )
                     .truncate(),
                 )

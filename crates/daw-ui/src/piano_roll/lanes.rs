@@ -36,7 +36,7 @@ impl PianoRollView {
         out: &mut PianoRollOutput,
     ) {
         let gp = ui.painter_at(gutter_rect);
-        gp.rect_filled(gutter_rect, 0.0, theme::palette::SUNKEN);
+        gp.rect_filled(gutter_rect, 0.0, theme::palette::sunken());
 
         let grid_top = gutter_rect.top() - scroll_y;
 
@@ -146,7 +146,7 @@ impl PianoRollView {
             let is_black = matches!(pitch % 12, 1 | 3 | 6 | 8 | 10);
             let is_active = active_key == Some(pitch);
             let mut fill = if is_active {
-                theme::role::ACCENT
+                theme::role::accent()
             } else if self.pitch_view_mode == PitchViewMode::DrumKit {
                 theme::keys::DRUM
             } else if is_black {
@@ -164,7 +164,7 @@ impl PianoRollView {
                     .unwrap_or(0.0)
                     .clamp(0.0, 1.0);
                 if flash > 0.0 {
-                    fill = theme::mix(fill, theme::role::ACCENT, flash * 0.75);
+                    fill = theme::mix(fill, theme::role::accent(), flash * 0.75);
                 }
             }
             if self.pitch_view_mode == PitchViewMode::Piano {
@@ -269,9 +269,9 @@ impl PianoRollView {
                     ),
                     0.0,
                     if is_root {
-                        theme::role::ACCENT
+                        theme::role::accent()
                     } else {
-                        theme::role::ACCENT.gamma_multiply(0.45)
+                        theme::role::accent().gamma_multiply(0.45)
                     },
                 );
                 // Scale-key dot on the bar (larger/brighter on the root).
@@ -281,7 +281,7 @@ impl PianoRollView {
                     if is_root {
                         theme::palette::HIGHLIGHT
                     } else {
-                        theme::palette::BG0
+                        theme::palette::bg0()
                     },
                 );
             }
@@ -305,14 +305,14 @@ impl PianoRollView {
                 gp.rect_filled(
                     egui::Rect::from_center_size(center, egui::vec2(27.0, 13.0)),
                     2.0,
-                    theme::palette::BG2,
+                    theme::palette::bg2(),
                 );
                 gp.text(
                     center,
                     egui::Align2::CENTER_CENTER,
                     format!("C{}", pitch as i8 / 12 - 1),
                     egui::FontId::monospace(12.0),
-                    theme::palette::TEXT,
+                    theme::palette::text(),
                 );
             }
         }
@@ -334,11 +334,11 @@ impl PianoRollView {
         out: &mut PianoRollOutput,
     ) {
         let vp = ui.painter_at(vel_rect);
-        vp.rect_filled(vel_rect, 2.0, theme::palette::WELL);
+        vp.rect_filled(vel_rect, 2.0, theme::palette::well());
         vp.rect_stroke(
             vel_rect,
             2.0,
-            egui::Stroke::new(1.0, theme::palette::LINE),
+            egui::Stroke::new(1.0, theme::palette::line()),
             egui::StrokeKind::Inside,
         );
 
@@ -435,7 +435,7 @@ impl PianoRollView {
 
         let accent = project
             .track(track_id)
-            .map_or(theme::role::ACCENT_HOVER, crate::track_accent_color);
+            .map_or(theme::role::accent_hover(), crate::track_accent_color);
         if let Some(clip) = project.clip(track_id, clip_id) {
             for note in &clip.notes {
                 let x = origin_x + (note.start_tick as f32) * px_per_tick;
@@ -456,7 +456,7 @@ impl PianoRollView {
                 let selected = self.selected_notes.contains(&note.id);
                 let out_of_bounds = note.start_tick >= clip_length_ticks;
                 let color = if out_of_bounds {
-                    theme::palette::DISABLED
+                    theme::palette::disabled()
                 } else if selected {
                     accent.lerp_to_gamma(theme::palette::HIGHLIGHT, 0.55)
                 } else {
@@ -539,11 +539,11 @@ impl PianoRollView {
             }
         }
         let vp = ui.painter_at(lane_rect);
-        vp.rect_filled(lane_rect, 2.0, theme::palette::WELL);
+        vp.rect_filled(lane_rect, 2.0, theme::palette::well());
         vp.rect_stroke(
             lane_rect,
             2.0,
-            egui::Stroke::new(1.0, theme::palette::LINE),
+            egui::Stroke::new(1.0, theme::palette::line()),
             egui::StrokeKind::Inside,
         );
 
@@ -727,7 +727,7 @@ impl PianoRollView {
 
         let accent = project
             .track(track_id)
-            .map_or(theme::role::ACCENT_HOVER, crate::track_accent_color);
+            .map_or(theme::role::accent_hover(), crate::track_accent_color);
         if lane == ControllerLane::PitchBend {
             // Center-zero line.
             let center_y = y_of(0);
@@ -736,7 +736,7 @@ impl PianoRollView {
                     egui::pos2(lane_rect.left(), center_y),
                     egui::pos2(lane_rect.right(), center_y),
                 ],
-                egui::Stroke::new(1.0, theme::palette::LINE_SOFT),
+                egui::Stroke::new(1.0, theme::palette::line_soft()),
             );
         }
         if let Some(clip) = project.clip(track_id, clip_id) {

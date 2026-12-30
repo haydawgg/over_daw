@@ -492,7 +492,7 @@ impl DawApp {
         let parked_count = self.recording.unsaved_takes.len();
         egui::Frame::new()
             .fill(crate::theme::role::DANGER_CONTAINER)
-            .corner_radius(8.0)
+            .corner_radius(crate::theme::radius::MD)
             .inner_margin(egui::Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -546,7 +546,7 @@ impl DawApp {
                     "These takes are the only copies of those performances. \
                      Deleting them can't be undone.",
                 )
-                .color(crate::theme::palette::TEXT_MUTED),
+                .color(crate::theme::palette::text_muted()),
             );
             ui.add_space(12.0);
             crate::theme::footer(ui, |ui| {

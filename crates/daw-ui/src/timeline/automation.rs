@@ -753,7 +753,7 @@ impl TimelineView {
         let color = if lane.enabled {
             param.color()
         } else {
-            theme::palette::TEXT_FAINT
+            theme::palette::text_faint()
         };
         painter.rect_filled(lane_rect, 0.0, theme::alpha(theme::palette::SHADOW, 120));
         let reference = match param {
@@ -793,7 +793,7 @@ impl TimelineView {
                         title.to_lowercase()
                     ),
                     egui::FontId::proportional(12.0),
-                    theme::palette::TEXT_MUTED,
+                    theme::palette::text_muted(),
                 );
             }
         } else {

@@ -5,6 +5,7 @@ pub(crate) mod facts;
 mod presets;
 pub(crate) use presets::PresetSettings;
 
+use crate::theme::PickerExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -407,11 +408,11 @@ fn plugin_star(ui: &mut egui::Ui, favorite: bool, name: &str) -> bool {
         "Add to favorites"
     });
     let color = if favorite {
-        theme::role::ACCENT
+        theme::role::accent()
     } else if response.hovered() {
-        theme::palette::TEXT
+        theme::palette::text()
     } else {
-        theme::palette::TEXT_FAINT
+        theme::palette::text_faint()
     };
     ui.painter().text(
         rect.center(),
@@ -604,7 +605,7 @@ impl DawApp {
                 ui.label(
                     egui::RichText::new("Drag onto Devices to add · ☆ keeps it at the top")
                         .small()
-                        .color(theme::palette::TEXT_MUTED),
+                        .color(theme::palette::text_muted()),
                 );
                 ui.add_space(4.0);
                 for (group_title, items) in &groups {
@@ -719,10 +720,9 @@ impl DawApp {
             ui.spacing_mut().item_spacing.x = 4.0;
             if !presets.is_empty() {
                 egui::ComboBox::from_id_salt("preset_choice")
-                    .icon(crate::theme::combo_icon)
                     .width(84.0)
                     .selected_text(index.checked_sub(1).map_or("Default", |i| presets[i].name))
-                    .show_ui(ui, |ui| {
+                    .show_picker(ui, |ui| {
                         ui.selectable_value(&mut index, 0, "Default");
                         for (i, p) in presets.iter().enumerate() {
                             ui.selectable_value(&mut index, i + 1, p.name);
@@ -761,7 +761,12 @@ impl DawApp {
                 action = Some(PluginRowAction::Load(payload.clone()));
             }
             if ui
-                .add(crate::theme::Button::new("+ Track").small())
+                .add(
+                    crate::theme::Button::new("Track")
+                        .with_icon(crate::theme::Icon::Plus)
+                        .accessible_label("+ Track")
+                        .small(),
+                )
                 .on_hover_text("Add a new track playing this instrument")
                 .clicked()
             {
@@ -900,9 +905,9 @@ impl DawApp {
         };
         let painter = ui.painter_at(zone);
         let stroke = if over {
-            egui::Stroke::new(2.0, theme::role::ACCENT)
+            egui::Stroke::new(2.0, theme::role::accent())
         } else {
-            egui::Stroke::new(1.0, theme::role::ACCENT.gamma_multiply(0.5))
+            egui::Stroke::new(1.0, theme::role::accent().gamma_multiply(0.5))
         };
         painter.rect_stroke(zone.shrink(2.0), 4.0, stroke, egui::StrokeKind::Inside);
         if over {
@@ -912,7 +917,7 @@ impl DawApp {
                 egui::Align2::CENTER_CENTER,
                 format!("{verb} {} on {target}", payload.label()),
                 theme::typography::label(),
-                theme::palette::TEXT,
+                theme::palette::text(),
             );
         }
         if over
@@ -1075,7 +1080,7 @@ impl DawApp {
                     ui.label(
                         egui::RichText::new("Click to audition · double-click inserts at the playhead · drag onto a track")
                             .small()
-                            .color(theme::palette::TEXT_MUTED),
+                            .color(theme::palette::text_muted()),
                     );
                 }
                 ui.add_space(4.0);
@@ -1094,7 +1099,7 @@ impl DawApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add(
-                                    theme::Button::new("×")
+                                    theme::Button::icon(theme::Icon::Close)
                                         .small()
                                         .tooltip("Remove this folder from the browser"),
                                 )
@@ -1190,7 +1195,7 @@ ui.horizontal(|ui| {
         egui::RichText::new(crate::mixer::format_db(self.samples.preview_gain))
             .small()
             .monospace()
-            .color(theme::palette::TEXT_FAINT),
+            .color(theme::palette::text_faint()),
     );
 });
                 }
@@ -1202,7 +1207,7 @@ ui.horizontal(|ui| {
                                 .small()
                                 .toggled(
                                     self.samples.show_favorites_only,
-                                    theme::role::ACCENT,
+                                    theme::role::accent(),
                                     theme::OnStyle::Tint,
                                 )
                                 .tooltip("Show only starred samples"),
@@ -1217,7 +1222,7 @@ ui.horizontal(|ui| {
                                 .small()
                                 .toggled(
                                     self.samples.match_tempo,
-                                    theme::role::ACCENT,
+                                    theme::role::accent(),
                                     theme::OnStyle::Tint,
                                 )
                                 .tooltip(
@@ -1235,7 +1240,7 @@ ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new("Scanning…")
                                 .small()
-                                .color(theme::palette::TEXT_MUTED),
+                                .color(theme::palette::text_muted()),
                         );
                     }
                 });
@@ -1360,7 +1365,7 @@ BrowserTab::Templates => {
                                     "No audio files found."
                                 })
                                 .small()
-                                .color(theme::palette::TEXT_MUTED),
+                                .color(theme::palette::text_muted()),
                             );
                             return;
                         }
@@ -1412,14 +1417,14 @@ BrowserTab::Templates => {
                                     let text = ui.painter().layout_no_wrap(
                                         known,
                                         font,
-                                        theme::palette::TEXT_MUTED,
+                                        theme::palette::text_muted(),
                                     );
                                     let right = ui.max_rect().right() - 4.0;
                                     let at = egui::pos2(
                                         right - text.size().x,
                                         ui.max_rect().center().y - text.size().y / 2.0,
                                     );
-                                    ui.painter().galley(at, text, theme::palette::TEXT_MUTED);
+                                    ui.painter().galley(at, text, theme::palette::text_muted());
                                     room = at.x - 8.0 - ui.cursor().left();
                                 }
                                 let mut hover = path.display().to_string();

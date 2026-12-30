@@ -186,7 +186,7 @@ impl DawApp {
                     egui::Frame::new()
                         .fill(theme::alpha(theme::role::SOLO, 24))
                         .inner_margin(4.)
-                        .corner_radius(4.)
+                        .corner_radius(crate::theme::radius::XS)
                         .show(ui, |ui| {
                             ui.add(
                                 egui::Label::new(
@@ -207,14 +207,18 @@ impl DawApp {
                 }
                 if viewing.is_some()
                     && first.is_none()
-                    && ui.small_button("Show staged clip").clicked()
+                    && ui
+                        .add(crate::theme::Button::new("Show staged clip").small())
+                        .clicked()
                 {
                     jump = Some((*track, *clip));
                 }
             }
             let note = marks.clip.zip(first);
             if let Some(((track, clip), _)) = note
-                && ui.small_button("Show first note change").clicked()
+                && ui
+                    .add(crate::theme::Button::new("Show first note change").small())
+                    .clicked()
             {
                 jump = Some((track, crate::SelectedClip::Midi(clip)));
             }
@@ -262,7 +266,7 @@ impl DawApp {
                             if partial {
                                 theme::role::SOLO
                             } else {
-                                theme::role::ACCENT
+                                theme::role::accent()
                             },
                             format!(
                                 "{} new · {} resolved · {} MIDI & layout check",
@@ -303,8 +307,8 @@ impl DawApp {
                     ui.add_space(3.0);
                     let height = (ui.ctx().content_rect().height() * 0.44).clamp(96., 380.);
                     egui::Frame::new()
-                        .fill(theme::palette::WELL)
-                        .corner_radius(8)
+                        .fill(theme::palette::well())
+                        .corner_radius(crate::theme::radius::MD)
                         .inner_margin(10)
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
@@ -437,7 +441,7 @@ impl DawApp {
 fn change_row(ui: &mut egui::Ui, row: &PreviewChange) {
     let (action, color) = match row.kind {
         ChangeKind::Add => ("Add", theme::role::ONLINE),
-        ChangeKind::Edit => ("Edit", theme::role::ACCENT),
+        ChangeKind::Edit => ("Edit", theme::role::accent()),
         ChangeKind::Remove => ("Remove", theme::role::DANGER),
     };
     let target = match (row.track_id, row.clip_id) {
@@ -456,7 +460,7 @@ fn change_row(ui: &mut egui::Ui, row: &PreviewChange) {
     for detail in &row.details {
         ui.horizontal_wrapped(|ui| {
             ui.add_space(if row.clip_id.is_some() { 28. } else { 14. });
-            ui.label(egui::RichText::new(detail).color(theme::palette::TEXT_MUTED));
+            ui.label(egui::RichText::new(detail).color(theme::palette::text_muted()));
         });
     }
 }

@@ -1,3 +1,4 @@
+use crate::theme::PickerExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -143,7 +144,7 @@ impl Default for AudioToMidiPanel {
 impl AudioToMidiPanel {
     fn draw_source_options(&mut self, ui: &mut egui::Ui) {
         let previous = self.mode;
-        egui::ComboBox::from_label("Source type").icon(crate::theme::combo_icon)
+        egui::ComboBox::from_label("Source type")
                             .selected_text(match self.mode {
                                 TranscriptionMode::SingleInstrument(_) => "Single instrument",
                                 TranscriptionMode::Melody => "Vocals / solo melody",
@@ -156,7 +157,7 @@ impl AudioToMidiPanel {
                                     "MuScriptor · experimental"
                                 }
                             })
-                            .show_ui(ui, |ui| {
+                            .show_picker(ui, |ui| {
                                 let single = match previous {
                                     TranscriptionMode::SingleInstrument(kind) => kind,
                                     _ => MidiStemKind::Other,
@@ -204,9 +205,8 @@ impl AudioToMidiPanel {
         ui.add_space(6.0);
         if let TranscriptionMode::SingleInstrument(kind) = &mut self.mode {
             egui::ComboBox::from_label("Instrument")
-                .icon(crate::theme::combo_icon)
                 .selected_text(kind.label())
-                .show_ui(ui, |ui| {
+                .show_picker(ui, |ui| {
                     for choice in [
                         MidiStemKind::Other,
                         MidiStemKind::Piano,
@@ -1173,7 +1173,7 @@ impl DawApp {
                         key_str
                     ))
                     .size(12.0)
-                    .color(crate::theme::palette::TEXT_MUTED),
+                    .color(crate::theme::palette::text_muted()),
                 );
                 for warning in &review.result.warnings {
                     ui.label(
@@ -1186,8 +1186,8 @@ impl DawApp {
                 // Batch 2: one-click GM SoundFont download when none is cached.
                 if self.audio_to_midi.soundfont_path.is_none() {
                     egui::Frame::new()
-                        .fill(crate::theme::palette::BG2)
-                        .corner_radius(6.0)
+                        .fill(crate::theme::palette::bg2())
+                        .corner_radius(crate::theme::radius::SM)
                         .inner_margin(egui::Margin::symmetric(8, 6))
                         .show(ui, |ui| {
                             ui.horizontal_wrapped(|ui| {
@@ -1274,8 +1274,8 @@ impl DawApp {
                     .show(ui, |ui| {
                         for (idx, stem) in review.result.stems.iter().enumerate() {
                             egui::Frame::new()
-                                .fill(crate::theme::palette::BG2)
-                                .corner_radius(6.0)
+                                .fill(crate::theme::palette::bg2())
+                                .corner_radius(crate::theme::radius::SM)
                                 .inner_margin(egui::Margin::symmetric(8, 6))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
@@ -1303,7 +1303,7 @@ impl DawApp {
                                                     bend_info
                                                 ))
                                                 .size(12.0)
-                                                .color(crate::theme::palette::TEXT_FAINT),
+                                                .color(crate::theme::palette::text_faint()),
                                             );
                                         });
                                         ui.with_layout(
@@ -1313,10 +1313,10 @@ impl DawApp {
                                                 egui::ComboBox::from_id_salt((
                                                     "a2m_inst_choice",
                                                     idx,
-                                                )).icon(crate::theme::combo_icon)
+                                                ))
                                                 .width(210.0)
                                                 .selected_text(choice_label(current))
-                                                .show_ui(ui, |ui| {
+                                                .show_picker(ui, |ui| {
                                                     if stem.extracted_drum_kit.is_some() {
                                                         ui.selectable_value(
                                                             current,
@@ -1456,9 +1456,9 @@ impl DawApp {
                         self.audio_to_midi.quantize_strength,
                         self.audio_to_midi.quantize_per_instrument,
                     );
-                    egui::ComboBox::from_id_salt("a2m_quantize_review").icon(crate::theme::combo_icon)
+                    egui::ComboBox::from_id_salt("a2m_quantize_review")
                         .selected_text(quantize_label(current.0, current.1))
-                        .show_ui(ui, |ui| {
+                        .show_picker(ui, |ui| {
                             for (strength, per_instrument) in
                                 [(0.0, false), (0.0, true), (0.5, false), (1.0, false)]
                             {
@@ -1511,14 +1511,14 @@ impl DawApp {
                      Vocals), transcribes each with pitch bend & dynamics, and lets you pick \
                      instruments before adding to your project.",
                 )
-                .color(crate::theme::palette::TEXT_MUTED),
+                .color(crate::theme::palette::text_muted()),
             );
             ui.add_space(8.0);
 
             if !cfg!(feature = "neural") {
                 egui::Frame::new()
-                    .fill(crate::theme::palette::CARD)
-                    .corner_radius(6.0)
+                    .fill(crate::theme::palette::card())
+                    .corner_radius(crate::theme::radius::SM)
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
                         ui.label(
@@ -1527,7 +1527,7 @@ impl DawApp {
                                  recordings convert best; check the result of a full mix by ear.",
                             )
                             .size(12.0)
-                            .color(crate::theme::palette::TEXT_MUTED),
+                            .color(crate::theme::palette::text_muted()),
                         );
                     });
                 ui.add_space(8.0);
@@ -1568,7 +1568,7 @@ impl DawApp {
                             );
                             ui.label(
                                 egui::RichText::new(name)
-                                    .color(crate::theme::palette::TEXT_MUTED),
+                                    .color(crate::theme::palette::text_muted()),
                             );
                             if ui.button("Browse…").clicked() {
                                 browse_clicked = true;

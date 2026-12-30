@@ -51,7 +51,7 @@ impl MixerView {
                     Button::new(*name)
                         .small()
                         .min_width(24.0)
-                        .toggled(current, role::ACCENT, OnStyle::Tint)
+                        .toggled(current, role::accent(), OnStyle::Tint)
                         .accessible_label(format!("Recall mix {name}"))
                         .tooltip(tip),
                 )
@@ -157,16 +157,20 @@ impl MixerView {
         let selected = *selected_track_id == Some(track.id);
         let accent = crate::track_accent_color(track);
         let strip = egui::Frame::new()
-            .fill(if selected { palette::BG3 } else { palette::BG2 })
+            .fill(if selected {
+                palette::bg3()
+            } else {
+                palette::bg2()
+            })
             .stroke(egui::Stroke::new(
                 1.0,
                 if selected {
                     accent
                 } else {
-                    theme::palette::STRIP_BORDER
+                    theme::palette::strip_border()
                 },
             ))
-            .corner_radius(4.0)
+            .corner_radius(crate::theme::radius::XS)
             .inner_margin(egui::Margin::symmetric(8, 6))
             .show(ui, |ui| {
                 ui.vertical(|ui| {
@@ -278,7 +282,7 @@ impl MixerView {
                                 ui.label(
                                     egui::RichText::new("Assign tracks from their Output menu")
                                         .size(12.0)
-                                        .color(palette::TEXT_FAINT),
+                                        .color(palette::text_faint()),
                                 );
                             }
                             for name in members {
@@ -286,7 +290,7 @@ impl MixerView {
                                     egui::Label::new(
                                         egui::RichText::new(name)
                                             .size(12.0)
-                                            .color(palette::TEXT_MUTED),
+                                            .color(palette::text_muted()),
                                     )
                                     .truncate(),
                                 );
@@ -337,9 +341,9 @@ impl MixerView {
                     .add(
                         egui::Label::new(theme::heading(&track.name).color(
                             if *selected_track_id == Some(track.id) {
-                                palette::TEXT
+                                palette::text()
                             } else {
-                                palette::TEXT_MUTED
+                                palette::text_muted()
                             },
                         ))
                         .truncate()

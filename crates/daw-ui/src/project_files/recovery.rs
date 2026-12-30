@@ -167,7 +167,7 @@ impl DawApp {
                 egui::RichText::new(
                     "OverDAW closed before your latest edits were saved. A recovery copy is available.",
                 )
-                .color(crate::theme::palette::TEXT_MUTED),
+                .color(crate::theme::palette::text_muted()),
             );
             if let Some(name) = self
                 .files
@@ -177,7 +177,7 @@ impl DawApp {
             {
                 ui.label(
                     egui::RichText::new(format!("Project: {name}"))
-                        .color(crate::theme::palette::TEXT),
+                        .color(crate::theme::palette::text()),
                 );
             }
             if let Some(saved_at) = self
@@ -191,7 +191,7 @@ impl DawApp {
                         "Snapshot saved {}",
                         daw_save::recovery::format_snapshot_time(saved_at)
                     ))
-                    .color(crate::theme::palette::TEXT_MUTED),
+                    .color(crate::theme::palette::text_muted()),
                 );
             }
             ui.add_space(12.0);

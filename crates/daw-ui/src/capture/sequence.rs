@@ -224,9 +224,9 @@ impl Sequence {
         // Compositor cursors are not part of a framebuffer. Display the input
         // location, including button state, even when rendering offscreen.
         let color = if frame.left || frame.right {
-            role::ACCENT
+            role::accent()
         } else {
-            palette::TEXT
+            palette::text()
         };
         ctx.debug_painter()
             .circle(pos, 5.0, color, (1.5, palette::SHADOW));

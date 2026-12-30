@@ -263,7 +263,7 @@ impl DawApp {
                         theme::Button::new("Devices below")
                             .small()
                             .kind(theme::Kind::Ghost)
-                            .toggled(on, theme::role::ACCENT, theme::OnStyle::Tint)
+                            .toggled(on, theme::role::accent(), theme::OnStyle::Tint)
                             .tooltip(CommandId::DevicesUnderEditor.hint(
                                 &ctx,
                                 if on {
@@ -290,7 +290,7 @@ impl DawApp {
                     ui.label(
                         egui::RichText::new(name)
                             .font(theme::typography::label())
-                            .color(theme::palette::TEXT_MUTED),
+                            .color(theme::palette::text_muted()),
                     );
                 }
             }
@@ -852,7 +852,7 @@ impl DawApp {
                                 ui.add_space(2.0);
                                 ui.label(
                                     egui::RichText::new(hint)
-                                        .color(theme::palette::TEXT_MUTED),
+                                        .color(theme::palette::text_muted()),
                                 );
                                 ui.add_space(12.0);
                                 ui.horizontal(|ui| {
@@ -1387,7 +1387,7 @@ impl DawApp {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
         }
         let color = if active {
-            theme::role::ACCENT
+            theme::role::accent()
         } else {
             theme::palette::BORDER
         };
@@ -1400,7 +1400,7 @@ impl DawApp {
             egui::Rect::from_center_size(divider.center(), egui::vec2(28.0, 3.0)),
             1.5,
             if active {
-                theme::role::ACCENT
+                theme::role::accent()
             } else {
                 theme::palette::BORDER_STRONG
             },
@@ -1449,7 +1449,7 @@ impl DawApp {
                     ui.label(
                         egui::RichText::new(CommandId::ToggleDevices.hint(ui.ctx(), "Switch keys"))
                             .small()
-                            .color(theme::palette::TEXT_FAINT),
+                            .color(theme::palette::text_faint()),
                     );
                 });
             });

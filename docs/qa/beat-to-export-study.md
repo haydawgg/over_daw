@@ -45,7 +45,7 @@ Read this aloud. Don't name buttons or menus.
 > 6. Fill out eight bars using the beat and its variation. Leave the first and fifth bars as you made them.
 > 7. Export the song to a WAV file on the desktop.
 
-**Recording-first variant** (Pattern Desk condition only, at the end): "Now record a short idea on the Lead Synth into the song." This checks that **● Record into timeline** and the armed track (named on the transport's recording button, and in an **ARMED** chip even when it is the selected track) lead people out of the desk correctly.
+**Recording-first variant** (Pattern Desk condition only, at the end): "Now record a short idea on the Lead Synth into the song." This checks that **Record into Timeline** and the armed track (named on the transport's recording button, and in an **ARMED** chip even when it is the selected track) lead people out of the desk correctly.
 
 ## Moderator rules
 
