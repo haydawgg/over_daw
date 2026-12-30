@@ -114,7 +114,7 @@ impl DawApp {
                         if state=="complete"&&cue["suggestion"]["action"]=="dynamic_eq"{
                             let key=ui.scope_id().with("depth");
                             let mut depth=ui.data(|d|d.get_temp::<f32>(key)).unwrap_or(2.5);
-                            ui.add(egui::Slider::new(&mut depth,0.5..=6.).text("Max cut").suffix(" dB"));
+                            ui.add(theme::ValueSlider::new(&mut depth,0.5..=6.).text("Max cut").suffix(" dB").fixed_decimals(1).step_by(0.1));
                             ui.data_mut(|d|d.insert_temp(key,depth));
                             if ui.button("Preview this cut").clicked(){
                                 let mut args=json!({"workflow":"harshness","target_track":cue["tracks"][0],"maximum_reduction_db":depth,"frequency_hz":cue["frequency_hz"]});
