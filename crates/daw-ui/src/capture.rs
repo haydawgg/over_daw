@@ -213,7 +213,6 @@ impl Capture {
             Scenario::Recording => 150,
             Scenario::Recorded => 190,
             Scenario::Stretch | Scenario::VocalTake => 90,
-            Scenario::Spectrum | Scenario::ExpandedEq | Scenario::Tuner => 120,
             Scenario::Loops => 200,
             Scenario::Spectrum | Scenario::ExpandedEq | Scenario::Tuner | Scenario::SoundField => {
                 120
