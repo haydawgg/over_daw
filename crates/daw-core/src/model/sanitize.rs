@@ -667,6 +667,13 @@ impl Project {
                 clip.source_window_secs = None;
                 repaired += 1;
             }
+            if clip
+                .unwarped_take_window
+                .is_some_and(|(_, secs)| !secs.is_finite())
+            {
+                clip.unwarped_take_window = None;
+                repaired += 1;
+            }
             for marker in &mut clip.warp_markers {
                 repaired += usize::from(finite64(&mut marker.source_secs, clip.offset_secs));
             }
@@ -1280,6 +1287,9 @@ fn repair_audio_clip(
     audio_clip.source_window_secs = audio_clip
         .source_window_secs
         .filter(|s| s.is_finite() && *s > 0.0);
+    audio_clip.unwarped_take_window = audio_clip
+        .unwarped_take_window
+        .filter(|(follow, secs)| secs.is_finite() && (*secs > 0.0 || (!follow && *secs == 0.0)));
     if loaded_format < 2 {
         migrate_full_span_loop_window(audio_clip, tempo);
     }

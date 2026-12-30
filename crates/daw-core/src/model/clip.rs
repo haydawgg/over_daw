@@ -794,6 +794,10 @@ pub struct AudioClip {
         skip_serializing_if = "Option::is_none"
     )]
     pub source_window_secs: Option<f64>,
+    /// Follow-tempo flag and source duration for takes from other files
+    /// after slicing a warped take. The active file's warp is not theirs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unwarped_take_window: Option<(bool, f64)>,
     /// Silence inserted on input overflow, as half-open source-file seconds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recording_gaps: Vec<(f64, f64)>,
@@ -1274,6 +1278,16 @@ impl AudioClip {
         } else {
             length.max(1)
         };
+        if !self.looped
+            && let Some((follow, seconds)) = &mut self.unwarped_take_window
+        {
+            if *follow {
+                *seconds *= length as f64 / self.length_ticks.max(1) as f64;
+            } else if length != self.length_ticks {
+                // Natural playback derives the new window from the timeline.
+                *seconds = 0.0;
+            }
+        }
         self.source_window_secs = if self.looped {
             self.source_window_secs
         } else if self.follow_tempo {
