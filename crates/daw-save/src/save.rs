@@ -21,6 +21,12 @@ pub struct FileStamp {
 }
 
 impl FileStamp {
+    /// Content check for recovery and rollback. Unlike a save conflict
+    /// check, a missing or unreadable file can never be a match.
+    pub(crate) fn matches_digest(path: &Path, digest: [u8; 32]) -> bool {
+        Self::read(path).is_some_and(|current| current.sha256 == digest)
+    }
+
     /// Reads the state of the file at `path`, or `None` when it cannot be
     /// read. Take it before loading the file: a change made in between then
     /// counts as somebody else's.

@@ -1,12 +1,14 @@
 //! Collect All: copy a project's media into its own folder.
 
+use sha2::{Digest, Sha256};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::JoinHandle;
 
 /// Bytes copied between two looks at the cancel flag.
-const COPY_CHUNK: u64 = 4 << 20;
+const COPY_CHUNK: usize = 128 << 10;
 
 /// How far a collection has come, shared with whoever is watching it.
 #[derive(Default)]
@@ -24,15 +26,74 @@ pub struct Collected {
     /// Sources that do not exist.
     pub missing: Vec<PathBuf>,
     /// The files this collection added to `Media/`.
-    added: Vec<PathBuf>,
+    added: Vec<PublishedCopy>,
+}
+
+#[derive(Debug)]
+struct PublishedCopy {
+    path: PathBuf,
+    staged: std::fs::Metadata,
+    digest: [u8; 32],
+}
+
+impl PublishedCopy {
+    // Names alone are not evidence of ownership. A different editor can
+    // replace a published copy or edit it before the job is accepted.
+    fn still_ours(&self, path: &Path) -> bool {
+        let Ok(now) = std::fs::symlink_metadata(path) else {
+            return false;
+        };
+        if !now.is_file() || now.len() != self.staged.len() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            (now.dev(), now.ino()) == (self.staged.dev(), self.staged.ino())
+        }
+        #[cfg(not(unix))]
+        {
+            matches!((now.created(), self.staged.created()), (Ok(a), Ok(b)) if a == b)
+        }
+    }
 }
 
 impl Collected {
     /// Takes the added files away again, for a project that will not use
     /// them. Best effort: a file somebody holds open stays.
     pub fn discard(self) {
-        for path in &self.added {
-            let _ = std::fs::remove_file(path);
+        for copy in self.added {
+            let path = &copy.path;
+            // Leave edited files in place even on volumes without hard links.
+            if !copy.still_ours(path) || !crate::FileStamp::matches_digest(path, copy.digest) {
+                continue;
+            }
+            // Never unlink a public path after checking it. Move it aside
+            // first, then verify the exact file we captured. Preserve an
+            // intervening replacement even if another writer took its name.
+            let Some(parent) = path.parent() else {
+                continue;
+            };
+            let Ok(private) = tempfile::Builder::new()
+                .prefix(".overdaw-rollback-")
+                .tempdir_in(parent)
+            else {
+                continue;
+            };
+            let held = private.path().join("copy");
+            if std::fs::rename(path, &held).is_err() {
+                continue;
+            }
+            if copy.still_ours(&held) && crate::FileStamp::matches_digest(&held, copy.digest) {
+                continue; // The private directory owns only our unchanged copy.
+            }
+            // Restore without clobbering a new file. A failed restore must
+            // leave the captured file intact for manual recovery.
+            if !std::fs::symlink_metadata(&held).is_ok_and(|m| m.is_file())
+                || std::fs::hard_link(&held, path).is_err()
+            {
+                let _ = private.keep();
+            }
         }
     }
 }
@@ -226,6 +287,7 @@ fn copy_all(
             progress.total.fetch_add(metadata.len(), Ordering::Relaxed);
         }
     }
+    let mut buffer = vec![0; COPY_CHUNK];
     for source in sources {
         if mapping.iter().any(|(existing, _)| existing == source) {
             continue;
@@ -286,19 +348,27 @@ fn copy_all(
             // looks collected (and a racing destination is never clobbered).
             let mut staged = daw_core::file_io::AtomicFile::create(&destination)?;
             let mut input = std::fs::File::open(source)?;
+            let mut hash = Sha256::new();
             loop {
                 if progress.cancelled.load(Ordering::Relaxed) {
                     return Err(cancelled());
                 }
-                let mut chunk = std::io::Read::take(&mut input, COPY_CHUNK);
-                let copied = std::io::copy(&mut chunk, staged.file_mut())?;
+                let copied = input.read(&mut buffer)?;
                 if copied == 0 {
                     break;
                 }
-                progress.copied.fetch_add(copied, Ordering::Relaxed);
+                staged.file_mut().write_all(&buffer[..copied])?;
+                hash.update(&buffer[..copied]);
+                progress.copied.fetch_add(copied as u64, Ordering::Relaxed);
             }
+            staged.file_mut().flush()?;
+            let metadata = staged.file_mut().metadata()?;
             staged.commit(false)?;
-            added.push(destination.clone());
+            added.push(PublishedCopy {
+                path: destination.clone(),
+                staged: metadata,
+                digest: hash.finalize().into(),
+            });
         }
         mapping.push((source.clone(), destination));
     }

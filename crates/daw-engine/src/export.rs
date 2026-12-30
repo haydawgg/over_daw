@@ -2107,9 +2107,13 @@ fn validate_destination(
     path: &Path,
     project_path: Option<&Path>,
 ) -> Result<(), ExportError> {
-    let mut protected = project_path
-        .into_iter()
-        .chain(project.tracks.iter().flat_map(|track| {
+    let project_dir = project_path.and_then(Path::parent);
+    // Direct engine callers may supply projects straight from disk. Protect
+    // inactive takes and frozen audio even when playback never opens them.
+    let protected = project
+        .tracks
+        .iter()
+        .flat_map(|track| {
             track.all_media_paths().map(Path::new).chain(
                 track
                     .clap_instrument
@@ -2118,7 +2122,7 @@ fn validate_destination(
                     .map(|plugin| Path::new(&plugin.bundle_path))
                     .filter(|path| !crate::clap_host::is_builtin_bundle(path)),
             )
-        }))
+        })
         .chain(
             project
                 .master_effects
@@ -2126,16 +2130,26 @@ fn validate_destination(
                 .map(|plugin| Path::new(&plugin.bundle_path))
                 .filter(|path| !crate::clap_host::is_builtin_bundle(path)),
         );
-    protected.try_for_each(|source| {
+    if let Some(song) = project_path
+        && paths_refer_to_same_file(path, song)?
+    {
+        return Err(ExportError::ProtectedDestination);
+    }
+    for source in protected {
         if paths_refer_to_same_file(path, source)? {
-            Err(ExportError::ProtectedDestination)
-        } else {
-            Ok(())
+            return Err(ExportError::ProtectedDestination);
         }
-    })?;
+        if let Some(folder) = project_dir
+            && source.is_relative()
+        {
+            let resolved = daw_core::file_io::project_media_path(folder, &source.to_string_lossy());
+            if paths_refer_to_same_file(path, &resolved)? {
+                return Err(ExportError::ProtectedDestination);
+            }
+        }
+    }
     // Match expand_for_plugin_in_reporting: relative samples and SoundFonts
     // belong to the project folder, not the export worker's working directory.
-    let project_dir = project_path.and_then(Path::parent);
     for sample in crate::sample_refs::project_sample_paths(project) {
         let source = match project_dir {
             Some(dir) => daw_core::file_io::project_media_path(dir, &sample),

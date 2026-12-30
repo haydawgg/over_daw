@@ -18,6 +18,7 @@ use crate::FileStamp;
 use daw_core::Project;
 use daw_core::file_io::write_atomically;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 /// Seconds between periodic snapshots while the project has unsaved edits.
 pub const SNAPSHOT_INTERVAL_SECS: f64 = 10.0;
@@ -138,7 +139,8 @@ pub struct RecoveryStore {
     next_save: f64,
     /// Background serialize-and-write of the latest snapshot. At most one
     /// runs at a time.
-    writer: Option<JoinHandle<std::io::Result<()>>>,
+    writer: Option<JoinHandle<std::io::Result<[u8; 32]>>>,
+    digest: Option<[u8; 32]>,
     /// The project as last written, so an unchanged (but still unsaved)
     /// project is not re-serialized on every tick. Cheap: tracks are
     /// shared copy-on-write with the live project.
@@ -206,6 +208,7 @@ impl RecoveryStore {
             previous_saved_at,
             next_save: 0.0,
             writer: None,
+            digest: None,
             last_written: None,
         })
     }
@@ -223,6 +226,7 @@ impl RecoveryStore {
             previous_lock: None,
             next_save: 0.0,
             writer: None,
+            digest: None,
             last_written: None,
         }
     }
@@ -364,7 +368,7 @@ impl RecoveryStore {
     }
 
     /// Whether the snapshot file on disk holds exactly `project`: the
-    /// last written state matches and the file still exists.
+    /// last written state matches and the file still holds the bytes we wrote.
     #[must_use]
     pub fn matches(&self, project: &Project) -> bool {
         self.writer.is_none()
@@ -373,6 +377,9 @@ impl RecoveryStore {
                 .as_ref()
                 .is_some_and(|last| !daw_core::unsaved_change(last, project))
             && self.path.is_file()
+            && self
+                .digest
+                .is_some_and(|hash| FileStamp::matches_digest(&self.path, hash))
     }
 
     /// Starts writing `project` (opened from or saved to `origin`, whose
@@ -409,7 +416,9 @@ impl RecoveryStore {
                 if let Some(dir) = path.parent() {
                     std::fs::create_dir_all(dir)?;
                 }
-                write_atomically(&path, &serde_json::to_vec(&backup)?, true)
+                let bytes = serde_json::to_vec(&backup)?;
+                write_atomically(&path, &bytes, true)?;
+                Ok(Sha256::digest(&bytes).into())
             });
         match spawned {
             Ok(handle) => {
@@ -435,7 +444,7 @@ impl RecoveryStore {
         if result.is_err() {
             self.last_written = None;
         }
-        Some(result)
+        Some(result.map(|hash| self.digest = Some(hash)))
     }
 
     /// Deletes this session's snapshot, after letting an in-flight write
