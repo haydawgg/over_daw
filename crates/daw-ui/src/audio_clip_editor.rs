@@ -27,6 +27,8 @@ pub struct AudioClipEditorOutput {
     pub relink_path: Option<PathBuf>,
     pub retry_path: Option<PathBuf>,
     pub clip_process: Option<ClipProcess>,
+    /// "Strip Silence…" was clicked.
+    pub strip_silence: bool,
     /// "Slice to New Sampler Track" was clicked.
     pub slice_to_sampler: bool,
     pub transcribe: Option<crate::CommandId>,
@@ -54,6 +56,8 @@ pub struct AudioClipEditor {
     span_secs: Option<f64>,
     /// Visible start offset within the clip's source window, in seconds.
     scroll_secs: f64,
+    /// Draw the real level instead of a quiet take made tall enough to read.
+    true_height: bool,
     drag: AudioEditorDrag,
     /// Warp markers snapshot at slip-drag start; each frame's markers are
     /// recomputed from it (see `daw_core::shifted_warp_markers`), so drag
@@ -112,8 +116,8 @@ impl AudioClipEditor {
         let meter = project.signature_map();
         let tempo = project.tempo_map();
 
-        // --- One toolbar row for what every take needs: gain, pitch and fades.
-        // Everything else is in the Audio menu, so the waveform keeps the space.
+        // --- One toolbar row for what every take needs: gain, pitch, fades and
+        // cleanup. The rest is under More, so the waveform keeps the space.
         let fade_ms = |ticks: u64, from_start: bool| -> String {
             let (a, b) = if from_start {
                 (
@@ -142,16 +146,6 @@ impl AudioClipEditor {
                 format!("{} on {track_name}", snapshot.name)
             };
             ui.strong(heading);
-            ui.separator();
-            ui.label(
-                egui::RichText::new(format!(
-                    "Start {}  ·  {}",
-                    meter.position(snapshot.start_tick),
-                    clip_length_label(&tempo, snapshot.start_tick, snapshot.length_ticks),
-                ))
-                .small()
-                .monospace(),
-            );
             ui.separator();
             ui.label("Clip Gain");
             let gain_resp = ui
@@ -268,11 +262,33 @@ impl AudioClipEditor {
             ui.weak(fade_ms(snapshot.fade_out_ticks, false));
 
             ui.separator();
+            if ui
+                .add(
+                    Button::new("Strip Silence…")
+                        .small()
+                        .tooltip("Preview and remove the quiet gaps in this clip"),
+                )
+                .clicked()
+            {
+                out.strip_silence = true;
+            }
+            for (label, process, tip) in [
+                (
+                    "Normalize",
+                    ClipProcess::Normalize,
+                    "Raise or lower the clip so its loudest moment reaches 0 dB",
+                ),
+                ("Reverse", ClipProcess::Reverse, "Play the clip backwards"),
+            ] {
+                if ui.add(Button::new(label).small().tooltip(tip)).clicked() {
+                    out.clip_process = Some(process);
+                }
+            }
             let more = ui.add(
-                Button::new("Audio")
+                Button::new("More")
                     .small()
                     .menu()
-                    .tooltip("Tempo, stretch, detune, processing and conversion for this clip"),
+                    .tooltip("Tempo, stretch, detune, warp and conversion for this clip"),
             );
             egui::Popup::menu(&more)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -340,15 +356,6 @@ impl AudioClipEditor {
 
             });
             ui.separator();
-            for (label, process) in [
-                ("Reverse", ClipProcess::Reverse),
-                ("Normalize (0 dBFS)", ClipProcess::Normalize),
-            ] {
-                if ui.button(label).clicked() {
-                    out.clip_process = Some(process);
-                    ui.close();
-                }
-            }
             ui.menu_button("Render Pitch Shift", |ui| {
                 for (label, st) in [
                     ("Down 1 Octave (−12 st)", -12_i8),
@@ -485,6 +492,9 @@ impl AudioClipEditor {
         let Some(clip) = project.audio_clip(track_id, clip_id).cloned() else {
             return;
         };
+        let color = project.track(track_id).map_or(theme::role::accent(), |t| {
+            crate::clip_accent_color(t, clip.color)
+        });
         let tempo = project.tempo_map();
         let buf = audio_cache.get_cached(Path::new(&clip.file_path)).cloned();
         let full_secs = buf
@@ -501,19 +511,56 @@ impl AudioClipEditor {
         let scroll = self.scroll_secs;
         let vis_start = clip.offset_secs + scroll; // source seconds at the left edge
 
-        // Zoom controls.
+        let source_peak = buf.as_ref().map_or(0., |b| {
+            window_peak(
+                &b.peaks,
+                clip.offset_secs / full_secs,
+                window_secs / full_secs,
+            )
+        });
+        let view_gain = if self.true_height {
+            1.
+        } else {
+            fit_height(source_peak)
+        };
+
+        // Where the clip is, then how it is shown.
         ui.horizontal(|ui| {
             // The full path and the gestures stay one hover away.
             let source = Path::new(&clip.file_path);
             let name = crate::project_files::media_name(source);
-            ui.weak(buf.as_ref().map_or_else(
+            let file = buf.as_ref().map_or_else(
                 || name.to_string(),
                 |b| format!("{name} · {} Hz · {:.2} s", b.sample_rate, b.duration_secs()),
-            ))
-            .on_hover_text(format!(
-                "{}\nCtrl+wheel zooms · drag the ruler to seek · Alt+drag slips · drag the fade handles",
+            );
+            let mut about = format!(
+                "Starts {}  ·  {}",
+                meter.position(clip.start_tick),
+                clip_length_label(&tempo, clip.start_tick, clip.length_ticks),
+            );
+            if source_peak > 0. {
+                about += &format!("  ·  peak {}", crate::mixer::format_db(source_peak * clip.gain));
+            }
+            ui.weak(about).on_hover_text(format!(
+                "{file}\n{}\nCtrl+wheel zooms · drag the ruler to seek · Alt+drag slips · drag the fade handles",
                 clip.file_path
             ));
+            ui.separator();
+            if ui
+                .add(
+                    Button::new("Fit Height")
+                        .small()
+                        .toggled(!self.true_height, theme::role::accent(), theme::OnStyle::Tint)
+                        .tooltip("Draw a quiet take taller so it is easy to read. The sound doesn't change."),
+                )
+                .clicked()
+            {
+                self.true_height = !self.true_height;
+            }
+            if view_gain > 1.05 {
+                ui.weak(format!("shown {view_gain:.1}× taller"));
+            }
+            ui.separator();
             if ui
                 .add(
                     Button::icon(Icon::Minus)
@@ -582,7 +629,7 @@ impl AudioClipEditor {
         wp.rect_stroke(
             wave_rect,
             4.0,
-            egui::Stroke::new(1.0, theme::role::WAVE_EDGE),
+            egui::Stroke::new(1.0, theme::alpha(color, 90)),
             egui::StrokeKind::Inside,
         );
 
@@ -646,17 +693,10 @@ impl AudioClipEditor {
             // seconds through the clip's warp curve, so stretched and
             // compressed segments render at their timeline widths.
             let wave_inner = wave_rect.shrink2(egui::vec2(0.0, 6.0));
-            draw_waveform(
-                &wp,
-                wave_inner,
-                buf,
-                clip.gain,
-                theme::role::WAVEFORM,
-                |u| {
-                    let x = wave_inner.left() + u as f32 * wave_inner.width();
-                    source_at_x(x) / full_secs
-                },
-            );
+            draw_waveform(&wp, wave_inner, buf, clip.gain * view_gain, color, |u| {
+                let x = wave_inner.left() + u as f32 * wave_inner.width();
+                source_at_x(x) / full_secs
+            });
         } else {
             wp.text(
                 wave_rect.center(),
@@ -701,7 +741,7 @@ impl AudioClipEditor {
                             egui::pos2(x, wave_rect.top() + 14.0),
                             egui::pos2(x, wave_rect.bottom() - 4.0),
                         ],
-                        egui::Stroke::new(1.0, theme::alpha(theme::role::WAVEFORM, 65)),
+                        egui::Stroke::new(1.0, theme::alpha(color, 90)),
                     );
                 }
             }
@@ -805,22 +845,91 @@ impl AudioClipEditor {
             &wp,
         );
 
-        // Fade handles.
-        for x in [Some(fade_in_x), fade_out_end_visible.then_some(fade_out_x)]
-            .into_iter()
-            .flatten()
-        {
-            if x >= wave_rect.left() - 4.0 && x <= wave_rect.right() + 4.0 {
-                wp.circle_filled(
-                    egui::pos2(x, wave_rect.center().y),
-                    4.5,
-                    theme::palette::HIGHLIGHT,
+        // Fade handles: a flag on each side, hanging under the ruler where the
+        // fade meets full level. Each opens toward the middle of the clip.
+        let grip_in = fade_grip(wave_rect, fade_in_x, true);
+        let grip_out = fade_grip(wave_rect, fade_out_x, false);
+        let grip_at = |pos: egui::Pos2| -> Option<AudioEditorDrag> {
+            let reach = |grip: egui::Rect| grip.expand2(egui::vec2(6., 4.)).contains(pos);
+            let on_in = reach(grip_in) && fade_in_x >= wave_rect.left() - 1.;
+            let on_out = fade_out_end_visible && reach(grip_out);
+            match (on_in, on_out) {
+                // Fades that meet have flags on top of each other: nearest wins.
+                (true, true) => Some(if (pos.x - fade_in_x).abs() <= (pos.x - fade_out_x).abs() {
+                    AudioEditorDrag::FadeIn
+                } else {
+                    AudioEditorDrag::FadeOut
+                }),
+                (true, false) => Some(AudioEditorDrag::FadeIn),
+                (false, true) => Some(AudioEditorDrag::FadeOut),
+                (false, false) => None,
+            }
+        };
+        let hot = match self.drag {
+            AudioEditorDrag::None => wave_resp.hover_pos().and_then(grip_at),
+            drag => Some(drag),
+        };
+        for (kind, grip, x, shown, label) in [
+            (
+                AudioEditorDrag::FadeIn,
+                grip_in,
+                fade_in_x,
+                fade_in_x >= wave_rect.left() - 1. && fade_in_x <= wave_rect.right(),
+                "Fade in",
+            ),
+            (
+                AudioEditorDrag::FadeOut,
+                grip_out,
+                fade_out_x,
+                fade_out_end_visible && fade_out_x >= wave_rect.left(),
+                "Fade out",
+            ),
+        ] {
+            if !shown {
+                continue;
+            }
+            let active = hot == Some(kind);
+            let ink = theme::palette::HIGHLIGHT;
+            wp.vline(
+                x,
+                grip.top()..=wave_rect.bottom(),
+                egui::Stroke::new(1.0, theme::alpha(ink, if active { 200 } else { 70 })),
+            );
+            wp.rect_filled(grip, 3., theme::alpha(ink, if active { 255 } else { 205 }));
+            for dx in [-2.5, 2.5] {
+                wp.vline(
+                    grip.center().x + dx,
+                    grip.shrink2(egui::vec2(0., 5.)).y_range(),
+                    egui::Stroke::new(1.5, theme::alpha(theme::palette::SHADOW, 190)),
                 );
-                wp.circle_stroke(
-                    egui::pos2(x, wave_rect.center().y),
-                    4.5,
-                    egui::Stroke::new(1.0, theme::alpha(theme::palette::SHADOW, 160)),
+            }
+            if active {
+                ui.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                let (at, align) = if kind == AudioEditorDrag::FadeIn {
+                    (
+                        grip.right_center() + egui::vec2(6., 0.),
+                        egui::Align2::LEFT_CENTER,
+                    )
+                } else {
+                    (
+                        grip.left_center() - egui::vec2(6., 0.),
+                        egui::Align2::RIGHT_CENTER,
+                    )
+                };
+                let (a, b) = if kind == AudioEditorDrag::FadeIn {
+                    (clip.start_tick, clip.start_tick.saturating_add(vis_in))
+                } else {
+                    (clip.end_tick().saturating_sub(vis_out), clip.end_tick())
+                };
+                let ms = (tempo.tick_to_seconds(b) - tempo.tick_to_seconds(a)).max(0.) * 1000.;
+                let text = wp.layout_no_wrap(
+                    format!("{label} · {ms:.0} ms"),
+                    egui::FontId::proportional(12.),
+                    ink,
                 );
+                let at = align.anchor_size(at, text.size());
+                wp.rect_filled(at.expand2(egui::vec2(4., 2.)), 3., theme::role::wave_well());
+                wp.galley(at.min, text, ink);
             }
         }
 
@@ -1028,19 +1137,8 @@ impl AudioClipEditor {
             let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
             self.drag = if let Some(idx) = warp_hit(origin) {
                 AudioEditorDrag::Warp(idx)
-            } else if near_handle(origin.x, fade_in_x)
-                && origin.x >= wave_rect.left()
-                && near_handle(origin.y, wave_rect.center().y)
-            {
-                // Handles are painted at the vertical center; hit-test the
-                // same y so they stay grabbable on short canvases.
-                AudioEditorDrag::FadeIn
-            } else if fade_out_end_visible
-                && near_handle(origin.x, fade_out_x)
-                && origin.x <= wave_rect.right()
-                && near_handle(origin.y, wave_rect.center().y)
-            {
-                AudioEditorDrag::FadeOut
+            } else if let Some(fade) = grip_at(origin) {
+                fade
             } else if alt && origin.y >= wave_rect.top() + 16.0 {
                 AudioEditorDrag::Slip {
                     start_x: origin.x,
@@ -1479,6 +1577,34 @@ impl crate::DawApp {
 }
 
 /// Fade gain used for the canvas shading (mirrors the engine curves).
+/// The grab area of a fade handle at `x`, opening toward the clip's middle.
+fn fade_grip(wave: egui::Rect, x: f32, fade_in: bool) -> egui::Rect {
+    let size = egui::vec2(14., 22.);
+    let left = if fade_in { x } else { x - size.x };
+    egui::Rect::from_min_size(egui::pos2(left, wave.top() + 16.), size)
+}
+
+/// Loudest sample in part of the source, from its waveform overview.
+fn window_peak(peaks: &[(f32, f32)], start: f64, span: f64) -> f32 {
+    let at = |fraction: f64| (fraction.clamp(0., 1.) * peaks.len() as f64) as usize;
+    let first = at(start).min(peaks.len());
+    let last = (at(start + span) + 1).clamp(first, peaks.len());
+    peaks[first..last]
+        .iter()
+        .fold(0., |peak, (lo, hi)| peak.max(lo.abs()).max(hi.abs()))
+}
+
+/// How much taller to draw a take whose loudest sample is `peak`. The clip's own
+/// gain is left out, so turning it up still looks louder. Near silence stays flat
+/// instead of filling the view with noise.
+pub(crate) fn fit_height(peak: f32) -> f32 {
+    if peak < 0.004 {
+        1.
+    } else {
+        (0.8 / peak).clamp(1., 24.)
+    }
+}
+
 fn eval_fade_gain(x: f32, curve: FadeCurve) -> f32 {
     curve.eval(x)
 }
@@ -2095,7 +2221,7 @@ mod tests {
 
         harness.frame(vec![]);
         let canvas = harness.editor.canvas_rect.unwrap();
-        let start = egui::pos2(canvas.right() - 3.0, canvas.center().y);
+        let start = egui::pos2(canvas.right() - 3.0, canvas.top() + 26.0);
         let end = start - egui::vec2(canvas.width() / 4.0, 0.0);
         let button = |pos, pressed| egui::Event::PointerButton {
             pos,
@@ -2170,5 +2296,60 @@ mod tests {
             (offset - 0.875).abs() < 0.002,
             "expected slip left, got {offset}"
         );
+    }
+
+    #[test]
+    fn a_quiet_take_is_drawn_taller_but_silence_is_not() {
+        assert_eq!(fit_height(0.0), 1.0);
+        assert_eq!(fit_height(0.001), 1.0, "room noise stays flat");
+        assert!((fit_height(0.1) - 8.0).abs() < 1e-4);
+        assert_eq!(fit_height(1.0), 1.0, "never shorter than it is");
+        let peaks = [(-0.1, 0.2), (-0.9, 0.3), (0.0, 0.05), (0.0, 0.01)];
+        assert_eq!(window_peak(&peaks, 0.0, 1.0), 0.9);
+        assert_eq!(window_peak(&peaks, 0.5, 0.5), 0.05, "only the clip's part");
+        assert_eq!(window_peak(&[], 0.0, 1.0), 0.0);
+    }
+
+    #[test]
+    fn both_fades_drag_from_their_flags_even_at_zero() {
+        for fade_in in [true, false] {
+            let mut harness = Harness::new();
+            let ac = harness
+                .project
+                .audio_clip_mut(harness.track, harness.clip)
+                .unwrap();
+            ac.fade_in_ticks = 0;
+            ac.fade_out_ticks = 0;
+            harness.frame(vec![]);
+            let canvas = harness.editor.canvas_rect.unwrap();
+            let x = if fade_in {
+                canvas.left()
+            } else {
+                canvas.right()
+            };
+            let start = fade_grip(canvas, x, fade_in).center();
+            let toward = if fade_in { 0.25 } else { -0.25 };
+            let end = start + egui::vec2(canvas.width() * toward, 0.0);
+            let button = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            };
+            harness.frame(vec![egui::Event::PointerMoved(start), button(start, true)]);
+            harness.frame(vec![egui::Event::PointerMoved(end)]);
+            harness.frame(vec![button(end, false)]);
+            let ac = harness
+                .project
+                .audio_clip(harness.track, harness.clip)
+                .unwrap();
+            let (moved, still) = if fade_in {
+                (ac.fade_in_ticks, ac.fade_out_ticks)
+            } else {
+                (ac.fade_out_ticks, ac.fade_in_ticks)
+            };
+            assert!((450..=520).contains(&moved), "{fade_in}: {moved}");
+            assert_eq!(still, 0);
+        }
     }
 }

@@ -638,7 +638,7 @@ impl DawApp {
         } else {
             (1, [0; 6])
         };
-        egui::Window::new("Keyboard Shortcuts")
+        egui::Window::new(crate::theme::window_title("Keyboard Shortcuts"))
             .id(crate::modal_focus::Window::Shortcuts.id())
             .open(&mut open)
             .collapsible(false)
@@ -648,11 +648,12 @@ impl DawApp {
             .max_height(window_height)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .show(ctx, |ui| {
-                if theme::segmented(
+                if theme::tabs(
                     ui,
                     "shortcut_tabs",
                     &mut self.shortcuts.customize,
                     &[(false, "Reference"), (true, "Customize")],
+                    &[],
                     theme::Size::Medium,
                 ) && !self.shortcuts.customize
                 {

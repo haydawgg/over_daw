@@ -2007,7 +2007,7 @@ impl DawApp {
         if short || narrow {
             frame.inner_margin = egui::Margin::same(8);
         }
-        egui::Window::new("Export Audio")
+        egui::Window::new(crate::theme::window_title("Export Audio"))
             .id(crate::modal_focus::Window::Export.id())
             .frame(frame)
             .anchor(egui::Align2::CENTER_CENTER, [0., 0.])
@@ -2619,7 +2619,7 @@ impl DawApp {
             .collect::<Vec<_>>();
         let scan_complete = scan.missing.is_some();
         let mut open = self.files.show_missing_media;
-        egui::Window::new("Missing Media")
+        egui::Window::new(crate::theme::window_title("Missing Media"))
             .id(crate::modal_focus::Window::MissingMedia.id())
             .open(&mut open)
             .default_width(400.0)

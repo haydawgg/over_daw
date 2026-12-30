@@ -72,6 +72,8 @@ pub(crate) enum Scenario {
     Panels,
     /// An audio take recording from the default input (needs an input device).
     Recording,
+    /// A vocal take in progress, made from a test signal: no microphone.
+    LiveTake,
     /// A two-second take recorded and stopped, so the new audio clip shows.
     Recorded,
     /// The demo with tempo changes and the tempo lane open.
@@ -143,6 +145,7 @@ impl Capture {
             Ok("range") => Scenario::Range,
             Ok("panels") => Scenario::Panels,
             Ok("recording") => Scenario::Recording,
+            Ok("live-take") => Scenario::LiveTake,
             Ok("recorded") => Scenario::Recorded,
             Ok("tempo") => Scenario::Tempo,
             Ok("stretch") => Scenario::Stretch,
@@ -684,6 +687,29 @@ impl DawApp {
             }
             Scenario::VocalTake => {
                 self.capture_vocal_take();
+            }
+            Scenario::LiveTake => {
+                let Some(id) = self.project.add_track("Vocal") else {
+                    return;
+                };
+                for track in &mut self.project.tracks {
+                    track.armed = track.id == id;
+                }
+                self.project.track_mut(id).unwrap().input_source =
+                    crate::recording::audio_source(self.recording.input_channel_map);
+                self.selected_track_id = Some(id);
+                self.selected_clip = None;
+                self.sync_project_to_engine(false, None);
+                let take = vocal_take(48_000);
+                let bar = self.project.transport.time_signature.ticks_per_bar();
+                let tempo = self.project.tempo_map();
+                let end = tempo.seconds_to_tick(tempo.tick_to_seconds(bar) + 7.0);
+                self.transport.issue_seek_tick(
+                    end,
+                    &mut self.project.transport,
+                    self.audio.engine.as_mut().map(|ch| &mut ch.cmd_tx),
+                );
+                self.stage_live_take(id, bar, &take[..7 * 48_000 * 2]);
             }
             Scenario::DevicesUnder => {
                 let first = self.project.tracks.first().map(|t| t.id);

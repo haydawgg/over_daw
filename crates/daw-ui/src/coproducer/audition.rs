@@ -1100,7 +1100,8 @@ impl DawApp {
             } else {
                 ""
             };
-            ui.small(format!("{name} · #{first}{more}"));
+            ui.small(format!("{name}{more}"))
+                .on_hover_text(format!("Track #{first}"));
         }
         let meter = self.project.signature_map();
         let lr = self.project.transport.loop_region;

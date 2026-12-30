@@ -545,6 +545,9 @@ pub(crate) struct RecordingState {
     pub(crate) monitor_routes: Vec<(u64, daw_engine::InputChannelMap)>,
     /// Smoothed input peak for the status-bar meter.
     pub(crate) input_level: f32,
+    /// A capture scenario shows a made-up take at this level. While set, the
+    /// input device is never opened.
+    staged_level: Option<f32>,
     pub(crate) available_inputs: Vec<daw_engine::OutputDeviceInfo>,
     /// Input devices were listed once (the list is fetched lazily; it can be slow).
     pub(crate) inputs_listed: bool,
@@ -614,6 +617,7 @@ impl RecordingState {
             panel_meter: None,
             monitor_routes: Vec::new(),
             input_level: 0.0,
+            staged_level: None,
             available_inputs: Vec::new(),
             inputs_listed: false,
             session: None,

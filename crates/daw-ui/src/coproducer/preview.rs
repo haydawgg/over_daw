@@ -445,9 +445,9 @@ fn change_row(ui: &mut egui::Ui, row: &PreviewChange) {
         ChangeKind::Remove => ("Remove", theme::role::DANGER),
     };
     let target = match (row.track_id, row.clip_id) {
-        (_, Some(id)) => format!("Clip #{id}"),
-        (Some(id), _) => format!("Track #{id}"),
-        _ => String::new(),
+        (_, Some(id)) => Some(("Clip", id)),
+        (Some(id), _) => Some(("Track", id)),
+        _ => None,
     };
     ui.horizontal_wrapped(|ui| {
         if row.clip_id.is_some() {
@@ -455,7 +455,9 @@ fn change_row(ui: &mut egui::Ui, row: &PreviewChange) {
         }
         ui.colored_label(color, action);
         ui.label(egui::RichText::new(&row.name).strong());
-        ui.weak(target);
+        if let Some((kind, id)) = target {
+            ui.weak(kind).on_hover_text(format!("{kind} #{id}"));
+        }
     });
     for detail in &row.details {
         ui.horizontal_wrapped(|ui| {

@@ -231,14 +231,14 @@ impl DawApp {
         let (outer, response) =
             ui.allocate_exact_size(vec2(ui.available_width(), h), egui::Sense::click_and_drag());
         let painter = ui.painter_at(outer);
-        let bg = theme::palette::FIELD_SURFACE;
+        let bg = theme::palette::canvas();
         painter.rect_filled(outer, 8., bg);
         let plot = Rect::from_min_max(outer.min + vec2(41., 20.), outer.max - vec2(20., 23.));
         if !plot.is_positive() {
             return;
         }
         let center = plot.center();
-        let grid = theme::palette::FIELD_GRID;
+        let grid = theme::grid::minor_line();
         for p in [-1., -0.5, 0., 0.5, 1.] {
             let x = point(plot, p, 1.).x;
             painter.line_segment(
@@ -273,7 +273,7 @@ impl DawApp {
                 Align2::CENTER_CENTER,
                 s,
                 FontId::monospace(10.5),
-                FIELD,
+                highlight(),
             );
         }
         let dots = dot_positions(plot, sources);
@@ -301,6 +301,9 @@ impl DawApp {
             for (n, s) in sources
                 .iter()
                 .enumerate()
+                // Lowest number last, so on top: of sources in one spot, that is
+                // the one the label names and a click picks.
+                .rev()
                 .filter(|(_, s)| (Some(s.id) == source) == selected)
             {
                 let p = dots[n];
@@ -313,7 +316,7 @@ impl DawApp {
                         painter.rect_stroke(
                             handle.expand(4.),
                             6.,
-                            (1.5, FIELD),
+                            (1.5, highlight()),
                             egui::StrokeKind::Outside,
                         );
                     }
@@ -328,7 +331,7 @@ impl DawApp {
                     continue;
                 }
                 if selected {
-                    painter.circle_stroke(p, r + 4., (1.5, FIELD));
+                    painter.circle_stroke(p, r + 4., (1.5, highlight()));
                 }
                 if s.peak > 0.005 && !s.muted {
                     painter.circle_stroke(
@@ -342,11 +345,11 @@ impl DawApp {
                 }
                 if selected && !s.fixed {
                     for handle in width_handles(p, s.width) {
-                        painter.line_segment([p, handle], (2., FIELD.gamma_multiply(0.6)));
+                        painter.line_segment([p, handle], (2., highlight().gamma_multiply(0.6)));
                         painter.rect_filled(
                             Rect::from_center_size(handle, vec2(5., 16.)),
                             2.,
-                            FIELD,
+                            highlight(),
                         );
                     }
                 }
@@ -530,7 +533,7 @@ impl DawApp {
         reveal: bool,
     ) {
         let source = self.field_source(sources);
-        eyebrow(ui, "SOUND FIELD  /  TRACKS", FIELD);
+        eyebrow(ui, "SOUND FIELD  /  TRACKS", highlight());
         egui::ScrollArea::vertical()
             .id_salt("field_roster")
             .max_height(96.)
@@ -709,7 +712,7 @@ impl DawApp {
             });
             if let Some(track) = self.project.track(s.id) {
                 ui.separator();
-                eyebrow(ui, "SIGNAL PATH", FIELD);
+                eyebrow(ui, "SIGNAL PATH", highlight());
                 if let Some(inst) = &track.clap_instrument {
                     ui.label(crate::clap_ui::plugin_label(inst));
                 }
@@ -760,7 +763,7 @@ fn field_labels(
             .filter(|(s, _)| (Some(s.id) == selected) == priority)
         {
             let color = if priority {
-                FIELD
+                highlight()
             } else if s.muted {
                 muted()
             } else {

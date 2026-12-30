@@ -6,7 +6,6 @@ impl DawApp {
         let mut drag = None;
         region().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            caption(ui, "01  /  PROJECT BANK");
             heading(ui, "Channels");
             let can_add =
                 self.desk_edit_lock().is_none() && self.project.tracks.len() < daw_core::MAX_TRACKS;

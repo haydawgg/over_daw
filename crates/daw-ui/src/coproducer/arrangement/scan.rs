@@ -307,7 +307,7 @@ fn variations(track: u64, bar: &Bar, meter: &SignatureMap) -> Vec<Value> {
         let gap = if cut == half {
             "half a beat".into()
         } else {
-            format!("{cut} ticks")
+            crate::coproducer::ideas::beat_text(cut, half * 2)
         };
         propose(
             "Leave space",

@@ -120,6 +120,8 @@ impl DawApp {
             &mut self.layout.show_compact_inspector
         } else if self.bottom_tab == crate::BottomTab::Mixer {
             &mut self.layout.show_mixer_inspector
+        } else if self.performing() {
+            &mut self.layout.show_perform_inspector
         } else {
             &mut self.layout.show_synth_panel
         }
@@ -136,7 +138,7 @@ impl DawApp {
         if self.layout.show_compact_inspector && compact {
             let ctx = ui.ctx();
             let mut open = true;
-            egui::Window::new("Track Inspector")
+            egui::Window::new(crate::theme::window_title("Track Inspector"))
                 .id(crate::modal_focus::Window::Inspector.id())
                 .open(&mut open)
                 .collapsible(false)
@@ -148,14 +150,17 @@ impl DawApp {
             self.layout.show_compact_inspector = open;
         } else if !compact {
             let mut open = *self.inspector_open_mut(false);
-            // Arrange and Mixer remember their own inspector state. Switching views
+            // Arrange, Mixer and Perform remember their own inspector state. Switching views
             // shows the destination's state at once; only an explicit toggle slides.
-            let in_mixer = self.bottom_tab == crate::BottomTab::Mixer;
-            let view_id = egui::Id::unique("inspector_view_is_mixer");
+            let view = (
+                self.bottom_tab == crate::BottomTab::Mixer,
+                self.performing(),
+            );
+            let view_id = egui::Id::unique("inspector_view");
             let ctx = ui.ctx().clone();
             if ctx
-                .data(|d| d.get_temp::<bool>(view_id))
-                .is_some_and(|was| was != in_mixer)
+                .data(|d| d.get_temp::<(bool, bool)>(view_id))
+                .is_some_and(|was| was != view)
             {
                 // The panel's own expansion animation (egui keys it by the panel id).
                 ctx.animate_bool_with_time(
@@ -164,7 +169,7 @@ impl DawApp {
                     0.0,
                 );
             }
-            ctx.data_mut(|d| d.insert_temp(view_id, in_mixer));
+            ctx.data_mut(|d| d.insert_temp(view_id, view));
             let shown = egui::Panel::left("synth_panel")
                 .default_size(self.layout.inspector_width)
                 .min_size(240.0)
@@ -731,7 +736,7 @@ impl DawApp {
                     }
                     tabs.extend([(InspectorTab::Fx, "FX"), (InspectorTab::Sends, "Sends")]);
                     ui.horizontal(|ui| {
-                        theme::segmented(ui, "inspector_tab", &mut inspector_tab, &tabs, theme::Size::Small);
+                        theme::tabs(ui, "inspector_tab", &mut inspector_tab, &tabs, &[], theme::Size::Small);
                     });
                     // The full chain (cards, modulators, note FX) lives in
                     // Devices; link there from the two tabs that summarize it.
@@ -1078,7 +1083,6 @@ impl DawApp {
                             stereo_width: track.stereo_width,
                         });
                     }
-                    ui.add_space(6.0);
                     // Folded like the utility above; open when something is set.
                     let organised = !track.folder.is_empty()
                         || track.edit_group > 0

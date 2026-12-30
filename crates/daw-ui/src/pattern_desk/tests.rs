@@ -619,3 +619,12 @@ fn patterns_and_the_step_editor_name_every_lane_alike() {
         ("Pad 1", "Dusty hat")
     );
 }
+
+#[test]
+fn the_rack_fills_a_tall_window_and_scrolls_a_short_one() {
+    let (row, lane) = rack::rack_heights(900.);
+    assert!(row > 30. && lane > 100., "{row} {lane}");
+    assert!(16. * (row + 3.) + 18. + lane + 6. <= 900.);
+    assert_eq!(rack::rack_heights(280.).0, 21.);
+    assert_eq!(rack::rack_heights(4000.), (44., 130.));
+}

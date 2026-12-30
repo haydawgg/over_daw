@@ -80,7 +80,7 @@ impl View {
         blocked: Option<&str>,
     ) {
         self.update(ui.ctx(), project, revision);
-        theme::segmented(
+        theme::tabs(
             ui,
             "arrangement_ideas",
             &mut self.tab,
@@ -89,6 +89,7 @@ impl View {
                 (Tab::Transitions, "Transitions"),
                 (Tab::Energy, "Energy"),
             ],
+            &[],
             theme::Size::Small,
         );
         ui.add_space(8.);

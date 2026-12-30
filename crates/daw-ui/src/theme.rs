@@ -117,14 +117,6 @@ pub mod palette {
     pub fn text_muted() -> Color32 {
         super::themes::colors().surfaces.text_muted
     }
-    // Live performance views: a mint stereo field and an amber section deck.
-    pub const FIELD_ACCENT: Color32 = Color32::from_rgb(141, 236, 182);
-    pub const FIELD_SURFACE: Color32 = Color32::from_rgb(14, 31, 30);
-    pub const FIELD_GRID: Color32 = Color32::from_rgb(47, 78, 67);
-    pub const CUE_ACCENT: Color32 = Color32::from_rgb(255, 181, 127);
-    pub const CUE_SURFACE: Color32 = Color32::from_rgb(37, 29, 31);
-    pub const CUE_RING: Color32 = Color32::from_rgb(76, 62, 65);
-    pub const CUE_HUB: Color32 = Color32::from_rgb(117, 85, 74);
     /// Recessed display wells: device graphs, meter bodies, velocity lanes.
     pub fn well() -> Color32 {
         super::themes::colors().surfaces.well
@@ -456,7 +448,7 @@ pub mod role {
     /// The playhead line across the editors and the overview needle.
     pub const PLAYHEAD_LINE: Color32 = Color32::from_rgb(110, 232, 255);
     /// A take being recorded: fill, outline and live waveform.
-    pub const REC_FILL: Color32 = Color32::from_rgb(150, 38, 46);
+    pub const REC_FILL: Color32 = Color32::from_rgb(96, 30, 38);
     pub const REC_EDGE: Color32 = Color32::from_rgb(255, 118, 118);
     pub const REC_WAVE: Color32 = Color32::from_rgb(255, 214, 214);
     /// A clip whose audio file is missing: fill and outline.
@@ -476,12 +468,10 @@ pub mod role {
     pub const OVERVIEW_WINDOW: Color32 = Color32::from_rgb(136, 178, 205);
     /// Drop preview when placing a file in the arrangement (used translucent).
     pub const PLACEMENT: Color32 = Color32::from_rgb(90, 180, 214);
-    /// Audio clip editor: waveform, its well and its outline.
-    pub const WAVEFORM: Color32 = Color32::from_rgb(116, 210, 190);
+    /// The well behind the audio clip editor's waveform.
     pub fn wave_well() -> Color32 {
         super::themes::colors().wave_well
     }
-    pub const WAVE_EDGE: Color32 = Color32::from_rgb(56, 84, 92);
     /// Warp markers.
     pub const WARP: Color32 = Color32::from_rgb(255, 196, 96);
 }
@@ -1039,17 +1029,15 @@ impl Button {
                 text: text_on(color),
             },
             (Some((true, color, OnStyle::Tint)), _) => Look {
-                fill: if color == role::accent() {
-                    role::primary_container()
-                } else {
-                    mix(bg2(), color, 0.34)
-                },
+                // Panel toggles use the accent. There can be many on at once, so
+                // they are tinted lighter than a status such as input monitoring.
+                fill: mix(
+                    bg2(),
+                    color,
+                    if color == role::accent() { 0.16 } else { 0.34 },
+                ),
                 border: color.gamma_multiply(0.7),
-                text: if color == role::accent() {
-                    role::on_primary_container()
-                } else {
-                    mix(text(), color, 0.45)
-                },
+                text: mix(text(), color, 0.45),
             },
             (Some((false, ..)) | None, Kind::Ghost) => Look {
                 fill: clear,
@@ -1712,6 +1700,35 @@ pub fn segmented_with_tips<T: PartialEq + Copy>(
     tips: &[&str],
     size: Size,
 ) -> bool {
+    let picked = (role::primary_container(), role::on_primary_container());
+    segments(ui, id_salt, value, options, tips, size, picked)
+}
+
+/// [`segmented_with_tips`] for tabs that only choose which pane is showing. The
+/// picked tab is raised, not colored, so the accent is left for the workspace and
+/// the tool in hand: what a click will actually do.
+pub fn tabs<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    id_salt: &str,
+    value: &mut T,
+    options: &[(T, &str)],
+    tips: &[&str],
+    size: Size,
+) -> bool {
+    let picked = (palette::bg4(), palette::text());
+    segments(ui, id_salt, value, options, tips, size, picked)
+}
+
+/// `picked` is the fill and ink of the selected segment.
+fn segments<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    id_salt: &str,
+    value: &mut T,
+    options: &[(T, &str)],
+    tips: &[&str],
+    size: Size,
+    picked: (Color32, Color32),
+) -> bool {
     let font = FontId::new(size.font(), medium());
     let galleys: Vec<_> = options
         .iter()
@@ -1803,7 +1820,7 @@ pub fn segmented_with_tips<T: PartialEq + Copy>(
             pos2(rect.left() + l, rect.top() + 2.0),
             pos2(rect.left() + r, rect.bottom() - 2.0),
         );
-        painter.rect_filled(indicator, seg_radius, role::primary_container());
+        painter.rect_filled(indicator, seg_radius, picked.0);
         indicator_span = Some((indicator.left(), indicator.right()));
     }
 
@@ -1867,7 +1884,7 @@ pub fn segmented_with_tips<T: PartialEq + Copy>(
         if lit_rect.width() > 0.5 {
             painter
                 .with_clip_rect(lit_rect.intersect(painter.clip_rect()))
-                .galley(pos, galley, role::on_primary_container());
+                .galley(pos, galley, picked.1);
         }
         if response.hovered() && !selected {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -2179,6 +2196,29 @@ impl Dropdown {
             .map(|inner| inner.inner);
         (response, inner)
     }
+}
+
+/// A window title at the left edge, like every other dialog's. egui centers
+/// title text and has no setting for it, so the text it lays out (which still
+/// names the window for screen readers) is invisible and drawn again here.
+pub fn window_title<'a>(text: impl Into<String>) -> egui::Atoms<'a> {
+    let text = text.into();
+    let shown = text.clone();
+    egui::IntoAtoms::into_atoms((
+        egui::RichText::new(text).color(Color32::TRANSPARENT),
+        egui::Atom::paint(Vec2::ZERO, move |ui, args| {
+            let margin = f32::from(ui.spacing().window_margin.left);
+            let font = egui::TextStyle::Heading.resolve(ui.style());
+            let color = ui.visuals().widgets.active.text_color();
+            let area = ui.max_rect().shrink2(vec2(margin, 0.0));
+            // Leave the close button clear.
+            let mut job = egui::text::LayoutJob::simple_singleline(shown.clone(), font, color);
+            job.wrap = egui::text::TextWrapping::truncate_at_width((area.width() - 28.0).max(40.0));
+            let galley = ui.painter().layout_job(job);
+            let at = pos2(area.left(), args.rect.center().y - galley.size().y * 0.5);
+            ui.painter().galley(at, galley, color);
+        }),
+    ))
 }
 
 /// Clean Material 3 dialog sheet frame (`BG2`, `16 px` radius, `16 px` padding).

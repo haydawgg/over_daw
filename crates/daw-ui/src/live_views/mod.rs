@@ -52,7 +52,7 @@ struct Cue {
     token: u64,
 }
 
-use theme::palette::{CUE_ACCENT as DESK, FIELD_ACCENT as FIELD, text_muted as muted};
+use theme::{palette::text_muted as muted, role::accent as highlight};
 
 fn eyebrow(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
     ui.label(
@@ -138,6 +138,15 @@ impl DawApp {
         self.live_views.browsing_pads = false;
         self.live_views.pad_page = 0;
         self.live_views.field_selection = None;
+    }
+
+    /// The Perform view is showing: the Cue Desk over a full-height arrangement.
+    pub(super) fn performing(&self) -> bool {
+        self.layout.wide_nav
+            && self.bottom_tab != BottomTab::Mixer
+            && !self.desk.open
+            && self.timeline.cue_panel_open
+            && self.layout.panes == crate::app_state::Panes::Timeline
     }
 
     pub(super) fn enter_perform(&mut self) {

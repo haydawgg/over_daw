@@ -90,7 +90,7 @@ fn an_effect_dropped_on_a_track_header_lands_on_that_track() {
 fn an_instrument_dropped_on_add_track_makes_a_new_track() {
     let mut w = with_browser(BrowserTab::Instruments);
     let count = w.app.project.tracks.len();
-    let title = node(&w, "OverDAW FM Keys", Role::Label);
+    let title = node(&w, "OverDAW FM Keys", Role::Button);
     let add = w
         .app
         .timeline
@@ -118,7 +118,7 @@ fn an_instrument_dropped_on_a_header_replaces_that_tracks_instrument() {
         .find(|t| t.accepts_clips())
         .unwrap()
         .id;
-    let title = node(&w, "OverDAW FM Keys", Role::Label);
+    let title = node(&w, "OverDAW FM Keys", Role::Button);
     let to = header(&w, target).center();
     drag(&mut w, title.center(), to);
     assert_eq!(

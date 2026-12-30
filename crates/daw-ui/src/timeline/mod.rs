@@ -256,6 +256,8 @@ pub struct TimelineView {
     /// The Cue Desk docked beside the arrangement, opened from the
     /// Sections lane header.
     pub(crate) cue_panel_open: bool,
+    /// Mirrored from the app: Perform keeps zoom and Follow, not edit tools.
+    pub(crate) performing: bool,
     /// Touch release: how long the value glides back to the lane's
     /// underlying (or the control's pre-gesture) value, in milliseconds.
     /// `0` jumps back immediately.
@@ -356,6 +358,7 @@ impl Default for TimelineView {
             auto_follow: true,
             auto_write_mode: AutoWriteMode::Read,
             cue_panel_open: false,
+            performing: false,
             touch_return_ms: 0.0,
             fit_starter: false,
             pending_scroll_tick: None,

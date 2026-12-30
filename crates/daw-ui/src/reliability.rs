@@ -319,7 +319,7 @@ impl DawApp {
         let size = ctx.content_rect().size();
         let width = (size.x - 60.).clamp(310., 820.);
         let height = (size.y - 36.).max(200.);
-        egui::Window::new("Session reliability")
+        egui::Window::new(crate::theme::window_title("Session reliability"))
             .id(Window::Reliability.id())
             .open(&mut open)
             .collapsible(false)
@@ -358,7 +358,7 @@ impl DawApp {
                     ui.weak("Paths and names excluded");
                 });
                 ui.add_space(4.);
-                if theme::segmented_with_tips(
+                if theme::tabs(
                     ui,
                     "reliability_page",
                     &mut self.reliability.page,

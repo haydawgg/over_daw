@@ -176,6 +176,10 @@ pub(crate) struct Layout {
     /// Inspector in the Mixer view, kept apart so the strips get the width by
     /// default without closing the Arrange/Devices inspector.
     pub(crate) show_mixer_inspector: bool,
+    /// Inspector in Perform: closed until asked for, so sections get the room.
+    pub(crate) show_perform_inspector: bool,
+    /// The header had room for the Patterns and Perform views this frame.
+    pub(crate) wide_nav: bool,
     pub(crate) show_compact_inspector: bool,
     pub(crate) show_keyboard_panel: bool,
     /// The track inspector tab (not persisted).

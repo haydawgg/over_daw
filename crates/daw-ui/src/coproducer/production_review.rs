@@ -2,6 +2,45 @@
 //! proposal and comparison paths, including freshness and approval checks.
 use super::*;
 
+/// The answer first: how many things to look at, then what was covered. An
+/// unfinished check never reads as a clean one.
+fn verdict(report: &Value, measured: usize, eligible: u64) -> (String, String) {
+    let production = &report["musical_review"]["production"];
+    let listed = production["findings"].as_array().map_or(0, Vec::len) as u64;
+    let found = production["total"].as_u64().unwrap_or(0).max(listed);
+    let partial = report["partial"] == true || (measured as u64) < eligible;
+    let over = report["mix"]["true_peak_dbtp"]
+        .as_f64()
+        .is_some_and(|db| db > 0.);
+    let headline = match (found + u64::from(over), partial) {
+        (0, _) if eligible == 0 => "No tracks to compare".to_owned(),
+        (0, false) => "Nothing stood out".to_owned(),
+        (0, true) => "Nothing stood out so far".to_owned(),
+        (1, _) => "1 thing to check".to_owned(),
+        (n, _) => format!("{n} things to check"),
+    };
+    let covered = if (measured as u64) < eligible {
+        format!("{measured} of {eligible} tracks measured")
+    } else {
+        format!("{} measured", theme::counted(measured, "track"))
+    };
+    let shown = if found > listed {
+        format!(" · first {listed} shown")
+    } else {
+        String::new()
+    };
+    let detail = match report["range"].as_str() {
+        Some(range) => format!("{range} · {covered}{shown}"),
+        None => format!("{covered}{shown}"),
+    };
+    let peak = if over {
+        " · the mix peaks over 0 dB"
+    } else {
+        ""
+    };
+    (headline, detail + peak)
+}
+
 impl DawApp {
     fn production_tool(&mut self, name: &str, args: Value) -> Result<Value, String> {
         let ui_time = self.last_ui_time;
@@ -56,7 +95,9 @@ impl DawApp {
             } else if state == "stale" {
                 ui.weak("The project changed. Check the section again.");
             } else {
-                ui.small(format!("{count} of {all} tracks · {state}"));
+                if state != "complete" {
+                    ui.small(format!("{count} of {all} tracks · {state}"));
+                }
                 if let Some(e) = status["error"].as_str() {
                     ui.colored_label(theme::role::DANGER, e);
                 }
@@ -81,6 +122,9 @@ impl DawApp {
                 });
             }
             if let Some(report) = report {
+                let (headline, detail) = verdict(&report, count, all);
+                ui.label(theme::heading(headline));
+                ui.label(detail);
                 ui.weak("Last rendered snapshot · listen in context before changing a layer.");
                 let review = &report["musical_review"];
                 ui.push_id("job-mix", |ui| bounce::draw_report(ui, &report));
@@ -221,6 +265,35 @@ impl DawApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_verdict_counts_findings_and_never_calls_a_partial_check_clean() {
+        let report = |findings: usize, partial: bool| {
+            json!({"range":"Loop Region","partial":partial,"musical_review":{"production":{
+                "findings":vec![json!({}); findings],"total":findings}}})
+        };
+        let head = |report: &Value, measured| verdict(report, measured, 4).0;
+        assert_eq!(head(&report(0, false), 4), "Nothing stood out");
+        assert_eq!(head(&report(0, false), 2), "Nothing stood out so far");
+        assert_eq!(head(&report(0, true), 4), "Nothing stood out so far");
+        assert_eq!(head(&report(1, false), 4), "1 thing to check");
+        assert_eq!(head(&report(3, false), 4), "3 things to check");
+        assert_eq!(
+            verdict(&report(0, false), 4, 4).1,
+            "Loop Region · 4 tracks measured"
+        );
+        let mut hot = report(0, false);
+        hot["mix"]["true_peak_dbtp"] = json!(0.4);
+        assert_eq!(head(&hot, 4), "1 thing to check");
+        assert!(verdict(&hot, 4, 4).1.ends_with("peaks over 0 dB"));
+        assert_eq!(verdict(&report(0, false), 0, 0).0, "No tracks to compare");
+        let mut capped = report(2, false);
+        capped["musical_review"]["production"]["total"] = json!(9);
+        let (headline, detail) = verdict(&capped, 4, 4);
+        assert_eq!(headline, "9 things to check");
+        assert!(detail.ends_with("first 2 shown"), "{detail}");
+    }
+
     #[test]
     fn review_stage_listen_commit_and_undo() {
         let ctx = egui::Context::default();

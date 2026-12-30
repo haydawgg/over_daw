@@ -1,6 +1,8 @@
 use super::*;
 use crate::app_state::Panes;
 
+mod live_take;
+
 impl DawApp {
     fn play_from_take(&mut self, tick: u64, ctx: &egui::Context, ui_time: f64) {
         self.transport.issue_seek_tick(
@@ -50,12 +52,14 @@ impl DawApp {
             map.label()
         )));
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    !active && !busy,
-                    egui::Button::new(if check { "Stop check" } else { "Check input" }),
-                )
-                .clicked()
+            // Checking the input is for before a take; the meter runs during one.
+            if !active
+                && ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(if check { "Stop check" } else { "Check input" }),
+                    )
+                    .clicked()
             {
                 check = !check;
                 self.recording.input_failure = None;
@@ -74,16 +78,17 @@ impl DawApp {
                 self.recording.panel_meter = Some(map);
             }
             if check || monitoring || active {
-                ui.add(
-                    egui::ProgressBar::new(self.recording.input_level.clamp(0., 1.))
-                        .desired_width(120.),
-                );
+                live_take::input_meter(ui, self.recording.input_level);
             }
             ui.label(if monitoring {
                 "Monitoring on"
             } else {
                 "Monitoring off"
-            });
+            })
+            .on_hover_text(
+                "To hear yourself, turn on Monitor input in the menu beside the Record button. \
+                 Use headphones: speakers can feed back.",
+            );
             if ui.button("Input settings").clicked() {
                 self.layout.show_audio_settings = true;
             }
@@ -117,6 +122,15 @@ impl DawApp {
                 self.play_from_take(tick, ui.ctx(), ui_time);
             }
         });
+        if let Some((peaks, rate)) = self
+            .recording
+            .session
+            .as_ref()
+            .filter(|_| active)
+            .and_then(|session| session.waveform(id))
+        {
+            live_take::live_take(ui, peaks, rate);
+        }
     }
 
     /// Release interactions when switching away from their owner.
@@ -184,7 +198,7 @@ impl DawApp {
             } else {
                 Panes::Split
             };
-            if theme::segmented_with_tips(
+            if theme::tabs(
                 ui,
                 "pane_layout",
                 &mut panes,
@@ -206,7 +220,7 @@ impl DawApp {
                 return;
             }
             let mut tab = self.bottom_tab;
-            if theme::segmented_with_tips(
+            if theme::tabs(
                 ui,
                 "editor_pane_tab",
                 &mut tab,
@@ -451,8 +465,14 @@ impl DawApp {
             // The docked Cue Desk adds its own height, taken from the editor
             // below (down to a few rows: while cueing, the song matters more
             // than the note editor); the divider keeps sizing the arrangement.
+            let performing = self.performing();
+            self.timeline.performing = performing;
             let cue_bar_h = if !self.timeline.cue_panel_open {
                 0.0
+            } else if performing && avail_h >= 530. {
+                // Read from across the room: the sections take what the tracks
+                // leave, and never less than the docked bar.
+                (avail_h - fit_h - 4.0).clamp(216., (avail_h * 0.55).max(216.))
             } else if self.layout.panes == Panes::Timeline && avail_h >= 530. {
                 216.
             } else if timeline_h >= 240.0 {
@@ -467,7 +487,9 @@ impl DawApp {
                 .max(timeline_h);
             let tracks_only =
                 self.layout.panes == Panes::Timeline && self.bottom_tab != BottomTab::Mixer;
-            let timeline_h = if tracks_only {
+            let timeline_h = if performing {
+                avail_h.max(64.)
+            } else if tracks_only {
                 (avail_h - 38.).max(64.)
             } else {
                 (timeline_h + cue_bar_h).min(cue_max_h)
@@ -729,7 +751,10 @@ impl DawApp {
             if self.bottom_tab == BottomTab::Mixer {
                 ui.separator();
             } else {
-                self.draw_pane_tabs(ui, ui_time);
+                // Perform is left from the header; its panes don't split.
+                if !performing {
+                    self.draw_pane_tabs(ui, ui_time);
+                }
             }
 
             if tracks_only
@@ -781,6 +806,9 @@ impl DawApp {
                             );
                             if let Some(id) = editor_out.transcribe {
                                 self.run_command(id, ui.ctx(), ui_time);
+                            }
+                            if editor_out.strip_silence {
+                                self.run_command(CommandId::StripSilence, ui.ctx(), ui_time);
                             }
                             if editor_out.slice_to_sampler {
                                 self.slice_clip_to_sampler(tid, ac_id, ui_time);
@@ -1054,6 +1082,11 @@ impl DawApp {
                     );
                     if self.mixer.field_mode {
                         self.draw_mixer_field(ui, ui_time, edits);
+                    }
+                    if let Some(rect) = m_out.channel_rect {
+                        let (gesture, discrete) = self.draw_channel_panel(ui, rect, ui_time);
+                        edits.gesture |= gesture;
+                        edits.discrete |= discrete;
                     }
                     let mixer_gesture = m_out.gesture_active;
                     for cmd in m_out.commands {

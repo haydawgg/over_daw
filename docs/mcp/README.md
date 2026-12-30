@@ -13,14 +13,14 @@ stage and audition ideas while you control Apply and Discard, or **Edit** to
 allow direct edits, transport control and exports. The choice is saved for
 future sessions. Changing modes does not retract an export already started.
 
-For local suggestions, open **View → Co-Producer clip ideas** or choose
+For local suggestions, open **View → Co-Producer → Clip ideas** or choose
 **Ideas → Clip** in Co-Producer. Select a MIDI or audio clip. The sidebar
 uses the closing one or two bars, meter and section markers to suggest a
 specific change. Pause and click **Preview** for a matched comparison.
 Use **Verify other bars** to check the rest of the song before applying.
 **Discard** leaves the song alone. **Allow AI clients** can stay off.
 
-For repeated phrases, open **View → Co-Producer arrangement**. Choose a
+For repeated phrases, open **View → Co-Producer → Arrangement ideas**. Choose a
 return under **Vary this repeat**, pause and click **Try variation**.
 Compare Original with up to two changes to timing, note length or dynamics.
 OverDAW checks the full song before allowing Apply. Keep Original discards
@@ -33,7 +33,7 @@ patterns, takes, trimmed starts, clips with controller events, overlapping
 clips and notes held across bar lines are excluded. Dense projects can
 produce partial results. No AI connection or section markers are needed.
 
-For a section transition, open **View → Co-Producer arrangement**, choose
+For a section transition, open **View → Co-Producer → Arrangement ideas**, choose
 **Transitions**, then pick a section boundary. Pause and click **Compare
 transitions**. The comparison covers the outgoing bar and the first bar of
 the next section. Only the outgoing bar receives MIDI edits. Available
@@ -51,7 +51,7 @@ and breakdowns use the same plain MIDI restrictions as repeated phrases.
 The scan can use a drum loop or step pattern for a fill. Review each option
 against Original, then apply one verified edit or choose **Keep Original**.
 
-Open **View → Co-Producer arrangement → Energy** to see how activity
+Open **View → Co-Producer → Arrangement ideas → Energy** to see how activity
 changes across the song. Click or drag across the graph to inspect a bar.
 Amber marks drops of at least 20% from the previous bar. The panel starts
 at the largest drop into an active bar, then prefers a steady stretch of

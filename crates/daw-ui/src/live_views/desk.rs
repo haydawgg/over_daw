@@ -116,6 +116,9 @@ impl DawApp {
             .as_ref()
             .and_then(|q| sections.iter().find(|s| s.marker_id == q.marker));
         let height = ui.available_height();
+        // Perform hands the bar far more height than the dock does. Everything
+        // you read from a distance grows with it.
+        let scale = (height / DOCKED_HEIGHT).clamp(1., 2.);
         let column = egui::Layout::top_down(egui::Align::Min);
         ui.horizontal_top(|ui| {
             egui::Frame::new()
@@ -124,16 +127,18 @@ impl DawApp {
                     if height < 100. { 5 } else { 8 },
                 ))
                 .corner_radius(crate::theme::radius::SM)
-                .fill(theme::palette::CUE_SURFACE)
+                .fill(theme::palette::card())
                 .show(ui, |ui| {
-                    ui.set_width(150.);
+                    ui.set_width(150. * scale);
                     ui.set_min_height(height - 16.);
-                    ui.vertical(|ui| self.now_and_next(ui, current_name, queued, height < 100.));
+                    ui.vertical(|ui| {
+                        self.now_and_next(ui, current_name, queued, height < 100., scale)
+                    });
                 });
             // The bar dial needs its full height and some width.
-            if height >= 104. && ui.available_width() > 600. {
-                ui.allocate_ui_with_layout(vec2(214., height), column, |ui| {
-                    bar_clock(ui, &meter, tick, current, &rings, height);
+            if height >= 104. && ui.available_width() > 600. * scale {
+                ui.allocate_ui_with_layout(vec2(214. * scale, height), column, |ui| {
+                    bar_clock(ui, &meter, tick, current, &rings, height, scale);
                 });
             }
             ui.add_space(4.);
@@ -149,15 +154,16 @@ impl DawApp {
         current: &str,
         queued: Option<&SongSection>,
         slim: bool,
+        scale: f32,
     ) {
         if slim {
             ui.spacing_mut().item_spacing.y = 1.;
         }
-        eyebrow(ui, "NOW", DESK);
+        eyebrow(ui, "NOW", highlight());
         ui.add(
             egui::Label::new(
                 RichText::new(current)
-                    .size(if slim { 15. } else { 20. })
+                    .size(if slim { 15. } else { 20. * scale })
                     .strong(),
             )
             .truncate(),
@@ -166,11 +172,11 @@ impl DawApp {
             ui.add_space(2.);
         }
         if let Some(s) = queued {
-            eyebrow(ui, "NEXT DOWNBEAT", DESK);
+            eyebrow(ui, "NEXT DOWNBEAT", highlight());
             ui.add(
                 egui::Label::new(
                     RichText::new(&s.name)
-                        .size(if slim { 13. } else { 15. })
+                        .size(if slim { 13. } else { 15. * scale })
                         .strong(),
                 )
                 .truncate(),
@@ -178,7 +184,7 @@ impl DawApp {
         } else {
             ui.label(
                 RichText::new("NEXT  /  none queued")
-                    .size(12.0)
+                    .size(12. * scale.min(1.5))
                     .color(muted()),
             );
         }
@@ -197,7 +203,7 @@ impl DawApp {
             .latest_telemetry
             .is_some_and(|t| t.held_section.is_some());
         ui.horizontal(|ui| {
-            eyebrow(ui, "CUE DESK", DESK);
+            eyebrow(ui, "CUE DESK", highlight());
             let can_hold = current.is_some()
                 && self.audio.engine.is_some()
                 && !project_loop.enabled
@@ -237,16 +243,16 @@ impl DawApp {
             // The digit keys outlast the rest of the hint in a narrow bar.
             let mut shorter = "";
             let (text, color) = if !self.live_views.notice.is_empty() {
-                (self.live_views.notice.clone(), DESK)
+                (self.live_views.notice.clone(), highlight())
             } else if project_loop.enabled {
                 (
                     "Project Loop is on: only sections starting inside it can launch".into(),
-                    DESK,
+                    highlight(),
                 )
             } else if holding {
                 (
                     "Hold repeats the section and follows its next launch".into(),
-                    DESK,
+                    highlight(),
                 )
             } else {
                 shorter = if self.layout.panes == crate::app_state::Panes::Timeline {
@@ -444,21 +450,30 @@ impl DawApp {
                         vec2((ui.available_width() - 48.).clamp(24., 240.), 6.),
                         egui::Sense::hover(),
                     );
-                    ui.painter().rect_filled(bar, 3., theme::palette::CUE_RING);
+                    ui.painter()
+                        .rect_filled(bar, 3., theme::palette::line_soft());
                     let mut elapsed = bar;
                     elapsed.set_width(bar.width() * fraction.clamp(0., 1.));
-                    ui.painter().rect_filled(elapsed, 3., DESK);
+                    ui.painter().rect_filled(elapsed, 3., highlight());
                     ui.weak(format!("{:.0}%", 100. * fraction));
                 }
             });
         }
         let pads_h = ui.available_height().max(44.);
+        // Docked, pads stay button sized. With Perform's height they fill it.
+        let roomy = pads_h > 100.;
         let pad_size = if large {
-            let width = (ui.available_width() / columns.min(sections.len()) as f32 - gap).min(224.);
+            let width = (ui.available_width() / columns.min(sections.len()) as f32 - gap)
+                .min(if roomy { 460. } else { 224. });
             let rows = if sections.len() <= columns { 1. } else { 2. };
-            vec2(width, (pads_h / rows - 5.).clamp(45., 98.))
+            vec2(width, (pads_h / rows - 5.).clamp(45., 420.))
         } else {
             vec2(148., 40.)
+        };
+        let key_scale = if large {
+            (pad_size.y / 98.).clamp(1., 1.6)
+        } else {
+            1.
         };
         egui::ScrollArea::vertical()
             .id_salt("cue_stack")
@@ -498,18 +513,26 @@ impl DawApp {
                             format!("{title}  ·  {state}\n{position}")
                         };
                         let shortcut = i < digit_keys.len();
-                        let text_width = pad_size.x
-                            - if shortcut {
-                                54.
-                            } else {
-                                2. * ui.spacing().button_padding.x + 6.
-                            };
+                        // Text starts after the key cap, or the color stripe.
+                        let inset = if shortcut { 20. + 18. * key_scale } else { 14. };
+                        let text_width = pad_size.x - inset - 8.;
                         let title = if shortcut { s.name.clone() } else { title };
-                        let line = |text: &str| {
-                            theme::fit_label(ui, text, theme::typography::body(), text_width)
-                        };
+                        let title_font = FontId::proportional(if large {
+                            (pad_size.y * 0.22).clamp(15., 32.)
+                        } else {
+                            13.
+                        });
+                        let detail_font = FontId::proportional(if large {
+                            (pad_size.y * 0.13).clamp(12., 18.)
+                        } else {
+                            12.
+                        });
+                        let title = theme::fit_label(ui, &title, title_font.clone(), text_width);
                         // The state leads the second line, so neither a long
                         // name nor a long bar range can cut it off.
+                        let line = |text: &str| {
+                            theme::fit_label(ui, text, detail_font.clone(), text_width)
+                        };
                         let position = if state.is_empty() {
                             position
                         } else {
@@ -520,11 +543,21 @@ impl DawApp {
                                 format!("{state} · {span}")
                             }
                         };
-                        let display = format!("{}\n{}", line(&title), line(&position));
+                        let position = line(&position);
+                        let usable = !locked && in_loop;
+                        let color = crate::timeline::section_color(&s.name);
+                        let tile = if queued {
+                            theme::role::primary_container()
+                        } else {
+                            let tint = if active { 0.30 } else { 0.14 };
+                            theme::mix(theme::palette::bg2(), color, tint)
+                        };
                         let pad = ui
                             .add_enabled(
-                                !locked && in_loop,
-                                egui::Button::selectable(queued, display).min_size(pad_size),
+                                usable,
+                                egui::Button::selectable(queued, "")
+                                    .fill(tile)
+                                    .min_size(pad_size),
                             )
                             .on_hover_text(&label)
                             .on_disabled_hover_text(if locked {
@@ -533,17 +566,32 @@ impl DawApp {
                                 "Outside the active project loop"
                             });
                         pad.widget_info(|| {
-                            egui::WidgetInfo::selected(
-                                egui::Role::Button,
-                                !locked && in_loop,
-                                queued,
-                                &label,
-                            )
+                            egui::WidgetInfo::selected(egui::Role::Button, usable, queued, &label)
                         });
+                        let (title_ink, detail_ink) = if !usable {
+                            (muted(), theme::palette::text_faint())
+                        } else if queued {
+                            let ink = theme::role::on_primary_container();
+                            (ink, ink)
+                        } else if active {
+                            (theme::palette::text_bright(), highlight())
+                        } else {
+                            (theme::palette::text(), muted())
+                        };
+                        let painter = ui.painter().with_clip_rect(pad.rect);
+                        let title = painter.layout_no_wrap(title, title_font, title_ink);
+                        let detail = painter.layout_no_wrap(position, detail_font, detail_ink);
+                        let gap = if large { 0.04 * pad_size.y } else { 0. };
+                        let text_h = title.size().y + gap + detail.size().y;
+                        let at = pos2(pad.rect.left() + inset, pad.rect.center().y - text_h / 2.);
+                        let below = vec2(0., title.size().y + gap);
+                        painter.galley(at, title, title_ink);
+                        painter.galley(at + below, detail, detail_ink);
                         if shortcut {
-                            let center = pad.rect.left_center() + vec2(17., 0.);
-                            let keycap = egui::Rect::from_center_size(center, vec2(16., 19.));
-                            let ink = if locked || !in_loop { muted() } else { DESK };
+                            let center = pad.rect.left_center() + vec2(9. + 8. * key_scale, 0.);
+                            let keycap =
+                                egui::Rect::from_center_size(center, vec2(16., 19.) * key_scale);
+                            let ink = if usable { highlight() } else { muted() };
                             ui.painter().rect(
                                 keycap,
                                 3.,
@@ -555,11 +603,10 @@ impl DawApp {
                                 center,
                                 egui::Align2::CENTER_CENTER,
                                 i + 1,
-                                FontId::monospace(12.),
+                                FontId::monospace(12. * key_scale),
                                 ink,
                             );
                         }
-                        let color = crate::timeline::section_color(&s.name);
                         ui.painter().rect_filled(
                             egui::Rect::from_min_size(
                                 pad.rect.left_top() + vec2(3., 6.),
@@ -572,7 +619,7 @@ impl DawApp {
                             ui.painter().rect_stroke(
                                 pad.rect,
                                 4.,
-                                (1.5, DESK),
+                                (1.5, highlight()),
                                 egui::StrokeKind::Inside,
                             );
                         }
@@ -595,6 +642,9 @@ impl DawApp {
         }
     }
 }
+
+/// The Cue Desk's inner height when it is docked with its bar dial.
+const DOCKED_HEIGHT: f32 = 204.;
 
 /// The longest form of the cue hint that fits: all of it, its last part (the
 /// digit keys), then `shorter`. Notices have no `shorter` and stay whole.
@@ -625,22 +675,24 @@ fn bar_clock(
     current: Option<&SongSection>,
     rings: &[(u16, Color32); 4],
     height: f32,
+    scale: f32,
 ) {
     let (rect, _) = ui.allocate_exact_size(
         vec2(ui.available_width(), height.max(104.)),
         egui::Sense::hover(),
     );
     let p = ui.painter_at(rect);
-    let c = pos2(rect.left() + 55., rect.center().y);
+    let c = pos2(rect.left() + 55. * scale, rect.center().y);
     let bar = meter.bar_index(tick);
     let start = meter.bar_tick(bar);
     let end = meter.bar_tick(bar.saturating_add(1));
     let sig = meter.at(tick);
     let phase = (tick.saturating_sub(start) as f32 / (end - start).max(1) as f32).clamp(0., 1.);
-    let polar = |radius: f32, f: f32| -> Pos2 { c + Vec2::angled(TAU * f - FRAC_PI_2) * radius };
+    let polar =
+        |radius: f32, f: f32| -> Pos2 { c + Vec2::angled(TAU * f - FRAC_PI_2) * radius * scale };
     for (i, (mask, color)) in rings.iter().enumerate() {
         let radius = 34. + i as f32 * 5.5;
-        p.circle_stroke(c, radius, (0.6, theme::palette::CUE_RING));
+        p.circle_stroke(c, radius * scale, (0.6, theme::palette::line_soft()));
         for j in 0..16 {
             if mask & (1 << j) != 0 {
                 p.line_segment(
@@ -648,41 +700,42 @@ fn bar_clock(
                         polar(radius, (j as f32 + 0.08) / 16.),
                         polar(radius, (j as f32 + 0.90) / 16.),
                     ],
-                    (3., *color),
+                    (3. * scale, *color),
                 );
             }
         }
     }
-    p.circle_stroke(c, 28., (1., theme::palette::CUE_HUB));
+    p.circle_stroke(c, 28. * scale, (1., theme::palette::line_soft()));
     let len = sig.ticks_per_beat();
     let beats = (end - start).div_ceil(len).clamp(1, 64);
     for i in 0..beats {
         let f = (i * len) as f32 / (end - start).max(1) as f32;
         p.line_segment(
             [polar(22., f), polar(28., f)],
-            Stroke::new(if i == 0 { 3. } else { 1. }, DESK),
+            Stroke::new(if i == 0 { 3. } else { 1. }, highlight()),
         );
     }
-    p.line_segment([c, polar(25., phase)], (2., DESK));
-    p.circle_filled(c, 3., DESK);
+    p.line_segment([c, polar(25., phase)], (2., highlight()));
+    p.circle_filled(c, 3. * scale, highlight());
     let label = egui::Align2::LEFT_CENTER;
-    let x = c.x + 59.;
+    let x = c.x + 59. * scale;
     p.text(
-        pos2(x, c.y - 10.),
+        pos2(x, c.y - 10. * scale),
         label,
         format!("BAR {:02}", bar + 1),
-        FontId::monospace(20.0),
+        FontId::monospace(20.0 * scale),
         theme::palette::text_bright(),
     );
     let beat = (tick.saturating_sub(start) / len) + 1;
     p.text(
-        pos2(x, c.y + 10.),
+        pos2(x, c.y + 10. * scale),
         label,
         format!("BEAT {beat}  ·  {}/{}", sig.numerator, sig.denominator),
-        FontId::monospace(12.0),
+        FontId::monospace(12.0 * scale.min(1.5)),
         muted(),
     );
-    if let Some(s) = current {
+    // At Perform's size the bar above the pads already shows this.
+    if let Some(s) = current.filter(|_| scale <= 1.) {
         let progress = tick.saturating_sub(s.start_tick) as f32 / s.length_ticks().max(1) as f32;
         let y = rect.bottom() - 1.;
         p.line_segment(
@@ -694,7 +747,7 @@ fn bar_clock(
                 pos2(rect.left(), y),
                 pos2(rect.left() + rect.width() * progress, y),
             ],
-            (2., DESK),
+            (2., highlight()),
         );
     }
 }
