@@ -37,6 +37,25 @@ impl Moved {
                 .collect(),
         )
     }
+
+    /// Reversing a cropped selection mirrors only the performance the clip
+    /// can play. Hidden notes do not claim a live channel curve, and
+    /// pressure beyond the gate of a selected note stays in the offcut.
+    pub(super) fn for_reverse(clip: &Clip, audible: &[usize], end: u64) -> Self {
+        if audible.len() == clip.notes.iter().filter(|n| n.start_tick < end).count() {
+            return Self::Everything;
+        }
+        Self::Some(
+            audible
+                .iter()
+                .map(|&index| {
+                    let mut old = clip.notes[index];
+                    old.duration_ticks = old.duration_ticks.min(end - old.start_tick);
+                    MovedNote { old, index }
+                })
+                .collect(),
+        )
+    }
 }
 
 /// Bank, program and RPN/NRPN messages set an instrument up. They are
@@ -90,6 +109,7 @@ pub(super) fn reverse(
     clip: &mut Clip,
     moved: &Moved,
     span: std::ops::Range<u64>,
+    stored_end: u64,
     track_channel: u8,
     allocate: &mut impl FnMut() -> u64,
 ) {
@@ -177,7 +197,29 @@ pub(super) fn reverse(
             } else {
                 from.end
             };
-        for (tick, value) in mirrored(&curve, &from, before, resting(lane.kind), cleanup_at) {
+        let mut steps = mirrored(&curve, &from, before, resting(lane.kind), cleanup_at);
+        // A recorded pedal-up (or other known neutral) can sit in the held
+        // tail just beyond a crop. Never mirror that offcut into the phrase,
+        // but retain its existing safety release at the last playable tick if
+        // the reversed steps would otherwise leave the controller engaged.
+        if matches!(moved, Moved::Everything)
+            && stored_end > from.end
+            && let Some(neutral) = resting(lane.kind)
+            && steps.last().map_or(before, |&(_, value)| value) != neutral
+            && clip
+                .control_events
+                .iter()
+                .filter(|p| {
+                    (from.end..stored_end).contains(&p.tick)
+                        && p.kind == lane.kind
+                        && p.channel.unwrap_or(track_channel) == lane_channel
+                })
+                .max_by_key(|p| p.tick)
+                .is_some_and(|p| p.value == neutral)
+        {
+            steps.push((cleanup_at, neutral));
+        }
+        for (tick, value) in steps {
             reversed.push(MidiControlPoint {
                 id: ids.next().unwrap_or_else(&mut *allocate),
                 tick: to.saturating_add(tick - from.start),
@@ -1123,6 +1165,77 @@ mod tests {
             let point = clip.control_events.iter().find(|e| e.id == id).unwrap();
             assert_eq!((point.tick, point.channel), (tick, ch));
         }
+    }
+
+    #[test]
+    fn reverse_uses_played_gates_and_keeps_trimmed_guide_data() {
+        let (mut p, t, c) = clip();
+        let a = p.add_note(t, c, 67, 92, 100, 230).unwrap();
+        let b = p.add_note(t, c, 63, 95, 700, 500).unwrap();
+        let guide = p.add_note(t, c, 84, 113, 1400, 90).unwrap();
+        let cc = MidiControlKind::ControlChange(11);
+        p.add_control_point(t, c, cc, 220, 47).unwrap();
+        p.add_control_point(t, c, cc, 800, 127).unwrap();
+        p.add_control_point(t, c, cc, 1330, 18).unwrap();
+        p.resize_clip(t, c, 1000);
+        let original = p.clone();
+        let check = |project: &Project, id| {
+            let n = project
+                .clip(t, c)
+                .unwrap()
+                .notes
+                .iter()
+                .find(|n| n.id == id)
+                .unwrap();
+            (n.start_tick, n.duration_ticks)
+        };
+        assert_eq!(p.reverse_notes(t, c, &[]), 2);
+        assert_eq!(check(&p, a), (770, 230));
+        assert_eq!(check(&p, b), (100, 300));
+        assert_eq!(check(&p, guide), check(&original, guide));
+        assert_eq!(value_at(&points(&p, t, c, cc), 500, 127), 47);
+        assert_eq!(value_at(&points(&p, t, c, cc), 900, 127), 127);
+        assert!(points(&p, t, c, cc).contains(&(1330, 18)));
+        // The retained third voice still reappears unchanged when the crop is opened.
+        p.resize_clip(t, c, 2000);
+        assert_eq!(check(&p, guide), (1400, 90));
+        let mut hidden_only = original.clone();
+        assert_eq!(hidden_only.reverse_notes(t, c, &[guide]), 0);
+        assert_eq!(hidden_only, original);
+    }
+
+    #[test]
+    fn reversing_a_clipped_hold_keeps_both_its_edge_release_and_offcut() {
+        let (mut p, t, c) = clip();
+        p.add_note(t, c, 63, 100, 120, 1200).unwrap();
+        p.add_control_point(t, c, SUSTAIN, 120, 127).unwrap();
+        let off = p.add_control_point(t, c, SUSTAIN, 1200, 0).unwrap();
+        p.resize_clip(t, c, 960);
+        p.reverse_notes(t, c, &[]);
+        assert_eq!(points(&p, t, c, SUSTAIN), [(120, 127), (959, 0), (1200, 0)]);
+        assert!(
+            p.clip(t, c)
+                .unwrap()
+                .control_events
+                .iter()
+                .any(|p| p.id == off && p.tick == 1200)
+        );
+    }
+
+    #[test]
+    fn partial_reverse_keeps_hidden_pressure_and_unselected_voices() {
+        let (mut p, t, c) = clip();
+        let a = p.add_note(t, c, 67, 90, 100, 230).unwrap();
+        let b = p.add_note(t, c, 63, 95, 700, 500).unwrap();
+        p.add_note(t, c, 45, 62, 140, 580).unwrap();
+        let press = MidiControlKind::PolyPressure(63);
+        p.add_control_point(t, c, press, 850, 76).unwrap();
+        p.add_control_point(t, c, press, 1150, 14).unwrap();
+        p.add_control_point(t, c, SUSTAIN, 360, 127).unwrap();
+        p.resize_clip(t, c, 1000);
+        assert_eq!(p.reverse_notes(t, c, &[a, b]), 2);
+        assert_eq!(points(&p, t, c, press), [(100, 76), (250, 0), (1150, 14)]);
+        assert_eq!(points(&p, t, c, SUSTAIN), [(360, 127)]);
     }
 
     #[test]

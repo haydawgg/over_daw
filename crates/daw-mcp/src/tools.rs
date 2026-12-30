@@ -3672,6 +3672,7 @@ fn action_load_drum_rack_pad(
         "frames": meta.frame_count,
         "rack_frame_limit":MAX_RACK_TOTAL_FRAMES,
         "gain_db": meta.gain_db,
+        "decay_secs": meta.decay_secs,
         "pan": meta.pan,
         "pitch_semitones": meta.pitch_semitones,
         "one_shot": meta.one_shot,
@@ -3689,7 +3690,7 @@ fn apply_pad_meta_overrides(meta: &mut DrumPadMeta, args: &Map<String, Value>) {
         meta.name = name.trim().to_owned();
     }
     if let Some(g) = args.get("gain_db").and_then(Value::as_f64) {
-        meta.gain_db = (g as f32).clamp(-60.0, 24.0);
+        meta.gain_db = (g as f32).clamp(DrumPadMeta::MIN_GAIN_DB, DrumPadMeta::MAX_GAIN_DB);
     }
     if let Some(p) = args.get("pan").and_then(Value::as_f64) {
         meta.pan = (p as f32).clamp(-1.0, 1.0);
@@ -3704,7 +3705,7 @@ fn apply_pad_meta_overrides(meta: &mut DrumPadMeta, args: &Map<String, Value>) {
         meta.end_frac = (e as f32).clamp(0.01, 1.0);
     }
     if let Some(d) = args.get("decay_secs").and_then(Value::as_f64) {
-        meta.decay_secs = (d as f32).clamp(0.01, 30.0);
+        meta.decay_secs = (d as f32).clamp(0.0, DrumPadMeta::MAX_DECAY_SECS);
     }
     if let Some(b) = args.get("one_shot").and_then(Value::as_bool) {
         meta.one_shot = b;

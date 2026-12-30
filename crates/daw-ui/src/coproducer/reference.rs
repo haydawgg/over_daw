@@ -631,6 +631,62 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"{}");
     }
     #[test]
+    fn save_as_ends_the_previous_files_reference_only_after_commit() {
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("Original.overdaw.json");
+        let fork = dir.path().join("New mix.overdaw.json");
+        let occupied = dir.path().join("Already there.overdaw.json");
+        std::fs::write(&occupied, b"keep me").unwrap();
+        let mut app = DawApp::new();
+        app.save_project_as(original.clone(), false, false, 0.);
+        assert!(app.poll_pending_save(true, 0.));
+        assert_eq!(app.doc.path.as_ref(), Some(&original));
+        app.coproducer.read_only = false;
+        let ctx = egui::Context::default();
+        let (_tx, rx) = mpsc::channel();
+        let voice = Arc::new(DecodedAudio::from_channels(
+            48_000,
+            vec![0.2; 5000],
+            vec![0.2; 5000],
+            vec![],
+        ));
+        let flag = Arc::new(AtomicBool::new(false));
+        app.coproducer.reference = Some(Reference {
+            blind: Some(false),
+            revealed: true,
+            revision: (app.doc.generation, app.edits.history().revision()),
+            range: [0, 120],
+            cancel: flag.clone(),
+            rx,
+            result: Some(match_pair(voice.clone(), voice, [0, 120], 0)),
+        });
+        // Neither a plain save nor a refused new destination changes file scope.
+        app.save_project_or_pick(false, 1.);
+        assert!(app.poll_pending_save(true, 1.));
+        app.save_project_as(occupied.clone(), false, false, 2.);
+        app.poll_pending_save(true, 2.);
+        assert_eq!(app.doc.path.as_ref(), Some(&original));
+        assert_eq!(std::fs::read(occupied).unwrap(), b"keep me");
+        assert_eq!(
+            app.compare_reference(&ctx, &json!({"action":"status"}))
+                .unwrap()["status"],
+            "ready"
+        );
+        assert!(!flag.load(Ordering::Relaxed));
+        // The same undo revision can survive Save As. Its old comparison must not.
+        app.save_project_as(fork.clone(), false, false, 3.);
+        assert!(app.poll_pending_save(true, 3.));
+        assert_eq!(app.doc.path.as_ref(), Some(&fork));
+        assert!(
+            app.compare_reference(&ctx, &json!({"action":"save_report"}))
+                .is_err(),
+            "never file a review of the previous song under the new filename"
+        );
+        assert!(flag.load(Ordering::Relaxed));
+        assert!(app.coproducer.reference.is_none());
+    }
+
+    #[test]
     fn aligned_reference_levels_match_without_amplification_or_edits() {
         let tone = |a: f32| {
             let s: Vec<_> = (0..48000)

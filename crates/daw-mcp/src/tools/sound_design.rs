@@ -177,7 +177,11 @@ fn create(
             end_tick: end,
         };
         let raw = scratch.path().join("source.wav");
-        let summary = daw_engine::export_diagnostic_tracks_to_wav(
+        // This recipe requests an isolated stem, not a measurement of the
+        // currently auditioned mix. An unrelated solo must not silently
+        // turn the chosen source into an empty instrument. The stem path
+        // still respects explicit mutes on contributors to a selected bus.
+        let summary = daw_engine::export_tracks_to_wav(
             &p,
             &raw,
             daw_engine::ExportConfig {
@@ -255,8 +259,11 @@ fn create(
         return Err("Trim window is empty".into());
     }
     let mut cuts = vec![start];
-    let markers =
-        audio_edit::detect_transients(&source, a["sensitivity"].as_f64().unwrap_or(0.5) as f32);
+    let markers = audio_edit::detect_transients_in_range(
+        &source,
+        start..end,
+        a["sensitivity"].as_f64().unwrap_or(0.5) as f32,
+    );
     if a["slice"] == true {
         cuts.extend(
             markers
@@ -343,6 +350,7 @@ fn process(
     let mut drift = 0.;
     let mut shift = [0.; 2];
     let step = n("rate_divisor", 1.) as usize;
+    let filtering = a["lowpass_hz"].is_number();
     let quant = 2f32.powi(n("bits", 24.) as i32 - 1);
     let attack = frames("fade_in_ms");
     let release = frames("fade_out_ms");
@@ -387,17 +395,22 @@ fn process(
                 let j = x as usize;
                 src[j] + (src[(j + 1).min(count - 1)] - src[j]) * x.fract() as f32
             };
-            if i % step == 0 {
+            // The cutoff is expressed in Hz at the original sample rate. Advance
+            // the filter every frame, then sample-and-hold its output for color.
+            let latch = i % step == 0;
+            if latch || filtering {
                 let mut v = sample(pos + shift[0]) * (1. - weight as f32)
                     + sample(pos + shift[1]) * weight as f32;
-                if a["lowpass_hz"].is_number() {
+                if filtering {
                     v = filters[c].process(v).low;
                 }
-                held[c] = if a["bits"].is_number() {
-                    (v * quant).round() / quant
-                } else {
-                    v
-                };
+                if latch {
+                    held[c] = if a["bits"].is_number() {
+                        (v * quant).round() / quant
+                    } else {
+                        v
+                    };
+                }
             }
         }
         *l = held[0] * fade as f32;
@@ -432,6 +445,153 @@ mod tests {
         h.memory()
             .remember_sample_search(&json!({"samples":[{"path":path,"timeline_eligible":true}]}));
     }
+    #[test]
+    fn sound_design_lowpass_cutoff_does_not_move_with_sample_hold() {
+        let n = 4800;
+        let rate = 48000;
+        let l = (0..n)
+            .map(|i| (i as f32 * std::f32::consts::TAU * 1900.0 / rate as f32).sin() * 0.5)
+            .collect::<Vec<_>>();
+        let r = (0..n)
+            .map(|i| (i as f32 * std::f32::consts::TAU * 850.0 / rate as f32).cos() * 0.36)
+            .collect::<Vec<_>>();
+        let src = DecodedAudio::from_channels(rate, l, r, vec![]);
+        let filter = process(&src, 0, n, &json!({"lowpass_hz":3000.0,"q":0.707}), n).unwrap();
+        for div in [1, 4, 7] {
+            let both = process(
+                &src,
+                0,
+                n,
+                &json!({"lowpass_hz":3000.0,"q":0.707,"rate_divisor":div}),
+                n,
+            )
+            .unwrap();
+            let bare = process(&src, 0, n, &json!({"rate_divisor":div}), n).unwrap();
+            for (filtered, combined, original, hold) in [
+                (
+                    filter.left_slice(),
+                    both.left_slice(),
+                    src.left_slice(),
+                    bare.left_slice(),
+                ),
+                (
+                    filter.right_slice(),
+                    both.right_slice(),
+                    src.right_slice(),
+                    bare.right_slice(),
+                ),
+            ] {
+                for i in 0..n {
+                    let last = i / div * div;
+                    assert_eq!(combined[i], filtered[last], "divisor {div}, frame {i}");
+                    assert_eq!(hold[i], original[last], "unfiltered control at frame {i}");
+                }
+            }
+        }
+    }
+    #[test]
+    fn sound_design_analyzes_only_the_selected_trim_for_slicing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.overdaw.json");
+        let mut h = TestHost::default();
+        h.project_path = Some(path.clone());
+        h.project.save_to_file(&path).unwrap();
+        let run = |h: &mut TestHost, preroll: f32, name: &str| {
+            let sample = dir.path().join(name);
+            let mut data = vec![0.; 48_000];
+            for frame in [14_500, 22_000, 31_000] {
+                data[frame] = 0.025;
+            }
+            // The trim contains the exact same three quiet attacks in both files.
+            data[1_000] = preroll;
+            data[40_000] = preroll;
+            daw_engine::write_audio_buffer_wav(
+                &sample,
+                &DecodedAudio::from_channels(48_000, data.clone(), data, vec![]),
+            )
+            .unwrap();
+            source(h, &sample);
+            let result = design(
+                h,
+                json!({"sources":[sample],"slice":true,"trim_start_ms":250,"trim_end_ms":750}),
+            );
+            let ranges: Vec<_> = result["samples"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["source_frames"].clone())
+                .collect();
+            (result["transient_frames"].clone(), ranges)
+        };
+        let quiet = run(&mut h, 0., "silence-outside.wav");
+        let loud = run(&mut h, 0.9, "attacks-outside.wav");
+        assert_eq!(loud, quiet);
+        assert_eq!(quiet.1.len(), 4);
+        assert_eq!(quiet.1[0][0], 12_000);
+        assert_eq!(quiet.1[3][1], 36_000);
+        for (marker, expected) in quiet
+            .0
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip([14_500, 22_000, 31_000])
+        {
+            assert!(marker.as_u64().unwrap().abs_diff(expected) < 128);
+        }
+    }
+
+    #[test]
+    fn isolated_track_and_bus_resampling_ignore_unrelated_solo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Nickel Orchard Rain.overdaw.json");
+        let mut h = TestHost::default();
+        h.project.tracks.clear();
+        h.project_path = Some(path.clone());
+        let selected = h.project.add_track("Silver laths").unwrap();
+        let muted_member = h.project.add_track("Quiet shade").unwrap();
+        let guide = h.project.add_track("Far lamps").unwrap();
+        let bus = h.project.add_group_track("Orchard").unwrap();
+        for (id, pitch) in [(selected, 65), (muted_member, 76), (guide, 48)] {
+            let clip = h.project.add_clip(id, "Original", 0, 1920).unwrap();
+            h.project.add_note(id, clip, pitch, 96, 0, 1600).unwrap();
+        }
+        assert!(h.project.set_output_bus(selected, Some(bus)));
+        assert!(h.project.set_output_bus(muted_member, Some(bus)));
+        h.project.track_mut(muted_member).unwrap().muted = true;
+        h.project.save_to_file(&path).unwrap();
+        let capture = |h: &mut TestHost, target| {
+            let job = design(
+                h,
+                json!({"track_id":target,"start_tick":480,"end_tick":960}),
+            );
+            daw_engine::decode_audio_file(Path::new(job["samples"][0]["path"].as_str().unwrap()))
+                .unwrap()
+        };
+        let same = |a: &DecodedAudio, b: &DecodedAudio| {
+            a.left_slice() == b.left_slice() && a.right_slice() == b.right_slice()
+        };
+        let track_ref = capture(&mut h, selected);
+        let bus_ref = capture(&mut h, bus);
+        assert!(track_ref.left_slice().iter().any(|x| x.abs() > 0.01));
+        assert!(bus_ref.left_slice().iter().any(|x| x.abs() > 0.001));
+        h.project.track_mut(guide).unwrap().solo = true;
+        let before = h.project.clone();
+        assert!(
+            same(&track_ref, &capture(&mut h, selected)),
+            "an unrelated solo silenced the selected recording"
+        );
+        assert!(
+            same(&bus_ref, &capture(&mut h, bus)),
+            "an unrelated solo silenced the selected submix"
+        );
+        assert!(h.project == before, "resampling must not edit the mixer");
+        h.project.track_mut(muted_member).unwrap().muted = false;
+        assert!(
+            !same(&bus_ref, &capture(&mut h, bus)),
+            "an explicitly muted bus member must stay excluded until unmuted"
+        );
+    }
+
     #[test]
     fn deterministic_recipe_preserves_input_and_maps_to_instrument() {
         let dir = tempfile::tempdir().unwrap();

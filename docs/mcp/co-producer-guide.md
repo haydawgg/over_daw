@@ -493,7 +493,11 @@ results' sound (length, attack, tone, detected pitch, filename BPM/key), and
 `load_drum_rack_pad` accepts `tune_to` to put a pitched sample in key.
 It measures the pad's selected source-frame interval (including previously
 set trim bounds), not an excluded hit elsewhere in the source. The returned
-tuning includes the measured frame range. Sample search measures full-source
+tuning includes the measured frame range. Pad gain uses the device editor’s
+−24 to +6 dB trim. Decay is 0 to 10 seconds; 0 disables the decay envelope
+without silencing or extending the sample. Out-of-range edits are rejected;
+older projects retain their original audible levels and tails. These settings
+do not alter sample frame limits. Sample search measures full-source
 stereo energy and reports mono fold-down cancellation separately; a side-only
 sound is not silent stereo audio. Pitch detection remains tonal evidence,
 not transcription of glides or chords. In a severely cancelling signal,
@@ -743,7 +747,7 @@ load_sampler_instrument({"track_id":85,"sample_path":"<new sample path>","root_n
 | Selection | `trim_start_ms` and exclusive `trim_end_ms` are positions in 0–120000. `slice` is boolean, `sensitivity` 0–1 and `max_slices` an integer 1–16. A limit keeps the earliest slices. `fade_in_ms` and `fade_out_ms` are 0–10000 per output. |
 | Time and pitch | Boolean `reverse`, `stretch` duration factor 0.125–8, `pitch_semitones` −24–24 and additional repitch ramp `pitch_end_semitones` −24–24. Repitch modulation can exhaust the source early. |
 | Movement | `drift_cents` and `wow_cents` 0–200, `flutter_cents` 0–100, `grain_ms` 5–500, `scatter_ms` 0–2000. Scatter defaults to half a grain when grain length is supplied. With only scatter, length defaults to 50 ms. Integer `seed` 0–4294967295 defaults to 1. |
-| Color | Integer `bits` 2–24 and `rate_divisor` 1–64 for sample and hold. Optional `lowpass_hz` 20–20000, `q` 0.2–12. |
+| Color | Integer `bits` 2–24 and `rate_divisor` 1–64 for sample and hold. Optional `lowpass_hz` 20–20000, `q` 0.2–12. Filtering runs at the original sample rate, before sample-and-hold. |
 
 Each successful take has a unique `OverDAW-take-*` folder with WAVs and `recipe.json`. Track renders also keep `source.wav`. Keep the folder with the project. Recipes describe the settings and input locations. Copy external inputs separately to reproduce a recipe on another machine. To revise a take, start a new job with the updated settings.
 

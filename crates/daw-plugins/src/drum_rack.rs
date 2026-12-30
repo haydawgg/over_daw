@@ -70,6 +70,28 @@ pub struct DrumPadMeta {
 }
 
 impl DrumPadMeta {
+    /// The pad trim in the device editor, distinct from the track fader.
+    pub const MIN_GAIN_DB: f32 = -24.0;
+    pub const MAX_GAIN_DB: f32 = 6.0;
+    /// Envelope decay; zero bypasses it and plays the selected source naturally.
+    pub const MAX_DECAY_SECS: f32 = 10.0;
+
+    fn effective_gain_db(value: f32) -> f32 {
+        if value.is_finite() {
+            value.clamp(Self::MIN_GAIN_DB, Self::MAX_GAIN_DB)
+        } else {
+            0.0
+        }
+    }
+
+    fn effective_decay_secs(value: f32) -> f32 {
+        if value.is_finite() {
+            value.clamp(0.0, Self::MAX_DECAY_SECS)
+        } else {
+            0.0
+        }
+    }
+
     /// The selected half-open source-frame window, using exactly the rack's
     /// playback rounding/clamping. Empty PCM yields `(0, 0)`.
     #[must_use]
@@ -220,7 +242,7 @@ fn parse_rack(extra: &[u8]) -> Option<[PadData; PAD_COUNT]> {
         total_frames += frame_count;
         pad.meta = DrumPadMeta {
             name,
-            gain_db: if gain_db.is_finite() { gain_db } else { 0.0 },
+            gain_db: DrumPadMeta::effective_gain_db(gain_db),
             pan: if pan.is_finite() { pan } else { 0.0 },
             pitch_semitones: if pitch_semitones.is_finite() {
                 pitch_semitones
@@ -233,11 +255,7 @@ fn parse_rack(extra: &[u8]) -> Option<[PadData; PAD_COUNT]> {
                 0.0
             },
             end_frac: if end_frac.is_finite() { end_frac } else { 1.0 },
-            decay_secs: if decay_secs.is_finite() {
-                decay_secs
-            } else {
-                0.0
-            },
+            decay_secs: DrumPadMeta::effective_decay_secs(decay_secs),
             one_shot: flags & 0x01 != 0,
             reverse: flags & 0x02 != 0,
             muted: flags & 0x04 != 0,
@@ -299,7 +317,7 @@ fn parse_pad_layout(extra: &[u8]) -> Option<[(DrumPadMeta, std::ops::Range<usize
         total_frames += frame_count;
         *meta = DrumPadMeta {
             name,
-            gain_db: if gain_db.is_finite() { gain_db } else { 0.0 },
+            gain_db: DrumPadMeta::effective_gain_db(gain_db),
             pan: if pan.is_finite() { pan } else { 0.0 },
             pitch_semitones: if pitch_semitones.is_finite() {
                 pitch_semitones
@@ -312,11 +330,7 @@ fn parse_pad_layout(extra: &[u8]) -> Option<[(DrumPadMeta, std::ops::Range<usize
                 0.0
             },
             end_frac: if end_frac.is_finite() { end_frac } else { 1.0 },
-            decay_secs: if decay_secs.is_finite() {
-                decay_secs
-            } else {
-                0.0
-            },
+            decay_secs: DrumPadMeta::effective_decay_secs(decay_secs),
             one_shot: flags & 0x01 != 0,
             reverse: flags & 0x02 != 0,
             muted: flags & 0x04 != 0,
@@ -621,12 +635,12 @@ impl PadSlot {
         Self {
             pcm: pad.pcm.clone(),
             sample_rate: pad.meta.sample_rate.max(1),
-            gain: db_to_gain(pad.meta.gain_db.clamp(-24.0, 6.0)),
+            gain: db_to_gain(DrumPadMeta::effective_gain_db(pad.meta.gain_db)),
             pan: pad.meta.pan.clamp(-1.0, 1.0),
             pitch: pad.meta.pitch_semitones.clamp(-24.0, 24.0),
             start_frame: start,
             end_frame: end,
-            decay_secs: pad.meta.decay_secs.clamp(0.0, 10.0),
+            decay_secs: DrumPadMeta::effective_decay_secs(pad.meta.decay_secs),
             one_shot: pad.meta.one_shot,
             reverse: pad.meta.reverse,
             muted: pad.meta.muted,
@@ -651,13 +665,13 @@ impl PadSlot {
             if value.is_finite() { Some(value) } else { None }
         };
         let frames = self.frames();
-        self.gain = db_to_gain(f(0).unwrap_or(0.0).clamp(-24.0, 6.0));
+        self.gain = db_to_gain(DrumPadMeta::effective_gain_db(f(0).unwrap_or(0.0)));
         self.pan = f(1).unwrap_or(0.0).clamp(-1.0, 1.0);
         self.pitch = f(2).unwrap_or(0.0).clamp(-24.0, 24.0);
         let (start, end) = pad_frame_range(f(3).unwrap_or(0.0), f(4).unwrap_or(1.0), frames);
         self.start_frame = start;
         self.end_frame = end;
-        self.decay_secs = f(5).unwrap_or(0.0).clamp(0.0, 10.0);
+        self.decay_secs = DrumPadMeta::effective_decay_secs(f(5).unwrap_or(0.0));
         let flags = bytes[24];
         self.one_shot = flags & 0x01 != 0;
         self.reverse = flags & 0x02 != 0;
@@ -1180,6 +1194,39 @@ mod tests {
         slot.apply_live(&live);
         assert!(slot.start_frame < slot.frames());
         assert!(slot.end_frame <= slot.frames());
+    }
+
+    #[test]
+    fn legacy_pad_readback_reports_the_values_the_rack_actually_plays() {
+        // Old Co-Producer versions could store "24 dB / 30 s" or "-60 dB"
+        // although both the live and cold DSP paths always clipped these.
+        for (old_gain, gain, old_decay, decay) in
+            [(24.0, 6.0, 30.0, 10.0), (-60.0, -24.0, 0.0, 0.0)]
+        {
+            let original = state_with_pad(64);
+            let legacy = DrumPadMeta {
+                gain_db: old_gain,
+                decay_secs: old_decay,
+                ..parse_pad_metas(&original)[0].clone()
+            };
+            let state = update_pad_in_state(&original, 0, &legacy, None);
+            let metadata = parse_pad_metas(&state);
+            let cold = parse_rack(extra_section(&state).unwrap()).unwrap();
+            assert_eq!((metadata[0].gain_db, metadata[0].decay_secs), (gain, decay));
+            assert_eq!(
+                (cold[0].meta.gain_db, cold[0].meta.decay_secs),
+                (gain, decay)
+            );
+            assert_eq!(metadata[0].frame_count, 64);
+            let mut slot = PadSlot::from_data(&cold[0]);
+            assert_eq!((slot.gain, slot.decay_secs), (db_to_gain(gain), decay));
+            let mut live = [0; LIVE_EXTRA_BYTES];
+            let mut old = metadata;
+            old[0] = legacy;
+            encode_live(&old, &mut live);
+            slot.apply_live((&live[..LIVE_PAD_BYTES]).try_into().unwrap());
+            assert_eq!((slot.gain, slot.decay_secs), (db_to_gain(gain), decay));
+        }
     }
 
     #[test]
