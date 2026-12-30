@@ -2,6 +2,14 @@
 
 use super::*;
 
+/// Timeline operations which preserve the alignment of linked recordings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkedAudioEdit {
+    Split { at: u64 },
+    TrimStart { at: u64 },
+    Resize { length: u64 },
+}
+
 impl Project {
     /// Match an edit group by unique timeline bounds; never guess at a
     /// stacked, frozen, or missing microphone clip.
@@ -35,6 +43,111 @@ impl Project {
             }
         }
         Some(result)
+    }
+
+    /// Apply an exact edge edit to every member of the microphone group.
+    /// Returns each track and all of its resulting pieces (left-to-right),
+    /// with the selected track first. A failed dry trial never consumes IDs
+    /// or exposes a half-edited group, even when loop slices differ.
+    pub fn edit_linked_audio(
+        &mut self,
+        track: u64,
+        id: u64,
+        edit: LinkedAudioEdit,
+    ) -> Result<Vec<(u64, Vec<u64>)>, &'static str> {
+        let members = self
+            .linked_audio_members(track, id)
+            .ok_or("Linked audio needs exactly one matching, unfrozen clip on every group track")?;
+        let c = self.audio_clip(track, id).ok_or("Missing audio clip")?;
+        let (start, end) = (c.start_tick, c.end_tick());
+        let expected_bounds = match edit {
+            LinkedAudioEdit::Split { at } if start < at && at < end => (start, end),
+            LinkedAudioEdit::TrimStart { at } if at < end && at != start => (at, end),
+            LinkedAudioEdit::Resize { length } if length > 0 => (
+                start,
+                start.checked_add(length).ok_or("Clip end out of range")?,
+            ),
+            _ => return Err("Invalid audio edge"),
+        };
+        let mut trial = self.clone();
+        let mut results = Vec::with_capacity(members.len());
+        for (t, c) in members {
+            let row = trial
+                .track(t)
+                .filter(|t| t.accepts_clips())
+                .ok_or("Linked track is not editable")?;
+            let pos = row
+                .audio_clips
+                .iter()
+                .position(|x| x.id == c)
+                .ok_or("Missing linked clip")?;
+            let count = row.audio_clips.len();
+            let pieces = match edit {
+                LinkedAudioEdit::Split { at } => trial
+                    .split_audio_clip(t, c, at)
+                    .ok_or("Invalid linked split")?,
+                LinkedAudioEdit::TrimStart { at } => {
+                    trial.trim_audio_clip_start(t, c, at).ok_or("One linked recording or alternate take lacks the earlier source audio, or the trim is invalid")?;
+                    // A loop trim may prepend or materialize multiple pieces;
+                    // the trim helper replaces precisely this row's old slot.
+                    let row = trial.track(t).ok_or("Missing linked track")?;
+                    let added = row
+                        .audio_clips
+                        .len()
+                        .checked_sub(count)
+                        .ok_or("Invalid trim result")?;
+                    row.audio_clips
+                        .get(pos..pos + added + 1)
+                        .ok_or("Missing trim pieces")?
+                        .iter()
+                        .map(|x| x.id)
+                        .collect()
+                }
+                LinkedAudioEdit::Resize { length } => {
+                    if trial
+                        .audio_clip(t, c)
+                        .is_some_and(|x| x.length_ticks != length)
+                        && !trial.resize_audio_clip(t, c, length)
+                    {
+                        return Err("Invalid linked resize");
+                    }
+                    vec![c]
+                }
+            };
+            let mut cursor = expected_bounds.0;
+            for &piece in &pieces {
+                let x = trial.audio_clip(t, piece).ok_or("Missing audio piece")?;
+                if x.start_tick != cursor || x.length_ticks == 0 {
+                    return Err("The linked edit would leave a gap or overlap");
+                }
+                cursor = x.end_tick();
+            }
+            if cursor != expected_bounds.1 {
+                return Err("One linked member cannot reach the requested boundary");
+            }
+            results.push((t, pieces));
+        }
+        // Reject divergent loop-piece geometry and accidental relinking to
+        // pre-existing clips. Matching original bounds alone is insufficient.
+        for (i, &piece) in results[0].1.iter().enumerate() {
+            let mut expected = Vec::with_capacity(results.len());
+            for (t, pieces) in &results {
+                if pieces.len() != results[0].1.len() {
+                    return Err("The linked edit would produce differently sliced recordings");
+                }
+                expected.push((*t, pieces[i]));
+            }
+            let mut actual = trial
+                .linked_audio_members(track, piece)
+                .ok_or("The linked edit would leave ambiguous or misaligned microphones")?;
+            expected.sort_unstable();
+            actual.sort_unstable();
+            if actual != expected {
+                return Err("The linked edit would switch to a different recording");
+            }
+        }
+        *self = trial;
+        Ok(results)
     }
 
     /// Adds a MIDI clip to `track_id` at `[start_tick, start_tick + length_ticks)` and returns its ID.
@@ -237,6 +350,7 @@ impl Project {
         let Some(clip) = self.audio_clip_mut(track_id, clip_id) else {
             return false;
         };
+        clip.project_sliced_fades_for_resize(clamped);
         clip.set_length_ticks(clamped);
         if let Some((end, tempo)) = warp_end {
             clip.source_window_secs = Some(end - clip.offset_secs);
@@ -603,37 +717,13 @@ impl Project {
             return false;
         }
         let tempo = self.tempo_map();
-        // Take offsets shift by the source distance from the clip start to
-        // the piece start. Use the wrapped position: on a looped clip a
-        // cycle-aligned piece restarts at the window start, so a boundary
-        // there must not shift takes by a whole cycle (unlike
-        // `source_secs_between`, whose interval-end unwraps boundaries).
-        let offset_delta = |abs_from: u64, abs_to: u64| {
-            (original.source_secs_at_tick(abs_to, &tempo)
-                - original.source_secs_at_tick(abs_from, &tempo))
-            .max(0.0)
-        };
-        let sliced_takes = |piece_start: u64| -> Vec<AudioTake> {
-            let delta = offset_delta(clip_start, piece_start);
-            original
-                .takes
-                .iter()
-                .map(|t| AudioTake {
-                    recording_gaps: t.recording_gaps.clone(),
-                    recording_errors: t.recording_errors,
-                    name: t.name.clone(),
-                    file_path: t.file_path.clone(),
-                    offset_secs: (t.offset_secs + delta).max(0.0),
-                })
-                .collect()
-        };
         let mut next_id = self.next_id.max(1);
         let mut allocate = || {
             let id = next_id;
             next_id = next_id.saturating_add(1);
             id
         };
-        let mut pieces: Vec<(AudioClip, u64)> = Vec::new(); // (clip, absolute start)
+        let mut pieces = Vec::new();
         let mut middle_ids: Vec<u64> = Vec::new();
         if range_start > clip_start {
             for piece in Self::audio_slice_pieces(
@@ -644,10 +734,7 @@ impl Project {
                 &tempo,
                 original.id,
             ) {
-                {
-                    let start_tick = piece.start_tick;
-                    pieces.push((piece, start_tick));
-                }
+                pieces.push(piece);
             }
         }
         let middle_first_id = if pieces.is_empty() {
@@ -664,10 +751,7 @@ impl Project {
             middle_first_id,
         ) {
             middle_ids.push(piece.id);
-            {
-                let start_tick = piece.start_tick;
-                pieces.push((piece, start_tick));
-            }
+            pieces.push(piece);
         }
         if range_end < clip_end {
             let rest_first_id = allocate();
@@ -679,28 +763,19 @@ impl Project {
                 &tempo,
                 rest_first_id,
             ) {
-                {
-                    let start_tick = piece.start_tick;
-                    pieces.push((piece, start_tick));
-                }
+                pieces.push(piece);
             }
         }
-        let orig_active = original.active_take;
         let Some(track) = self.track_mut(track_id) else {
             return false;
         };
         let Some(pos) = track.audio_clips.iter().position(|c| c.id == clip_id) else {
             return false;
         };
-        let mut new_pieces: Vec<AudioClip> = pieces
-            .into_iter()
-            .map(|(mut clip, abs_start)| {
-                clip.takes = sliced_takes(abs_start);
-                clip.active_take = orig_active.min(clip.takes.len().saturating_sub(1));
-                clip
-            })
-            .collect();
-        track.audio_clips.splice(pos..pos + 1, new_pieces.drain(..));
+        // audio_slice_pieces already shifts every take by the physical source
+        // cursor, preserving the shared loop phase and repitch rate. Do not
+        // overwrite those offsets with nominal tick-to-source positions.
+        track.audio_clips.splice(pos..pos + 1, pieces);
         self.next_id = next_id;
         // Mirror the comped take onto every piece overlapping the range.
         // `set_audio_clip_take` shifts warp pins with the chosen take's
@@ -710,5 +785,124 @@ impl Project {
             self.set_audio_clip_take(track_id, middle_id, take);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod linked_edge_tests {
+    use super::*;
+
+    fn pair() -> (Project, [(u64, u64); 2]) {
+        let mut p = Project::default();
+        p.transport.bpm = 120.0;
+        let ids = ["Close", "Room"].map(|name| {
+            let t = p.add_track(name).unwrap();
+            p.track_mut(t).unwrap().edit_group = 1;
+            let c = p
+                .add_audio_clip(t, name, format!("{name}.wav"), 1920, 3840)
+                .unwrap();
+            let x = p.audio_clip_mut(t, c).unwrap();
+            x.offset_secs = 1.0;
+            x.source_window_secs = Some(2.0);
+            (t, c)
+        });
+        (p, ids)
+    }
+
+    #[test]
+    fn linked_split_refuses_unequal_loop_pieces_without_consuming_ids() {
+        let (mut p, [(a, ac), (b, bc)]) = pair();
+        let x = p.audio_clip_mut(a, ac).unwrap();
+        x.looped = true;
+        x.loop_length_ticks = Some(1920);
+        x.source_window_secs = Some(1.0);
+        let before = p.clone();
+        // The old desktop recipe applied independent splits to a clone,
+        // then published it without this final alignment check.
+        let mut old_trial = before.clone();
+        let left = old_trial.split_audio_clip(a, ac, 2880).unwrap();
+        let right = old_trial.split_audio_clip(b, bc, 2880).unwrap();
+        assert_eq!((left.len(), right.len()), (3, 2));
+        assert!(old_trial.linked_audio_members(a, left[1]).is_none());
+        assert!(
+            p.edit_linked_audio(a, ac, LinkedAudioEdit::Split { at: 2880 })
+                .is_err()
+        );
+        assert_eq!(p, before);
+        let x = p.audio_clip_mut(b, bc).unwrap();
+        x.looped = true;
+        x.loop_length_ticks = Some(1920);
+        x.source_window_secs = Some(1.0);
+        let rows = p
+            .edit_linked_audio(a, ac, LinkedAudioEdit::Split { at: 2880 })
+            .unwrap();
+        assert_eq!(rows[0].1.len(), 3);
+        assert_eq!(rows[1].1.len(), 3);
+        for i in 0..3 {
+            let x = p.audio_clip(a, rows[0].1[i]).unwrap();
+            let y = p.audio_clip(b, rows[1].1[i]).unwrap();
+            assert_eq!(
+                (x.start_tick, x.length_ticks),
+                (y.start_tick, y.length_ticks)
+            );
+            assert_eq!(
+                p.linked_audio_members(a, x.id).unwrap(),
+                vec![(a, x.id), (b, y.id)]
+            );
+        }
+    }
+
+    #[test]
+    fn linked_trim_checks_every_inactive_take_and_exact_requested_bounds() {
+        let (mut p, [(a, ac), (b, bc)]) = pair();
+        let x = p.audio_clip_mut(b, bc).unwrap();
+        x.takes = vec![
+            AudioTake {
+                name: "Active".into(),
+                file_path: "active.wav".into(),
+                offset_secs: 1.0,
+                recording_errors: 0,
+                recording_gaps: vec![],
+            },
+            AudioTake {
+                name: "Alternate".into(),
+                file_path: "alt.wav".into(),
+                offset_secs: 0.125,
+                recording_errors: 0,
+                recording_gaps: vec![],
+            },
+        ];
+        let before = p.clone();
+        assert!(
+            p.edit_linked_audio(a, ac, LinkedAudioEdit::TrimStart { at: 960 })
+                .is_err()
+        );
+        assert_eq!(p, before);
+        p.audio_clip_mut(b, bc).unwrap().takes[1].offset_secs = 0.75;
+        p.edit_linked_audio(a, ac, LinkedAudioEdit::TrimStart { at: 960 })
+            .unwrap();
+        assert_eq!(p.audio_clip(b, bc).unwrap().takes[1].offset_secs, 0.25);
+        for (t, c) in [(a, ac), (b, bc)] {
+            assert_eq!(
+                (
+                    p.audio_clip(t, c).unwrap().start_tick,
+                    p.audio_clip(t, c).unwrap().length_ticks
+                ),
+                (960, 4800)
+            );
+        }
+    }
+
+    #[test]
+    fn linked_edge_refuses_relinking_to_existing_recording() {
+        let (mut p, [(a, ac), (b, _)]) = pair();
+        p.add_audio_clip(b, "Spare", "spare.wav", 1920, 1920)
+            .unwrap();
+        let before = p.clone();
+        assert!(
+            p.edit_linked_audio(a, ac, LinkedAudioEdit::Resize { length: 1920 })
+                .is_err()
+        );
+        assert_eq!(p, before);
     }
 }

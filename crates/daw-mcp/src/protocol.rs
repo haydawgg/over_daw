@@ -730,7 +730,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "range": { "type": "string", "enum": ["loop", "song", "full"], "description": "Defaults to the enabled loop if valid, otherwise the full song." },
                     "sample_rate": { "type": "integer", "enum": daw_engine::STANDARD_SAMPLE_RATES, "default": 48000 },
                     "format": { "type": "string", "enum": ["float32", "pcm24", "pcm16"], "description": "Defaults to pcm24 with output_path and float32 otherwise." },
-                    "auto_plugin_tail": { "type": "boolean", "default": false },
+                    "auto_plugin_tail": { "type": "boolean", "default": false, "description": "Extend the requested tail for sounding native synth releases and reported plug-in tails along the rendered routes (up to 30 seconds)." },
                     "tail_secs": { "type": "number", "minimum": 0.0, "maximum": 30.0, "default": 0.5, "description": "The renderer caps the configured tail at 10 seconds." },
                     "output_path": { "type": "string", "description": "Optional new .wav file. Existing files cannot be replaced. Defaults to a unique file in the system temp directory." },
                     "overwrite": { "type": "boolean", "description": "Only false is accepted: a bounce never replaces an existing file." },
@@ -881,7 +881,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
     );
     add(
         "get_audio_clip_detail",
-        "Read a specific timeline audio clip's source window, placement, fades, looping, stretch, pitch and saved recording diagnostics without opening its audio file. Recording gap ticks are the first 64 projected half-open song ranges within the active clip; file-wide stream errors are not a per-range error count. Missing markers do not prove the audio is defect-free.",
+        "Read a specific timeline audio clip's source window, placement, fades, looping, stretch, pitch and saved recording diagnostics without opening its audio file. Recording gap ticks are the first 64 projected half-open song ranges within the active clip; recording_gap_ticks_approximate warns that offline stretch/warp uses a source-coordinate estimate; file-wide stream errors are not a per-range error count. Missing markers do not prove the audio is defect-free.",
         &["track_id", "clip_id"],
         json!({"track_id":{"type":"integer","minimum":1},"clip_id":{"type":"integer","minimum":1}}),
     );
@@ -988,7 +988,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
                 "edit_clips"
             },
             if audio {
-                "Edit an audio clip. Linked audio moves and mutes apply to all aligned group members; other linked edits require the timeline. Mute silences the clip without removing anything. Stretch preserves source duration on unlooped clips without warp pins. Resize/trim of warped clips preserves the retained source-to-tick curve; a resulting pin-free linear stretch follows tempo, and Undo restores removed pins. Move, duplicate, trim_start and split take timeline position."
+                "Edit an audio clip. Linked audio moves, mutes, splits, start trims and resizes apply atomically to all aligned group members. Linked edge edits return each track's piece IDs in affected; ambiguous or misaligned results are refused. Other linked edits require the timeline. Mute silences the clip without removing anything. Stretch preserves source duration on unlooped clips without warp pins. Resize/trim of warped clips preserves the retained source-to-tick curve; a resulting pin-free linear stretch follows tempo, and Undo restores removed pins. Move, duplicate, trim_start and split take timeline position."
             } else {
                 "Edit a MIDI clip. Move, duplicate, trim_start and split take timeline position. Split returns right clip_id. Mute silences the clip without removing anything."
             },

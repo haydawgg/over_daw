@@ -12,8 +12,9 @@
 //! Protocol (little-endian, length-prefixed strings/blobs):
 //! parent → child: `1` INIT, `6` BLOCK with sidechain, `7` BLOCK without,
 //! `3` SAVE_STATE, `4` LOAD_STATE,
-//! `5` SHUTDOWN, `8` EDITOR. Child → parent: `101` INIT_OK, `102` BLOCK_OUT,
-//! `103` STATE (u32::MAX length = error), `104` EDITOR_REPLY, `255` ERROR.
+//! `5` SHUTDOWN, `8` EDITOR, `9` OFFLINE_TAIL. Child → parent: `101` INIT_OK,
+//! `102` BLOCK_OUT, `103` STATE (u32::MAX length = error), `104` EDITOR_REPLY,
+//! `105` TAIL (u32 frames), `255` ERROR.
 //!
 //! INIT_OK carries the plug-in latency and tail, then a [`ChildDescriptor`]
 //! (audio port counts, sidechain, MIDI input, parameter list with units).
@@ -51,7 +52,8 @@ use crate::plugin_isolation::{HostProcessor, IsolatedClient, IsolationEvent};
 /// layouts or required behavior changes. V9 must deliver Program Change;
 /// a V8 helper silently ignores it and renders the previous instrument.
 /// V10 restarts a live CLAP plug-in inside the helper.
-const CHILD_PROTOCOL_VERSION: u32 = 10;
+/// V11 can query the processed CLAP tail at the end of an offline bounce.
+const CHILD_PROTOCOL_VERSION: u32 = 11;
 
 const MSG_INIT: u8 = 1;
 const MSG_BLOCK: u8 = 6; // Includes two sidechain planes, even for a silent key.
@@ -62,10 +64,12 @@ const MSG_SHUTDOWN: u8 = 5;
 /// Open (op 1, then a title) or close (op 0) the plug-in's own editor.
 /// The child answers at once and opens the window in the background.
 const MSG_EDITOR: u8 = 8;
+const MSG_OFFLINE_TAIL: u8 = 9;
 const MSG_INIT_OK: u8 = 101;
 const MSG_BLOCK_OUT: u8 = 102;
 const MSG_STATE: u8 = 103;
 const MSG_EDITOR_REPLY: u8 = 104;
+const MSG_TAIL: u8 = 105;
 const MSG_ERROR: u8 = 255;
 const MAX_STRING_BYTES: usize = 1 << 20;
 const MAX_STATE_BYTES: usize = 1 << 26;
@@ -480,6 +484,37 @@ pub(crate) struct ChildState {
 }
 
 impl ChildState {
+    /// Query only the synchronous offline pipe, after all song blocks have completed.
+    /// Never do IPC or call a plug-in's tail extension from the live mixer callback.
+    pub(crate) fn offline_tail(&self, timeout: Duration) -> Result<Option<u32>, String> {
+        let Some(pipe) = self.sync.as_ref().cloned() else {
+            return Ok(None);
+        };
+        let (tx, rx) = mpsc::channel();
+        // A plug-in callback can hang. On timeout the export fails, its owner kills
+        // the child during teardown, and we never join a stuck pipe reader.
+        std::thread::Builder::new()
+            .name("plugin-host-tail".into())
+            .spawn(move || {
+                let result = pipe
+                    .lock()
+                    .map_err(|_| std::io::Error::other("plug-in host pipe unavailable"))
+                    .and_then(|mut pipe| pipe.read_processed_tail());
+                let _ = tx.send(result);
+            })
+            .map_err(|err| err.to_string())?;
+        match rx.recv_timeout(timeout) {
+            Ok(Ok(frames)) => Ok(Some(frames)),
+            result => {
+                self.crashed.store(true, Ordering::Release);
+                Err(match result {
+                    Ok(Err(error)) => format!("could not read processed plug-in tail: {error}"),
+                    _ => "plug-in host did not answer the offline tail query in time".to_owned(),
+                })
+            }
+        }
+    }
+
     /// Whether the plug-in asked for a restart since the last call.
     pub(crate) fn take_reload(&self) -> bool {
         self.reload.swap(false, Ordering::AcqRel)
@@ -828,6 +863,20 @@ struct PipeHostProcessor<W: Write + Send + 'static, R: Read + Send + 'static> {
 }
 
 impl<W: Write + Send + 'static, R: Read + Send + 'static> PipeHostProcessor<W, R> {
+    fn read_processed_tail(&mut self) -> std::io::Result<u32> {
+        self.writer.write_all(&[MSG_OFFLINE_TAIL])?;
+        self.writer.flush()?;
+        let mut tag = [0];
+        self.reader.read_exact(&mut tag)?;
+        if tag[0] != MSG_TAIL {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unexpected plug-in tail reply",
+            ));
+        }
+        read_u32(&mut self.reader)
+    }
+
     fn service_control(&mut self) {
         while let Ok(request) = self.control_rx.try_recv() {
             match request {
@@ -1931,6 +1980,26 @@ fn run_protocol(main: MainLink) -> i32 {
                     output.flush()
                 })();
                 if send.is_err() {
+                    return 0;
+                }
+            }
+            MSG_OFFLINE_TAIL => {
+                let Some(Hosted::Clap(clap)) = hosted.as_mut() else {
+                    return 1;
+                };
+                let Some(node) = &mut clap.node else { return 1 };
+                if clap.live {
+                    return 1;
+                }
+                // The protocol thread owns the actual processed CLAP audio handle.
+                // No tail extension means zero; no live callback or shadow is queried.
+                let tail = node.processed_local_tail().unwrap_or(0);
+                if output
+                    .write_all(&[MSG_TAIL])
+                    .and_then(|()| write_u32(&mut output, tail))
+                    .and_then(|()| output.flush())
+                    .is_err()
+                {
                     return 0;
                 }
             }

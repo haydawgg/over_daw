@@ -110,11 +110,39 @@ pub(super) fn clips(
         let members = p
             .linked_audio_members(t, id)
             .ok_or("Linked audio needs one matching, unfrozen clip on every group track")?;
-        if members.len() > 1 && !matches!(op(a)?, "move" | "mute" | "unmute") {
-            return Err(
-                "Use the timeline for this linked audio edit; Co-Producer supports linked moves and mutes"
-                    .into(),
-            );
+        if members.len() > 1 {
+            use daw_core::model::LinkedAudioEdit;
+            let edge = match op(a)? {
+                "split" => Some(LinkedAudioEdit::Split { at: position(p, a, "position")? }),
+                "trim_start" => Some(LinkedAudioEdit::TrimStart { at: position(p, a, "position")? }),
+                "resize" => Some(LinkedAudioEdit::Resize {
+                    length: parse_duration(a.get("length").ok_or("length required")?, &p.signature_map(), start)?,
+                }),
+                "move" | "mute" | "unmute" => None,
+                _ => return Err("Use the timeline for this linked audio edit; Co-Producer supports linked moves, mutes, splits, trims and resizes".into()),
+            };
+            if let Some(edge) = edge {
+                let rows = p.edit_linked_audio(t, id, edge)?;
+                let pieces = &rows[0].1;
+                let out = match edge {
+                    LinkedAudioEdit::Split { at } | LinkedAudioEdit::TrimStart { at } => pieces
+                        .iter()
+                        .copied()
+                        .find(|&piece| p.audio_clip(t, piece).is_some_and(|c| c.start_tick == at))
+                        .ok_or("Missing resulting edge piece")?,
+                    LinkedAudioEdit::Resize { .. } => id,
+                };
+                let affected = rows
+                    .iter()
+                    .map(|(track, clips)| {
+                        json!({
+                            "track_id":track,"pieces":clips
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                *focus = Some((t, Some(out)));
+                return Ok(json!({"track_id":t,"clip_id":out,"pieces":pieces,"affected":affected}));
+            }
         }
         Some(members)
     } else {
@@ -215,7 +243,11 @@ pub(super) fn clips(
         "trim_start" => {
             let at = position(p, a, "position")?;
             if audio {
-                out = p.trim_audio_clip_start(t, id, at).ok_or("Invalid trim")?;
+                out = p.trim_audio_clip_start(t, id, at).ok_or(if at < start {
+                    "Cannot extend this clip: check the loop limit and that every take has enough earlier source audio"
+                } else {
+                    "Invalid trim"
+                })?;
             } else if !p.trim_clip_left(t, id, at) {
                 return Err("Invalid trim".into());
             }

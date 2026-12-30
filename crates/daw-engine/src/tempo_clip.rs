@@ -330,10 +330,11 @@ impl TempoClipRender {
                     return Err(AudioEditError::InvalidPitch);
                 }
                 if self.spans.len() > 1 {
-                    let available = self.source.frame_count().saturating_sub(start).max(1);
-                    let scaled_source = ((source as f64 * pitch_factor).round() as usize)
-                        .max(1)
-                        .min(available);
+                    // Preserve the requested playback rate even when the
+                    // recording ends partway through the span. Clamping the
+                    // input length would audibly slow the remaining material
+                    // and stretch it through the intended silent tail.
+                    let scaled_source = ((source as f64 * pitch_factor).round() as usize).max(1);
                     process_audio_window_repitch(&self.source, start, scaled_source, target)
                 } else {
                     let adjusted = ((target as f64 / pitch_factor).round() as usize).max(1);
@@ -725,6 +726,30 @@ mod tests {
         assert_eq!(clip.warp_markers, snapshot);
         let render = TempoClipRender::new(&clip, &tempo, &source(2)).unwrap();
         assert_eq!(render.spans, vec![(750, 500), (1_250, 1_500)]);
+    }
+
+    #[test]
+    fn repitch_tempo_span_keeps_its_rate_when_source_runs_out() {
+        let mut clip = following_clip(&TempoMap::constant(120.));
+        clip.stretch_mode = StretchMode::Repitch;
+        clip.pitch_semitones = 12;
+        let tempo = TempoMap::new(
+            120.,
+            &[TempoPoint {
+                tick: 1920,
+                bpm: 60.,
+            }],
+        );
+        // Final span starts at source 1 s and wants two source seconds for
+        // its 2 s target. Only one second of input is available.
+        let src = source(2);
+        let render = TempoClipRender::new(&clip, &tempo, &src).unwrap();
+        assert_eq!(render.spans, vec![(1000, 1000), (1000, 2000)]);
+        let pcm = render.render().unwrap();
+        assert_eq!(pcm.left_slice().len(), 3000);
+        assert_eq!(pcm.left_slice()[1010..1990], src.left_slice()[1010..1990]);
+        assert!(pcm.left_slice()[2000..].iter().all(|x| *x == 0.));
+        assert!(pcm.right_slice()[2000..].iter().all(|x| *x == 0.));
     }
 
     #[test]

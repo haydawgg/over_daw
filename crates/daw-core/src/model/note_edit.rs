@@ -529,7 +529,7 @@ impl Project {
             }
         }
         if has_pressure && !accepted.is_empty() {
-            control_time::move_quantized_pressure(clip, &accepted, track_channel);
+            control_time::move_start_pressure(clip, &accepted, track_channel);
         }
         for &(index, target) in &accepted {
             clip.notes[index].start_tick = target;
@@ -922,6 +922,10 @@ impl Project {
         if timing_ticks == 0 && velocity == 0 {
             return 0;
         }
+        let Some(track_channel) = self.track(track_id).map(|track| track.midi_output_channel)
+        else {
+            return 0;
+        };
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
             return 0;
         };
@@ -931,8 +935,17 @@ impl Project {
         } else {
             0
         };
+        // Preserve original gates until pressure ownership is resolved for
+        // the whole batch. Ordinary clips keep the allocation-free path.
+        let follow_pressure = timing_ticks != 0
+            && clip
+                .control_events
+                .iter()
+                .any(|p| matches!(p.kind, MidiControlKind::PolyPressure(_)));
+        let mut retimed = Vec::new();
+        let mut retimed_velocities = Vec::new();
         let mut changed = 0;
-        for note in &mut clip.notes {
+        for (index, note) in clip.notes.iter_mut().enumerate() {
             if !note_ids.is_empty() && !note_ids.contains(&note.id) {
                 continue;
             }
@@ -985,9 +998,25 @@ impl Project {
                 .clamp(first_start, last_start);
             let vel = (i64::from(note.velocity) + offset(u64::from(velocity))).clamp(1, 127) as u8;
             if (start, vel) != (note.start_tick, note.velocity) {
-                note.start_tick = start;
-                note.velocity = vel;
-                changed += 1;
+                if follow_pressure && start != note.start_tick {
+                    retimed.push((index, start));
+                    retimed_velocities.push(vel);
+                } else {
+                    note.start_tick = start;
+                    note.velocity = vel;
+                    changed += 1;
+                }
+            }
+        }
+        if !retimed.is_empty() {
+            control_time::humanize_start_pressure(clip, &mut retimed, track_channel);
+            for ((index, start), vel) in retimed.into_iter().zip(retimed_velocities) {
+                let note = &mut clip.notes[index];
+                if (note.start_tick, note.velocity) != (start, vel) {
+                    note.start_tick = start;
+                    note.velocity = vel;
+                    changed += 1;
+                }
             }
         }
         changed

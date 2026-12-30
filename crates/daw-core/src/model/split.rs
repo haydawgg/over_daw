@@ -463,6 +463,17 @@ impl Project {
         if next_start >= end || next_start == start {
             return None;
         }
+        // Extending must be reversible for inactive takes as well. Clamping
+        // an earlier-starting pass to zero would slip it when we trim back.
+        // The live clip is authoritative for the currently selected take.
+        let can_slip_to = |origin: f64| {
+            let delta = origin - clip.offset_secs;
+            origin >= -1e-9
+                && (delta >= 0.0
+                    || clip.takes.iter().enumerate().all(|(idx, take)| {
+                        idx == clip.active_take || take.offset_secs + delta >= -1e-9
+                    }))
+        };
         let mut next_id = self.next_id.max(1);
         let mut allocate = || {
             let id = next_id;
@@ -514,7 +525,7 @@ impl Project {
             probe.length_ticks = cycle;
             let nominal = probe.source_secs_at_tick(next_start, &tempo);
             let candidate = probe.edit_source_origin(next_start, &tempo, nominal);
-            if candidate < -1e-9 {
+            if !can_slip_to(candidate) {
                 return None;
             }
             let candidate = candidate.max(0.0);
@@ -554,7 +565,7 @@ impl Project {
         // otherwise clear it for non-follow-tempo clips).
         let nominal_start = clip.source_secs_at_tick(next_start, &tempo);
         let new_offset = clip.edit_source_origin(next_start, &tempo, nominal_start);
-        if new_offset < -1e-9 {
+        if !can_slip_to(new_offset) {
             return None;
         }
         let new_offset = new_offset.max(0.0);
@@ -632,6 +643,140 @@ mod keep_ranges_tests {
         assert_eq!(restored.offset_secs, 0.25);
         assert_eq!(restored.takes[0].offset_secs, 1.0);
         assert_eq!(restored.source_window_secs, Some(8.0));
+    }
+
+    #[test]
+    fn repitch_extension_refuses_to_clamp_an_inactive_take() {
+        for looped in [false, true] {
+            let (mut project, track, id) = take();
+            project.transport.bpm = 120.;
+            let clip = project.audio_clip_mut(track, id).unwrap();
+            clip.start_tick = 1920;
+            clip.offset_secs = 2.;
+            clip.stretch_mode = StretchMode::Repitch;
+            clip.pitch_semitones = 12;
+            clip.looped = looped;
+            clip.loop_length_ticks = looped.then_some(1920);
+            clip.takes = [2., 0.75]
+                .map(|offset_secs| AudioTake {
+                    name: "Pass".into(),
+                    file_path: "vocal.wav".into(),
+                    offset_secs,
+                    recording_gaps: vec![],
+                    recording_errors: 0,
+                })
+                .to_vec();
+            let original = project.clone();
+            // Half a second of timeline needs one second of source for *each* pass.
+            assert_eq!(project.trim_audio_clip_start(track, id, 960), None);
+            assert_eq!(project, original);
+            project.audio_clip_mut(track, id).unwrap().takes[1].offset_secs = 1.25;
+            assert_eq!(project.trim_audio_clip_start(track, id, 960), Some(id));
+            let first = project
+                .track(track)
+                .unwrap()
+                .audio_clips
+                .iter()
+                .find(|c| c.start_tick == 960)
+                .unwrap();
+            assert_eq!(first.offset_secs, 1.);
+            assert_eq!(first.takes[1].offset_secs, 0.25);
+        }
+    }
+
+    #[test]
+    fn warp_slice_matching_endpoint_duration_preserves_intermediate_tempo_map() {
+        let (mut p, t, c) = take();
+        p.transport.bpm = 120.;
+        p.tempo_points = vec![crate::TempoPoint {
+            tick: 1920,
+            bpm: 60.,
+        }];
+        let clip = p.audio_clip_mut(t, c).unwrap();
+        clip.start_tick = 0;
+        clip.length_ticks = 5760;
+        clip.offset_secs = 0.;
+        clip.source_window_secs = Some(4.);
+        clip.warp_markers = vec![WarpMarker {
+            offset_ticks: 3840,
+            source_secs: 3.,
+        }];
+        let original = p.clone();
+        let map = p.tempo_map();
+        // Three seconds in both maps, but first 1920 ticks should consume 1.5, not 1.
+        assert!(p.split_audio_clip(t, c, 3840).is_some());
+        let left = p.audio_clip(t, c).unwrap();
+        assert!(left.warp_markers.is_empty() && left.follow_tempo);
+        for tick in (0..=3840).step_by(96) {
+            assert!(
+                (left.source_secs_at_tick(tick, &map)
+                    - original
+                        .audio_clip(t, c)
+                        .unwrap()
+                        .source_secs_at_tick(tick, &map))
+                .abs()
+                    < 1e-9
+            );
+        }
+        // A tempo change exactly at the right edge affects only the next
+        // piece. A genuinely natural left slice stays independent of future tempo.
+        let mut straight = original.clone();
+        straight.tempo_points[0].tick = 3840;
+        straight.audio_clip_mut(t, c).unwrap().warp_markers[0].source_secs = 2.;
+        assert!(straight.split_audio_clip(t, c, 3840).is_some());
+        let neutral = straight.audio_clip(t, c).unwrap();
+        assert!(!neutral.follow_tempo && neutral.source_window_secs.is_none());
+
+        let mut resized = original;
+        assert!(resized.resize_audio_clip(t, c, 3840));
+        assert_eq!(
+            resized
+                .audio_clip(t, c)
+                .unwrap()
+                .source_secs_at_tick(960, &map),
+            0.75
+        );
+    }
+
+    #[test]
+    fn repitch_terminal_span_trim_uses_the_physical_source_cursor() {
+        for (pitch, origin) in [(12, 3.25), (-12, 1.75), (0, 2.25)] {
+            let (mut project, track, id) = take();
+            project.transport.bpm = 120.;
+            project.tempo_points = vec![crate::TempoPoint {
+                tick: 1920,
+                bpm: 60.,
+            }];
+            let c = project.audio_clip_mut(track, id).unwrap();
+            c.start_tick = 0;
+            c.length_ticks = 5760;
+            c.offset_secs = 0.25;
+            c.follow_tempo = true;
+            c.source_window_secs = Some(3.);
+            c.stretch_mode = StretchMode::Repitch;
+            c.pitch_semitones = pitch;
+            c.takes = [0.25, 1.25]
+                .into_iter()
+                .map(|offset_secs| AudioTake {
+                    name: "Pass".into(),
+                    file_path: "vocal.wav".into(),
+                    offset_secs,
+                    recording_gaps: vec![],
+                    recording_errors: 0,
+                })
+                .collect();
+            let before = project.clone();
+            assert!(project.trim_audio_clip_start(track, id, 3840).is_some());
+            let clip = project.audio_clip(track, id).unwrap();
+            assert_eq!(clip.offset_secs, origin, "pitch {pitch}");
+            assert_eq!(clip.takes[1].offset_secs, origin + 1.);
+            assert_eq!(clip.source_window_secs, Some(1.));
+            let mut split = before;
+            let pieces = split.split_audio_clip(track, id, 3840).unwrap();
+            let right = split.audio_clip(track, pieces[1]).unwrap();
+            assert_eq!(right.offset_secs, origin);
+            assert_eq!(right.source_window_secs, Some(1.));
+        }
     }
 
     #[test]

@@ -296,6 +296,19 @@ impl AudioEngine {
         ids
     }
 
+    /// End-of-range query on the offline render thread; never touches the live callback.
+    pub(crate) fn pending_synth_tails(&self, ids: &[u64]) -> std::collections::HashMap<u64, u64> {
+        self.mixer
+            .channels
+            .iter()
+            .filter(|slot| slot.in_use && !slot.frozen && ids.contains(&slot.track_id))
+            .filter_map(|slot| {
+                let frames = slot.synth.pending_release_frames();
+                (frames > 0).then_some((slot.track_id, frames))
+            })
+            .collect()
+    }
+
     pub(crate) fn processed_local_tail(
         &mut self,
         track_id: u64,

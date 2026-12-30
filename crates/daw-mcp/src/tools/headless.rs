@@ -179,7 +179,7 @@ impl HeadlessHost {
             "recovery-{}.json",
             crate::generate_session_token().map_err(std::io::Error::other)?
         ));
-        let mut copy = self.project.clone();
+        let mut copy = daw_save::paths::prepare_for_save(&self.project, &recovery);
         copy.journal_id = None;
         match copy.save_to_file_with_overwrite(&recovery, false) {
             Ok(()) => Err(std::io::Error::other(format!(
@@ -205,7 +205,10 @@ impl HeadlessHost {
                         "Project changed on disk. Refusing to overwrite external edits.",
                     ));
                 }
-                self.project
+                // Keep project-local media portable, including references
+                // inside sampler/rack state. The runtime retains its resolved
+                // paths and external library files remain linked in place.
+                daw_save::paths::prepare_for_save(&self.project, path)
                     .save_to_file_with_overwrite(path, self.persisted != Some(None))?;
                 self.persisted = Some(fingerprint(path)?);
                 self.saved_revision = self.revision();
@@ -382,6 +385,87 @@ impl LiveHostBackend for HeadlessHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn headless_regular_and_recovery_saves_keep_project_local_samples_portable() {
+        use daw_engine::sample_refs::{SampleRef, pack_sampler_ref_state, project_sample_paths};
+        let temp = tempfile::tempdir().unwrap();
+        let origin = temp.path().join("Old song folder");
+        let moved = temp.path().join("New song folder");
+        std::fs::create_dir(&origin).unwrap();
+        let sample = origin.join("Kiln wire.wav");
+        let external = temp.path().join("Library source.wav");
+        std::fs::write(&sample, b"project-local").unwrap();
+        std::fs::write(&external, b"externally linked").unwrap();
+        let path = origin.join("Firefly.overdaw.json");
+        let mut song = Project::demo_4bar();
+        let id = song.tracks[0].id;
+        song.track_mut(id).unwrap().clap_instrument = Some(daw_core::ClapPluginConfig {
+            bundle_path: daw_engine::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+            plugin_id: daw_plugins::SAMPLER_ID.to_owned(),
+            state_blob: pack_sampler_ref_state(
+                &[],
+                &SampleRef::whole(sample.to_string_lossy()),
+                None,
+            )
+            .into(),
+            ..Default::default()
+        });
+        let audio_id = song
+            .add_audio_clip(id, "External", external.to_string_lossy(), 0, 480)
+            .unwrap();
+        let mut host = HeadlessHost::new(song, Some(path.clone()), vec![]);
+        host.save().unwrap();
+        let published = Project::load_from_file(&path).unwrap();
+        assert_eq!(project_sample_paths(&published), ["Kiln wire.wav"]);
+        assert_eq!(
+            project_sample_paths(host.project()),
+            [sample.to_string_lossy()]
+        );
+        assert_eq!(
+            published.audio_clip(id, audio_id).unwrap().file_path,
+            external.to_string_lossy()
+        );
+
+        // An independent edit wins. The recovery sibling must still be
+        // shareable, rather than reintroducing the old machine's paths.
+        call_tool(&mut host, "create_track", &json!({"name":"Recover me"})).unwrap();
+        let mut winner = published;
+        winner.name = "Other editor".into();
+        winner.save_to_file_with_overwrite(&path, true).unwrap();
+        assert!(
+            host.finish_save()
+                .unwrap_err()
+                .to_string()
+                .contains("recovered to")
+        );
+        std::fs::rename(&origin, &moved).unwrap();
+        let recovery = std::fs::read_dir(&moved)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .contains(".recovery-")
+            })
+            .unwrap();
+        let mut recovered = Project::load_from_file(&recovery).unwrap();
+        assert_eq!(project_sample_paths(&recovered), ["Kiln wire.wav"]);
+        daw_save::resolve_paths(&mut recovered, &recovery);
+        assert_eq!(
+            project_sample_paths(&recovered),
+            [moved.join("Kiln wire.wav").to_string_lossy()]
+        );
+        assert!(recovered.tracks.iter().any(|t| t.name == "Recover me"));
+        assert_eq!(
+            Project::load_from_file(&moved.join("Firefly.overdaw.json"))
+                .unwrap()
+                .name,
+            "Other editor"
+        );
+    }
 
     #[test]
     fn desktop_and_headless_saves_serialize_before_check_and_preserve_losing_edit() {

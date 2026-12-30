@@ -293,4 +293,5 @@ pub(super) fn estimate(weights: &[f64; 12], chord: bool) -> Option<String> {
 
 mod chords;
 pub(super) use chords::harmony;
+pub(super) use chords::score_route_ids;
 pub(crate) use chords::{RouteSpans, master_route_spans};

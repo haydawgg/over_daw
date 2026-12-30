@@ -924,15 +924,27 @@ impl AudioClip {
             self.start_tick
         };
         let cycle_end = cycle_start.saturating_add(cycle).min(self.end_tick());
-        // Follow-tempo cycles spanning tempo changes are rendered in independent
-        // offline spans. Their nominal warp coordinates are not a direct-rate cursor.
-        if self.follow_tempo
-            && tempo
-                .change_ticks_between(tick.min(cycle_start), cycle_end)
-                .next()
-                .is_some()
-        {
-            return nominal_secs;
+        // A tempo-split repitch starts each offline span at its nominal
+        // source anchor, but advances within it at the pitch-scaled rate.
+        // A cut in the *last* span removes all earlier resets, so the retained
+        // suffix can safely play from the physical cursor at the cut, rather
+        // than jumping back to nominal time. An earlier cut that keeps later
+        // reset anchors needs a richer representation; leave that mapping
+        // alone here. Duration/window coordinates must stay nominal.
+        if self.follow_tempo {
+            if let Some(last_change) = tempo.change_ticks_between(cycle_start, cycle_end).last() {
+                if tick >= last_change && tick < cycle_end {
+                    let anchor = self.offset_secs
+                        + self.source_duration_secs(tempo) * (last_change - cycle_start) as f64
+                            / cycle as f64;
+                    let pitch = 2.0_f64.powf(f64::from(self.total_pitch_semitones()) / 12.0);
+                    return anchor + (nominal_secs - anchor) * pitch;
+                }
+                return nominal_secs;
+            }
+            if tick < cycle_start && tempo.change_ticks_between(tick, cycle_end).next().is_some() {
+                return nominal_secs;
+            }
         }
         let elapsed = tempo.tick_to_seconds(tick) - tempo.tick_to_seconds(cycle_start);
         self.offset_secs + elapsed * self.direct_playback_rate(tempo, cycle_start, cycle_end, cycle)
@@ -1124,7 +1136,30 @@ impl AudioClip {
         }
     }
 
-    /// Map source-file gaps through trims, take offsets, warp and loop repeats.
+    /// Whether the recording-gap markers use a source-coordinate estimate
+    /// for offline stretching/warp rather than the direct playback cursor.
+    #[must_use]
+    pub fn recording_gap_projection_approximate(&self, tempo: &TempoMap) -> bool {
+        if !self.warp_markers.is_empty() {
+            return true;
+        }
+        if self.stretch_mode != StretchMode::Repitch {
+            return self.follow_tempo || self.has_pitch_shift();
+        }
+        self.follow_tempo
+            && tempo
+                .change_ticks_between(self.start_tick, self.end_tick())
+                .any(|tick| {
+                    !self.looped
+                        || !(tick - self.start_tick).is_multiple_of(self.loop_cycle_ticks())
+                })
+    }
+
+    /// Project source-file gaps through trims, take offsets and repeated cycles.
+    /// Use the actual shared playback rate for direct Repitch. Offline
+    /// processing (e.g. a warped or tempo-split render) can read a different
+    /// source window; its projected positions remain an estimate if
+    /// [Self::recording_gap_projection_approximate] is true.
     /// Limit the number emitted for extremely short loops in long arrangements.
     pub fn gap_ticks(&self, tempo: &TempoMap, from: u64, until: u64) -> Vec<(u64, u64)> {
         const LIMIT: usize = 4096;
@@ -1168,8 +1203,23 @@ impl AudioClip {
                 break;
             }
             let base_secs = tempo.tick_to_seconds(base);
+            let cycle_end = base.saturating_add(span);
+            // Match the direct schedule's unwarped Repitch branch. Its
+            // pitch/tempo rate can read beyond the nominal window (+pitch)
+            // or never reach later source gaps (-pitch). Compute separately
+            // for every full or partial cycle, including tempo changes between
+            // repeated cycles. Keep the prior source-mapping estimate for
+            // offline warp/tempo-span/stretch rendering.
+            let direct = self.stretch_mode == StretchMode::Repitch
+                && self.warp_markers.is_empty()
+                && (!self.follow_tempo
+                    || tempo.change_ticks_between(base, cycle_end).next().is_none());
+            let rate = direct.then(|| self.direct_playback_rate(tempo, base, cycle_end, cycle));
             let source = |i: u64| {
-                if natural {
+                if let Some(rate) = rate {
+                    self.offset_secs
+                        + (tempo.tick_to_seconds(base.saturating_add(i)) - base_secs) * rate
+                } else if natural {
                     self.offset_secs + (tempo.tick_to_seconds(base.saturating_add(i)) - base_secs)
                 } else if self.looped {
                     self.source_secs_at_cycle_offset(i, tempo)
@@ -1246,7 +1296,15 @@ impl AudioClip {
                 let natural =
                     tempo.tick_to_seconds(self.end_tick()) - tempo.tick_to_seconds(self.start_tick);
                 let retained = self.source_window_secs.unwrap_or(natural);
-                if (retained - natural).abs() <= 1e-6 * natural.max(1.0) {
+                // Warp spans interpolate in ticks; matching the endpoints also
+                // matches the interior only at a constant tempo. At a tempo
+                // step natural playback would move the accents within the slice.
+                if (retained - natural).abs() <= 1e-6 * natural.max(1.0)
+                    && tempo
+                        .change_ticks_between(self.start_tick, self.end_tick())
+                        .next()
+                        .is_none()
+                {
                     self.source_window_secs = None;
                     return;
                 }
@@ -1458,37 +1516,78 @@ impl AudioClip {
         self.clamp_fades();
     }
 
+    /// Project one authored fade along its edge. Returning to its anchor
+    /// removes the sliced offset; a fade entirely outside the retained
+    /// piece is no longer part of that piece.
+    fn project_fade(
+        ticks: &mut u64,
+        offset: &mut u64,
+        sliced: &mut bool,
+        removed: u64,
+        restored: u64,
+        length: u64,
+    ) {
+        // Apply both directions to the stored offset before clamping.
+        let new_offset = offset.saturating_add(removed).saturating_sub(restored);
+        if new_offset < *ticks {
+            *offset = new_offset;
+            *sliced = new_offset > 0 || *ticks > length;
+        } else {
+            *ticks = 0;
+            *offset = 0;
+            *sliced = false;
+        }
+    }
+
     /// Projects this clip's fade windows and offsets from `[orig_start, orig_end)`
     /// onto a slice `[from, to)` without altering the underlying gain curve.
     pub fn project_fades_to(&mut self, orig_start: u64, orig_end: u64, from: u64, to: u64) {
         let len = to.saturating_sub(from);
-        // Inward edges advance a retained fade; extending an edge back
-        // restores the removed portion. Clamping the signed difference to
-        // zero *before* adding it would leave a stale offset on extension,
-        // so a trim followed by the inverse trim audibly moved the fade.
-        let new_in_off = self
-            .fade_in_offset_ticks
-            .saturating_add(from.saturating_sub(orig_start))
-            .saturating_sub(orig_start.saturating_sub(from));
-        if new_in_off < self.fade_in_ticks {
-            self.fade_in_offset_ticks = new_in_off;
-            self.fade_in_sliced = new_in_off > 0 || self.fade_in_ticks > len;
-        } else {
-            self.fade_in_ticks = 0;
-            self.fade_in_offset_ticks = 0;
-            self.fade_in_sliced = false;
+        Self::project_fade(
+            &mut self.fade_in_ticks,
+            &mut self.fade_in_offset_ticks,
+            &mut self.fade_in_sliced,
+            from.saturating_sub(orig_start),
+            orig_start.saturating_sub(from),
+            len,
+        );
+        Self::project_fade(
+            &mut self.fade_out_ticks,
+            &mut self.fade_out_offset_ticks,
+            &mut self.fade_out_sliced,
+            orig_end.saturating_sub(to),
+            to.saturating_sub(orig_end),
+            len,
+        );
+    }
+
+    /// A right-edge resize keeps an ordinary fade attached to the edge,
+    /// but an existing sliced fade still refers to the original envelope.
+    /// Project only those anchors before changing length or clamping fades.
+    /// Otherwise extending a split print retains the stale offset and the
+    /// restored interval audibly fades at the wrong position.
+    pub(super) fn project_sliced_fades_for_resize(&mut self, length: u64) {
+        if self.fade_in_sliced || self.fade_in_offset_ticks > 0 {
+            Self::project_fade(
+                &mut self.fade_in_ticks,
+                &mut self.fade_in_offset_ticks,
+                &mut self.fade_in_sliced,
+                0,
+                0,
+                length,
+            );
         }
-        let new_out_off = self
-            .fade_out_offset_ticks
-            .saturating_add(orig_end.saturating_sub(to))
-            .saturating_sub(to.saturating_sub(orig_end));
-        if new_out_off < self.fade_out_ticks {
-            self.fade_out_offset_ticks = new_out_off;
-            self.fade_out_sliced = new_out_off > 0 || self.fade_out_ticks > len;
-        } else {
-            self.fade_out_ticks = 0;
-            self.fade_out_offset_ticks = 0;
-            self.fade_out_sliced = false;
+        if self.fade_out_sliced || self.fade_out_offset_ticks > 0 {
+            let removed = self.length_ticks.saturating_sub(length);
+            let restored = length.saturating_sub(self.length_ticks);
+            Self::project_fade(
+                &mut self.fade_out_ticks,
+                &mut self.fade_out_offset_ticks,
+                &mut self.fade_out_sliced,
+                removed,
+                restored,
+                length,
+            );
         }
     }
 

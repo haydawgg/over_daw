@@ -80,6 +80,22 @@ impl Kernel for Chorus {
         self.mix.reset();
     }
 
+    fn tail_frames(&self, params: &[f32]) -> u32 {
+        // Each echo reads at most Delay + Depth ms in the past. Use both
+        // the current and target settings: a last-moment automation change
+        // cannot instantly shorten the smoothed tap or silence the wet mix.
+        let max_ms = self.delay.upper_bound(params[DELAY]) + self.depth.upper_bound(params[DEPTH]);
+        let longest_tap = (f64::from(max_ms) * 0.001 * f64::from(self.sample_rate))
+            .ceil()
+            .max(1.0);
+        crate::delay::tail_from_feedback(
+            longest_tap,
+            f64::from(params[FEEDBACK]),
+            f64::from(self.mix.upper_bound(params[MIX])),
+            f64::from(self.sample_rate),
+        )
+    }
+
     fn render(&mut self, params: &[f32], left: &mut [f32], right: &mut [f32]) {
         let ms = self.sample_rate * 0.001;
         let rate = params[RATE] / self.sample_rate;
@@ -109,5 +125,68 @@ impl Kernel for Chorus {
             *l = dry_l * dry + wet_l * wet;
             *r = dry_r * dry + wet_r * wet;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn defaults() -> Vec<f32> {
+        PARAMS.iter().map(|p| p.default as f32).collect()
+    }
+
+    #[test]
+    fn auto_tail_covers_rendered_stereo_chorus_echoes() {
+        for rate in [44_100., 96_000.] {
+            for feedback in [0., 0.7] {
+                let mut p = defaults();
+                p[DELAY] = 30.;
+                p[DEPTH] = 7.3;
+                p[MIX] = 1.;
+                p[FEEDBACK] = feedback;
+                let mut chorus = Chorus::new(rate, 256);
+                let mut last_audible = None;
+                for block in 0..(rate as usize / 256) {
+                    let mut l = [0.; 256];
+                    let mut r = [0.; 256];
+                    if block == 0 {
+                        l[0] = 1.;
+                        r[0] = 1.;
+                    }
+                    chorus.render(&p, &mut l, &mut r);
+                    for (i, (l, r)) in l.iter().zip(r).enumerate() {
+                        if l.abs().max(r.abs()) > 0.001 {
+                            last_audible = Some(block * 256 + i);
+                        }
+                    }
+                }
+                let last = last_audible.unwrap();
+                assert!(last > (rate * 0.03) as usize);
+                let tail = chorus.tail_frames(&p) as usize;
+                assert!(tail >= last, "tail {tail} missed a rendered echo at {last}");
+                assert!(tail as f32 <= rate * if feedback == 0. { 0.04 } else { 0.78 });
+            }
+            let mut p = defaults();
+            p[MIX] = 0.;
+            assert_eq!(Chorus::new(rate, 256).tail_frames(&p), 0);
+        }
+    }
+
+    #[test]
+    fn auto_tail_preserves_a_wet_tap_while_automation_smooths_to_dry() {
+        let mut p = defaults();
+        p[DELAY] = 30.;
+        p[DEPTH] = 0.;
+        p[FEEDBACK] = 0.;
+        p[MIX] = 1.;
+        let mut chorus = Chorus::new(48_000., 128);
+        chorus.render(&p, &mut [1.; 32], &mut [1.; 32]);
+        p[DELAY] = 4.;
+        p[MIX] = 0.;
+        chorus.render(&p, &mut [0.; 8], &mut [0.; 8]);
+        assert!(chorus.tail_frames(&p) >= 1_400);
+        chorus.reset();
+        assert_eq!(chorus.tail_frames(&p), 0);
     }
 }

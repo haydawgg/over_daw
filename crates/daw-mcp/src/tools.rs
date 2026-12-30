@@ -12,7 +12,7 @@ use daw_core::steps::{Hit, MAX_CHAIN, PITCHES, Pattern};
 use daw_core::time::snap_tick_with_swing;
 use daw_core::{
     AdsrParams, ClapPluginConfig, DecodedAudio, FilterParams, GridDivision, MASTER_BUS_ID,
-    MAX_TRACK_EFFECTS, Project, TimeSignature, Track, TrackKind, Waveform, clamp_bpm,
+    MAX_TRACK_EFFECTS, Project, TimeSignature, Track, TrackKind, Waveform,
 };
 use daw_engine::DiscoveredClapPlugin;
 use daw_engine::clap_host::ClapPluginRole;
@@ -2270,20 +2270,7 @@ fn action_set_tempo_meter_loop(
         if !bpm.is_finite() {
             return Err("bpm must be finite".to_owned());
         }
-        let before = project.tempo_map();
-        let mut trial = project.clone();
-        trial.transport.bpm = clamp_bpm(bpm);
-        trial.retime_audio_for_tempo(&before);
-        for t in project.tracks.iter().filter(|t| t.edit_group != 0) {
-            for c in &t.audio_clips {
-                if let Some(original) = project.linked_audio_members(t.id, c.id)
-                    && trial.linked_audio_members(t.id, c.id).as_ref() != Some(&original)
-                {
-                    return Err("Tempo change would misalign linked microphones or switch one to a different take. Match Follow Tempo settings first.".into());
-                }
-            }
-        }
-        *project = trial;
+        project.set_tempo_map(bpm, project.tempo_points.clone())?;
     }
     if let Some(sig_val) = args.get("time_signature") {
         let sig = parse_time_signature(sig_val)?;

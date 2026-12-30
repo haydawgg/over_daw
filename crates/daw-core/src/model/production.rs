@@ -132,6 +132,7 @@ impl Project {
         let tempo = self.tempo_map();
         let meter = self.signature_map();
         let refused = "This section would expand a loop beyond the project limit";
+        self.validate_loop_budgets().map_err(|_| refused)?;
         for track in &self.tracks {
             if track.is_frozen() {
                 return Err("Unfreeze tracks before moving song sections");
@@ -240,6 +241,31 @@ impl Project {
             changed
         });
         draft.validate_loop_budgets().map_err(|_| refused)?;
+        let mut setups = Vec::new();
+        for track in &self.tracks {
+            let moved = draft.track(track.id).expect("draft is a clone of self");
+            for (tick, points) in control_time::move_time_setups(track, moved, a, b, c) {
+                setups.push((track.id, tick, points));
+            }
+        }
+        if !setups.is_empty() {
+            for (track_id, tick, mut points) in setups {
+                let id = draft
+                    .add_clip(track_id, "MIDI state at section move", tick, 1)
+                    .ok_or(refused)?;
+                for p in &mut points {
+                    p.id = draft.allocate_id();
+                }
+                let track = draft.track_mut(track_id).expect("setup track exists");
+                let mut clip = track.clips.pop().expect("setup clip just appended");
+                debug_assert_eq!(clip.id, id);
+                clip.control_events = points;
+                // Insert *before* authored events at the boundary.
+                let at = track.clips.partition_point(|c| c.start_tick < tick);
+                track.clips.insert(at, clip);
+            }
+            draft.validate_loop_budgets().map_err(|_| refused)?;
+        }
         *self = draft;
         Ok(())
     }
@@ -248,6 +274,114 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn section_move_chases_all_three_midi_seams_in_both_directions() {
+        use MidiControlKind::{ControlChange as Cc, PitchBend as Bend, ProgramChange as Program};
+        let mut p = Project::default();
+        p.tracks.clear();
+        let t = p.add_track("Wire").unwrap();
+        p.track_mut(t).unwrap().midi_output_channel = 2;
+        // Independent clips: a player's notes in each section, and earlier
+        // setup that cannot be discovered by slicing the single note clip.
+        for (section, value) in [(0, 0), (1, 8191), (2, -4096), (3, 0)] {
+            let c = p
+                .add_clip(t, "Standalone phrase", section * 960, 960)
+                .unwrap();
+            p.add_note(t, c, 69, 95, 125, 380).unwrap();
+            if section < 3 {
+                let offset = if section == 0 { 0 } else { 810 };
+                let state = p.add_clip(t, "Setup", section * 960 + offset, 1).unwrap();
+                p.add_control_point_with_channel(t, state, Bend, 0, value, Some(2))
+                    .unwrap();
+                p.add_control_point(t, state, Cc(0), 0, (section + 1) as i16)
+                    .unwrap();
+                p.add_control_point(t, state, Program, 0, (section + 51) as i16)
+                    .unwrap();
+                // A selector after the PC is pending, not currently heard.
+                let next = p
+                    .add_clip(t, "Pending bank", section * 960 + offset + 1, 1)
+                    .unwrap();
+                p.add_control_point(t, next, Cc(0), 0, (section + 15) as i16)
+                    .unwrap();
+            }
+        }
+        let muted = p.add_clip(t, "Inaudible", 1890, 15).unwrap();
+        p.add_control_point(t, muted, Bend, 0, -7777).unwrap();
+        p.clip_mut(t, muted).unwrap().muted = true;
+        let baseline = p.clone();
+        // Both API calls perform the same rotation of the two adjacent spans.
+        for (start, end, dest) in [(1920, 2880, 960), (960, 1920, 2880)] {
+            let mut p = baseline.clone();
+            p.move_section(start, end, dest).unwrap();
+            let sequence = p.compile_sequence();
+            for (at, bend, bank, patch, pending) in [
+                (1085, 8191, 2, 52, 16),
+                (2045, 0, 1, 51, 15),
+                (3005, -4096, 3, 53, 17),
+            ] {
+                let (mut sel, mut prog, mut pend, mut pb) = (None, None, None, None);
+                for ev in sequence.control_events.iter().filter(|ev| ev.tick <= at) {
+                    assert_eq!(ev.channel.unwrap_or(2), 2);
+                    match ev.kind {
+                        Bend => pb = Some(ev.value),
+                        Cc(0) => pend = Some(ev.value),
+                        Program => {
+                            sel = pend;
+                            prog = Some(ev.value);
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(
+                    (pb, sel, prog, pend),
+                    (Some(bend), Some(bank), Some(patch), Some(pending)),
+                    "state at {at}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn section_move_leaves_unknown_state_alone_and_authored_boundaries_win() {
+        use MidiControlKind::{ControlChange as Cc, PitchBend as Bend};
+        let mut p = Project::default();
+        p.tracks.clear();
+        let t = p.add_track("Wire").unwrap();
+        // First two sections are exchanged: a later known CC must not
+        // synthesize an un-restorable new entry before the old start.
+        let first = p.add_clip(t, "Previously at start", 0, 960).unwrap();
+        p.add_note(t, first, 69, 95, 30, 150).unwrap();
+        p.add_control_point(t, first, Cc(11), 800, 43).unwrap();
+        let second = p.add_clip(t, "Moves to start", 960, 960).unwrap();
+        p.add_note(t, second, 70, 80, 10, 150).unwrap();
+        p.add_control_point(t, second, Bend, 0, -3500).unwrap();
+        // Two other channels, neither of which has a note in the moved span.
+        let ext = p.add_clip(t, "Other channel", 910, 2).unwrap();
+        p.add_control_point_with_channel(t, ext, Bend, 0, 2400, Some(11))
+            .unwrap();
+        let end = p.add_clip(t, "Coda", 1920, 960).unwrap();
+        p.add_note(t, end, 71, 84, 10, 150).unwrap();
+        p.add_control_point(t, end, Bend, 0, 2300).unwrap();
+        p.move_section(960, 1920, 0).unwrap();
+        let ev = p.compile_sequence().control_events;
+        assert!(!ev.iter().any(|p| p.kind == Cc(11) && p.tick == 0));
+        assert_eq!(
+            ev.iter()
+                .filter(|p| p.kind == Bend && p.tick == 0)
+                .map(|p| p.value)
+                .collect::<Vec<_>>(),
+            [-3500]
+        );
+        assert_eq!(
+            ev.iter()
+                .filter(|p| p.kind == Bend && p.tick == 1920)
+                .map(|p| p.value)
+                .collect::<Vec<_>>(),
+            [2300]
+        );
+        assert_eq!(ev.iter().filter(|p| p.channel == Some(11)).count(), 1);
+    }
+
     #[test]
     fn section_move_splits_boundaries_and_carries_tempo_markers_and_automation() {
         let mut p = Project::demo_4bar();

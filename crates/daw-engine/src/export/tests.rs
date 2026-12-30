@@ -230,6 +230,13 @@ fn auto_plugin_tail_extends_export_with_delay_echoes() {
     };
     for track in &mut project.tracks {
         track.clap_effects = vec![delay()];
+        // Isolate the plug-in tail: the fallback voices finish before the boundary.
+        for clip in &mut track.clips {
+            clip.notes.retain(|note| note.start_tick == 0);
+            for note in &mut clip.notes {
+                note.duration_ticks = u64::from(daw_core::PPQ) / 8;
+            }
+        }
     }
     let (mut probe, node) = LoadedClapPlugin::load_from_path(
         Path::new(crate::clap_host::BUILTIN_BUNDLE_PATH),
@@ -284,6 +291,57 @@ fn auto_plugin_tail_extends_export_with_delay_echoes() {
     assert!(
         echo_peak > 1e-3,
         "delay echoes past the song end ({echo_peak})"
+    );
+}
+
+#[test]
+fn native_release_and_serial_delay_survive_an_automatic_freeze() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = Project::demo_4bar();
+    p.tracks.truncate(1);
+    let track = p.tracks[0].id;
+    p.tracks[0].clips.clear();
+    p.tracks[0].patch.adsr.release_secs = 2.4;
+    let clip = p.add_clip(track, "Reed coda", 0, 960).unwrap();
+    p.add_note(track, clip, 62, 104, 550, 410).unwrap();
+    p.tracks[0].clap_effects.push(daw_core::ClapPluginConfig {
+        bundle_path: crate::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+        plugin_id: "org.overdaw.delay".to_owned(),
+        plugin_name: "Delay".to_owned(),
+        ..Default::default()
+    });
+    let render = |p: &Project, name: &str, tail_secs, auto_plugin_tail| {
+        let path = dir.path().join(name);
+        let cfg = ExportConfig {
+            sample_rate: 8000,
+            format: WavFormat::Float32,
+            tail_secs,
+            auto_plugin_tail,
+            ..Default::default()
+        };
+        export_tracks_to_wav(p, &path, cfg, ExportOptions::default(), &[track]).unwrap();
+        hound::WavReader::open(&path)
+            .unwrap()
+            .samples::<f32>()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+    };
+    let auto = render(&p, "freeze.wav", 1.5, true);
+    let reference = render(&p, "reference.wav", 7., false);
+    assert!(auto.len() < reference.len());
+    assert_eq!(auto, reference[..auto.len()]);
+    assert!(reference[auto.len()..].iter().all(|s| s.abs() < 0.001));
+    assert!(
+        auto.len() > 2 * 8000 * 4,
+        "sequential instrument + delay tails, not their max"
+    );
+
+    p.tracks[0].clap_effects.clear();
+    p.tracks[0].clips[0].notes.clear();
+    let silent = render(&p, "silent.wav", 0., true);
+    assert_eq!(
+        silent.len(),
+        2 * p.tempo_map().tick_to_sample(960, 8000) as usize
     );
 }
 
