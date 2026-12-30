@@ -315,6 +315,18 @@ pub fn parse_odp1_values(blob: &[u8]) -> Vec<(u32, f64)> {
     out
 }
 
+/// A built-in's saved state with one parameter's value replaced, or `None`
+/// when the state doesn't hold that parameter.
+pub(crate) fn with_odp1_value(blob: &[u8], param_id: u32, value: f64) -> Option<Vec<u8>> {
+    let index = parse_odp1_values(blob)
+        .iter()
+        .position(|(id, _)| *id == param_id)?;
+    let at = 8 + index * 12 + 4;
+    let mut state = blob.to_vec();
+    state[at..at + 8].copy_from_slice(&value.to_le_bytes());
+    Some(state)
+}
+
 /// Returns parameter descriptors + current values for a built-in plug-in's saved `state_blob`.
 #[must_use]
 pub fn inspect_builtin_params(plugin_id: &str, state_blob: &[u8]) -> Option<Vec<ParamDto>> {

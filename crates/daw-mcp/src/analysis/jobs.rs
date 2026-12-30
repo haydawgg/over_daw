@@ -225,7 +225,7 @@ fn run(
 }
 impl Job {
     fn is_current(&self, revision: (u64, u64), p: &Project, path: Option<&Path>) -> bool {
-        self.revision == revision && self.snapshot == *p && self.path.as_deref() == path
+        self.revision == revision && same_song(&self.snapshot, p) && self.path.as_deref() == path
     }
     fn launch(&mut self, prior: Option<(Arc<Worker>, bool)>) -> Result<(), String> {
         let w = self.work.clone();
@@ -335,6 +335,47 @@ pub fn require_native(p: &Project) -> Result<(), String> {
     }
     Ok(())
 }
+/// The song with the saved value of every automated plug-in parameter blanked.
+/// Playback writes the lane's current value into the plug-in's saved state,
+/// so that value depends on where playback stopped. A render takes it from
+/// the lane instead, which the comparison still covers.
+fn without_automated_values(p: &Project) -> Project {
+    fn blank(cfg: &mut daw_core::ClapPluginConfig, lanes: &[daw_core::ParamLane]) {
+        if cfg.uid == 0 || !daw_engine::clap_host::is_builtin_bundle(Path::new(&cfg.bundle_path)) {
+            return;
+        }
+        for lane in lanes {
+            if lane.plugin_uid == cfg.uid
+                && lane.lane.is_active()
+                && let Some(state) =
+                    crate::plugins::with_odp1_value(&cfg.state_blob, lane.param_id, 0.)
+            {
+                cfg.state_blob = state.into();
+            }
+        }
+    }
+    let mut p = p.clone();
+    for track in &mut p.tracks {
+        if track.param_automation.iter().any(|l| l.lane.is_active()) {
+            let track = &mut **track;
+            for cfg in track
+                .clap_instrument
+                .iter_mut()
+                .chain(&mut track.clap_effects)
+            {
+                blank(cfg, &track.param_automation);
+            }
+        }
+    }
+    for cfg in &mut p.master_effects {
+        blank(cfg, &p.master_param_automation);
+    }
+    p
+}
+fn same_song(a: &Project, b: &Project) -> bool {
+    a == b || without_automated_values(a) == without_automated_values(b)
+}
+
 /// Whether an analysis of the current song is still running. A run of an
 /// earlier version is retired here: its result can't be used, and waiting for
 /// it would keep the edited song from being checked.
@@ -405,7 +446,7 @@ pub fn request(
         // an identical render can supply Master statistics and section energy.
         let compatible = |j: &&Job| {
             !fresh
-                && j.snapshot == p
+                && same_song(&j.snapshot, &p)
                 && j.path == path
                 && j.work.lock().phase == "complete"
                 && [
@@ -586,5 +627,67 @@ mod tests {
         assert_eq!(old["status"], "stale");
         assert_eq!(old["cancel_requested"], true, "the old run stops working");
         assert_eq!(finish(&mut h, &second["job_id"])["status"], "complete");
+    }
+    #[test]
+    fn only_values_an_active_lane_drives_are_left_out_of_the_comparison() {
+        let mut song = Project::demo_4bar();
+        let state = |feedback, spread| {
+            daw_plugins::preset_state(daw_plugins::DELAY_ID, &[(1, feedback), (2, spread)])
+                .unwrap()
+                .into()
+        };
+        let delay = daw_core::ClapPluginConfig {
+            bundle_path: daw_core::BUILTIN_CLAP_BUNDLE.to_owned(),
+            plugin_id: daw_plugins::DELAY_ID.to_owned(),
+            state_blob: state(0.1, 0.5),
+            ..Default::default()
+        };
+        let mut lane = daw_core::ParamLane {
+            plugin_uid: 0,
+            slot: 1,
+            param_id: 1,
+            name: "Feedback".into(),
+            min: 0.,
+            max: 0.95,
+            stepped: false,
+            lane: daw_core::AutomationLane {
+                enabled: true,
+                points: vec![],
+            },
+        };
+        lane.lane.insert_point(0, 0.1);
+        let track = song.track_mut(song.tracks[0].id).unwrap();
+        track.clap_effects.push(delay.clone());
+        track.param_automation.push(lane.clone());
+        song.master_effects.push(delay);
+        song.master_param_automation.push(lane);
+        song.normalize_plugin_refs();
+        assert_eq!(song.master_param_automation.len(), 1);
+        let unchanged = |edit: &dyn Fn(&mut Project)| {
+            let mut p = song.clone();
+            edit(&mut p);
+            same_song(&song, &p)
+        };
+        assert!(unchanged(
+            &|p| p.tracks[0].clap_effects[0].state_blob = state(0.7, 0.5)
+        ));
+        assert!(unchanged(
+            &|p| p.master_effects[0].state_blob = state(0.7, 0.5)
+        ));
+        assert!(!unchanged(
+            &|p| p.tracks[0].clap_effects[0].state_blob = state(0.1, 0.6)
+        ));
+        assert!(!unchanged(
+            &|p| p.master_effects[0].state_blob = state(0.1, 0.6)
+        ));
+        assert!(!unchanged(&|p| p.tracks[0].param_automation[0]
+            .lane
+            .points[0]
+            .value = 0.2));
+        // A switched-off lane leaves the saved value in charge.
+        song.tracks[0].param_automation[0].lane.enabled = false;
+        let mut p = song.clone();
+        p.tracks[0].clap_effects[0].state_blob = state(0.7, 0.5);
+        assert!(!same_song(&song, &p));
     }
 }
