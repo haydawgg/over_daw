@@ -70,6 +70,9 @@ impl DawApp {
 
     /// Open one shared stream. Per-track monitor switches never affect capture.
     pub(super) fn update_live_input(&mut self, ui_time: f64) {
+        if self.recording.staged_level.is_some() {
+            return;
+        }
         let mut routes = if self.recording.monitor_audio && self.audio.host.is_some() {
             monitor_routes(&self.project)
         } else {
@@ -146,10 +149,11 @@ impl DawApp {
             live_input,
             session,
             input_level,
+            staged_level,
             ..
         } = &mut self.recording;
         let Some(input) = live_input else {
-            *input_level = 0.0;
+            *input_level = staged_level.unwrap_or(0.0);
             return;
         };
         *input_level = input.take_peak().max(*input_level * 0.85);
@@ -207,6 +211,32 @@ impl DawApp {
                 self.last_ui_time,
             );
         }
+    }
+
+    /// Shows a take in progress on `track_id` from made-up samples, without
+    /// opening an input or playing anything. For screenshots only.
+    pub(crate) fn stage_live_take(&mut self, track_id: u64, start_tick: u64, stereo: &[f32]) {
+        let mut take = AudioTake {
+            started: true,
+            sample_rate: 48_000,
+            ..Default::default()
+        };
+        take.append_interleaved(stereo);
+        self.recording.staged_level = Some(0.6);
+        self.recording.session = Some(RecordSession {
+            track_id,
+            phase: RecordPhase::Recording {
+                start_tick,
+                loop_len_ticks: 0,
+                wrap_count: 0,
+                last_raw_tick: start_tick,
+                prev_playhead_tick: start_tick,
+                audio_pass_frames: Vec::new(),
+            },
+            audio: Some(take),
+            extra_audio: Vec::new(),
+            midi: Vec::new(),
+        });
     }
 
     /// Moves take journals left by a crashed session to `Recovered Takes`

@@ -19,7 +19,7 @@ const TOPICS: &[Topic] = &[
         title: "Bring sounds in",
         steps: &[
             "Open the Browser for the Starter Sounds or your own folders. Drag a sample onto a track, or drop files from your file manager.",
-            "In Inst > Presets, use Up and Down to hear sounds. Star favorites, then choose Replace or + Track to use one.",
+            "In Instruments > Presets, use Up and Down to hear sounds. Star favorites, then choose Replace or + Track to use one.",
             "Add instruments and effects in Devices or with + FX on a mixer strip.",
         ],
         commands: &[Id::SampleBrowser, Id::ImportAudio, Id::AddTrack],
@@ -52,7 +52,7 @@ const TOPICS: &[Topic] = &[
     Topic {
         title: "Build a variation",
         steps: &[
-            "In View > Pattern Desk, choose a pattern. Loop Pattern plays its range with the rest of the mix.",
+            "In View > Patterns, choose a pattern. Loop Pattern plays its range with the rest of the mix.",
             "In Playlist, drag a pattern to a free bar or use Paint to repeat it. Escape cancels a drag.",
             "Choose a free bar and Make Variation to edit a separate copy. Check EDITING for the bar and ARMED for the recording track.",
         ],
@@ -95,7 +95,7 @@ impl DawApp {
         let mut run = None;
         let width = (ctx.content_rect().width() - 48.0).clamp(360.0, 720.0);
         let height = (ctx.content_rect().height() - 80.0).max(300.0);
-        egui::Window::new("Quick Guide")
+        egui::Window::new(crate::theme::window_title("Quick Guide"))
             .id(crate::modal_focus::Window::Guide.id())
             .open(&mut open)
             .collapsible(false)

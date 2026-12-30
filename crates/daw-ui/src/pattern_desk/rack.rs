@@ -32,6 +32,18 @@ impl PadNames {
     }
 }
 
+/// Voice row and velocity lane heights for the space under the rack's header.
+/// Sixteen voices fill a tall window; a short one scrolls at the smallest row.
+pub(super) fn rack_heights(available: f32) -> (f32, f32) {
+    const HEADER: f32 = 18.;
+    const GAP: f32 = 3.;
+    let lane = crate::step_editor::lane_height(available)
+        .max(available * 0.15)
+        .min(130.);
+    let row = (available - lane - 6. - HEADER) / 16. - GAP;
+    (row.floor().clamp(21., 44.), lane)
+}
+
 impl DawApp {
     pub(super) fn desk_hit(&mut self, tid: u64, cid: u64, cell: Cell) -> bool {
         if self.desk_edit_lock().is_some()
@@ -150,9 +162,6 @@ impl DawApp {
         let lane_enabled = self.desk.press.is_some() || !locked;
         region().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            if !shallow {
-                caption(ui, "02  /  BEAT WORKBENCH");
-            }
             ui.horizontal_wrapped(|ui| {
                 if shallow {
                     let channel = self
@@ -161,7 +170,7 @@ impl DawApp {
                         .map_or("Rack", |t| t.name.as_str());
                     ui.label(RichText::new(channel).size(20.0).strong().color(paper()));
                 } else {
-                    heading(ui, "Channel rack");
+                    heading(ui, "Rack");
                 }
                 if ui
                     .add_enabled(
@@ -289,8 +298,8 @@ impl DawApp {
                 } else {
                     None
                 };
-                let lane_h = crate::step_editor::lane_height(ui.available_height());
-                let max_h = (ui.available_height() - lane_h - 6.).clamp(153., 530.);
+                let (row_h, lane_h) = rack_heights(ui.available_height());
+                let max_h = (ui.available_height() - lane_h - 6.).max(153.);
                 let mut cols = Vec::with_capacity(usize::from(per_page));
                 egui::ScrollArea::vertical()
                     .id_salt("desk_voices")
@@ -303,7 +312,7 @@ impl DawApp {
                         let gap = 3.;
                         let cell_w = ((width - lane_w - gap * (f32::from(per_page) + 2.))
                             / f32::from(per_page))
-                        .clamp(12., 104.);
+                        .clamp(12., 160.);
                         ui.spacing_mut().item_spacing = egui::vec2(gap, 3.);
                         ui.horizontal(|ui| {
                             ui.add_sized(
@@ -335,7 +344,7 @@ impl DawApp {
                                 let chosen = self.desk.lane == lane as u8;
                                 let voice = ui
                                     .add_sized(
-                                        [lane_w, 21.],
+                                        [lane_w, row_h],
                                         egui::Label::new(
                                             RichText::new(name(lane)).size(12.0).color(if chosen {
                                                 BRASS
@@ -366,7 +375,7 @@ impl DawApp {
                                     let span = cell_w * f32::from(per_page)
                                         + gap * f32::from(per_page - 1);
                                     ui.add_sized(
-                                        [span, 21.],
+                                        [span, row_h],
                                         egui::Label::new(
                                             RichText::new(format!(
                                                 "{} grid · edit this lane in the full step editor",
@@ -426,7 +435,7 @@ impl DawApp {
                                                 if live == Some(step) { BRASS } else { edge() },
                                             ))
                                             .corner_radius(crate::theme::radius::XS)
-                                            .min_size(egui::vec2(cell_w, 21.)),
+                                            .min_size(egui::vec2(cell_w, row_h)),
                                         )
                                         .on_hover_text(&label);
                                     response.widget_info(|| {

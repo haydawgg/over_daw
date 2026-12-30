@@ -7,14 +7,20 @@ On a Mac, use **⌘** for Ctrl and **⌥** for Alt.
 ## Find your way around
 
 On wide screens, switch between **Arrange**, **Patterns**, **Mixer** and **Perform**
-in the header. Smaller windows keep the two main views and offer [Pattern Desk](pattern-desk/README.md)
+in the header. Smaller windows keep the two main views and offer [Patterns](pattern-desk/README.md)
 from View and Cue Desk from the Sections lane. The beat starter opens the rack.
+
+OverDAW opens full screen. Press **F11**, or choose **View → Full Screen**, to switch
+between full screen and a window. To always start in a window, set the
+`OVERDAW_WINDOWED` environment variable to `1`.
 
 In Arrange, use **Tracks**, **Split** or **Editor** to change how much of the song
 you see. Double-click a MIDI clip below its title to reveal that point in the
 piano roll. **Link** follows arrangement and cue seeks inside the selected clip.
 The fit button sizes the clip to the available width. Click again to reset zoom.
 In Mixer, the channel width menu offers **Compact**, **Standard** and **Expanded**.
+When the strips leave room, the selected channel's filter and effects open beside
+them, with **EQ** and **Compressor** one click away.
 See the [desktop walkthrough](studio-workflow/README.md) for full-size examples.
 
 ## Start a new song from an existing setup
@@ -94,12 +100,12 @@ pair. Individual faders, inserts, sends and automation stay in place.
 The mixer reveals the new fader, and **Undo** restores the prior routes
 and removes the bus together. Stop playback or recording before creating it.
 
-## Pattern Desk and sounds
+## Patterns and sounds
 
 - **Alt+V** or **Transport → Make Variation** opens an independent copy of the selected MIDI or step clip for editing. Pick the destination in Playlist or use the next bar boundary after the clip.
 - **Transport → Loop Pattern** plays the full mix over the selected clip. Press it again while that range plays to turn looping off. **Ctrl+L** (**⌘L** on Mac) still sets the loop from the selection.
-- In **View → Pattern Desk → Playlist**, drag a clip to copy it, **Paint** to repeat, or **Erase** to remove whole MIDI clips. **Esc** cancels a drag. One Undo reverses a whole stroke.
-- **Sounds → Inst → Presets** lists factory patches for Drums and FM Keys. **↑/↓** auditions, **Esc** stops preview, and **Replace** or **+ Track** applies the selected sound.
+- In **View → Patterns → Playlist**, drag a clip to copy it, **Paint** to repeat, or **Erase** to remove whole MIDI clips. **Esc** cancels a drag. One Undo reverses a whole stroke.
+- **Sounds → Instruments → Presets** lists factory patches for Drums and FM Keys. **↑/↓** auditions, **Esc** stops preview, and **Replace** or **+ Track** applies the selected sound.
 
 ## Tracks, takes and shortcuts
 
@@ -110,6 +116,11 @@ and removes the bus together. Stop playback or recording before creating it.
 - Recording over a clip replaces it for that stretch. A clip with the same
   start becomes an earlier take you can switch back to; anything else covered
   is cut or muted, not deleted. MIDI **Overdub** still merges instead.
+- With an audio track selected and no clip, the editor shows the take while you
+  record: its time, input level, loudest point and waveform.
+- Select an audio clip to edit it. Drag the flags at the ends of the waveform for
+  fades. **Strip Silence**, **Normalize** and **Reverse** are above it. **Fit
+  Height** draws a quiet take taller without changing its sound.
 - **Alt+M**, **Alt+S** and **Alt+R** mute, solo and arm the selected track.
   **Ctrl+1** and **Ctrl+2** switch between Arrangement and Mixer, **Ctrl+B**
   opens the Browser and **Ctrl+Shift+E** opens Export.

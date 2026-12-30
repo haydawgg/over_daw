@@ -397,3 +397,40 @@ fn mixed_track_and_clip_review_never_promises_clip_only_approval() {
     expected.armed = current.armed;
     assert_eq!(current, &expected);
 }
+
+#[test]
+fn the_mixer_adds_an_effect_to_the_selected_channel_in_one_undo_step() {
+    let mut w = Window::new(1920., 1080.);
+    w.app.project.tracks.truncate(2);
+    w.app.selected_track_id = Some(w.app.project.tracks[1].id);
+    w.choose_segment("Mixer");
+    w.settle();
+    let eqs = |w: &Window, track: usize| {
+        w.app.project.tracks[track]
+            .clap_effects
+            .iter()
+            .filter(|fx| fx.plugin_id == daw_plugins::EQ_ID)
+            .count()
+    };
+    for track in &mut w.app.project.tracks {
+        track.clap_effects.clear();
+    }
+    w.settle();
+    let undo = w.app.edits.undo_len();
+    tap(&mut w, "Add EQ");
+    assert_eq!((eqs(&w, 0), eqs(&w, 1)), (0, 1));
+    assert_eq!(w.app.edits.undo_len(), undo + 1);
+    assert!(
+        !w.nodes.iter().any(|n| n.0 == "Add EQ"),
+        "one EQ is enough for a shortcut"
+    );
+    w.app.perform_undo(w.time);
+    w.settle();
+    assert_eq!(eqs(&w, 1), 0);
+}
+
+#[test]
+fn a_full_console_keeps_its_width_instead_of_showing_the_channel_panel() {
+    let w = mix();
+    assert!(!w.nodes.iter().any(|n| n.0 == "Add Compressor"));
+}

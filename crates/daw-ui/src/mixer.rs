@@ -50,6 +50,9 @@ enum OutputChoice {
 /// Commands and undo-tracking signals returned by [`MixerView::ui`].
 #[derive(Debug, Default)]
 pub struct MixerOutput {
+    /// Room left between the strips and the master, for the selected
+    /// channel's effects. `None` when the strips need all of it.
+    pub(crate) channel_rect: Option<egui::Rect>,
     pub commands: Vec<Command>,
     pub gesture_active: bool,
     pub discrete_edited: bool,
@@ -160,6 +163,34 @@ impl StripSize {
             Self::Expanded => 196.,
         }
     }
+
+    /// The width for `count` strips in `room` points, once `fixed` points of
+    /// dividers and buttons are taken out. A few strips share the spare width up
+    /// to a limit; past that the console scrolls at the chosen size. Compact is
+    /// a request for narrow strips, so it never grows.
+    fn fitted(self, narrow: bool, room: f32, count: usize, fixed: f32) -> f32 {
+        let base = self.width(narrow);
+        if self == Self::Compact || count == 0 {
+            return base;
+        }
+        // Each strip's frame: 8 pt margins, a 1 pt outline and the gap after it.
+        let share = ((room - fixed) / count as f32 - 26.).floor();
+        share.clamp(base, base * 1.6)
+    }
+}
+
+/// Width of the selected channel's panel when `count` strips leave enough of
+/// `room` unused, so it never makes the strips narrower.
+fn channel_panel(
+    size: StripSize,
+    narrow: bool,
+    room: f32,
+    count: usize,
+    fixed: f32,
+) -> Option<f32> {
+    let strips = (size.fitted(narrow, room, count, fixed) + 26.) * count as f32 + fixed;
+    let spare = room - strips - 12.;
+    (!narrow && count > 0 && spare >= 300.).then(|| spare.min(480.).floor())
 }
 
 /// Interactive multi-track Mixer + Master bus UI state.
@@ -212,9 +243,14 @@ pub struct MixerView {
 }
 
 impl MixerView {
+    /// The master strip is drawn: not in Field, nor while faders edit a send.
+    pub(crate) fn master_strip_shown(&self) -> bool {
+        !self.field_mode && self.send_return.is_none()
+    }
+
     /// Faders | Field: the precise strips, or the Sound Field beside them.
     fn view_toggle(&mut self, ui: &mut egui::Ui) {
-        theme::segmented_with_tips(
+        theme::tabs(
             ui,
             "mixer_view",
             &mut self.field_mode,
@@ -586,6 +622,16 @@ impl MixerView {
                 // The separator, the gap on each side of it, and the strip's outline.
                 - (6.0 + 2.0 * ui.spacing().item_spacing.x + 4.0))
                 .max(150.0);
+            let kinds = project
+                .tracks
+                .windows(2)
+                .filter(|pair| pair[0].kind != pair[1].kind)
+                .count();
+            let fixed_w = 52. + 26. * kinds as f32;
+            let panel_w = (*selected_track_id)
+                .and_then(|_| channel_panel(self.strip_size, compact, tracks_avail_w, track_count, fixed_w));
+            let tracks_avail_w =
+                tracks_avail_w - panel_w.map_or(0., |w| w + ui.spacing().item_spacing.x);
 
             ui.allocate_ui_with_layout(
                 egui::vec2(tracks_avail_w, strip_h),
@@ -654,6 +700,12 @@ impl MixerView {
                                 if dense {
                                     ui.spacing_mut().item_spacing.x = 4.;
                                 }
+                                let fitted_w = self.strip_size.fitted(
+                                    compact,
+                                    tracks_avail_w,
+                                    track_count,
+                                    fixed_w,
+                                );
                                 let mut prev_kind: Option<daw_core::TrackKind> = None;
                                 for (strip_index, track) in project.tracks.iter_mut().enumerate() {
                                     // Visual divider where the strip kind changes
@@ -674,7 +726,7 @@ impl MixerView {
                                             track,
                                             members,
                                             selected_track_id,
-                                            self.strip_size.width(compact),
+                                            fitted_w,
                                             strip_h,
                                             fader_h,
                                             &mut mute_request,
@@ -703,10 +755,10 @@ impl MixerView {
                                         .inner_margin(egui::Margin::symmetric(if dense { 5 } else { 8 }, 6))
                                         .show(ui, |ui| {
                                             ui.vertical(|ui| {
-                                                let strip_w = self.strip_size.width(compact);
+                                                let strip_w = fitted_w;
                                                 ui.set_width(strip_w);
                                                 ui.set_max_width(strip_w);
-                                                ui.spacing_mut().slider_width = if dense { 48. } else { (strip_w - 76.).clamp(50., 118.) };
+                                                ui.spacing_mut().slider_width = if dense { 48. } else { (strip_w - 76.).clamp(50., 160.) };
                                                 ui.set_min_height((strip_h - 18.0).max(190.0));
                                                 let content_top = ui.cursor().top();
 
@@ -2302,6 +2354,11 @@ for (text, name, tip, on) in [
                     *slot = Some(overhead);
                     ui.ctx().request_repaint();
                 }
+            }
+
+            if let Some(width) = panel_w {
+                let (_, rect) = ui.allocate_space(egui::vec2(width, strip_h));
+                out.channel_rect = Some(rect);
             }
 
             ui.separator();

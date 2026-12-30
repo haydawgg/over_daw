@@ -282,8 +282,19 @@ fn starred_and_recent_plugins_lead_the_library() {
         vec!["org.overdaw.fm-keys"]
     );
 
+    // Listed once, and one line until its name is clicked.
+    let names = |w: &Window| {
+        w.nodes
+            .iter()
+            .filter(|(text, role, _)| *role == Role::Button && text == "OverDAW FM Keys")
+            .count()
+    };
+    assert_eq!(names(&w), 1);
+    assert!(!has_text(&w, "Replace"));
+    w.click_at(node(&w, "OverDAW FM Keys", Role::Button).center());
+    w.settle();
+
     // Loading puts it at the top of Recent.
-    // The starred card's Replace button, at the top of the list.
     let replace = w
         .nodes
         .iter()
@@ -360,7 +371,7 @@ fn dragging_an_instrument_preset_replaces_the_instrument() {
     w.app.set_sample_browser_open(true);
     w.app.samples.tab = crate::sample_browser::BrowserTab::Instruments;
     w.settle();
-    let title = node(&w, "OverDAW FM Keys", Role::Label);
+    let title = node(&w, "OverDAW FM Keys", Role::Button);
     let strip = w.app.device_chain.strip_rect.unwrap();
     drag(&mut w, title.center(), strip.center());
     let instrument = w.app.project.tracks[0].clap_instrument.as_ref();

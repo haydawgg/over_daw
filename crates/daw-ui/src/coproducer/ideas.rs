@@ -20,6 +20,23 @@ struct Idea {
     action: Value,
 }
 
+/// A length as a musician would say it, not in ticks.
+pub(super) fn beat_text(ticks: u64, beat: u64) -> String {
+    let beats = ticks as f64 / beat.max(1) as f64;
+    if beats == 0.25 {
+        "a quarter of a beat".into()
+    } else if beats == 0.5 {
+        "half a beat".into()
+    } else if beats == 1. {
+        "1 beat".into()
+    } else if beats < 0.01 {
+        "under 0.01 beats".into()
+    } else {
+        let n = format!("{beats:.2}");
+        format!("{} beats", n.trim_end_matches('0').trim_end_matches('.'))
+    }
+}
+
 struct Passage {
     name: String,
     accent: egui::Color32,
@@ -120,7 +137,7 @@ fn analyze(project: &Project, focus: Focus) -> Result<Passage, &'static str> {
                         Some(section) => format!("The clip ends at {section} with no fade. Try easing the tail into the change."),
                         None => "The clip has no fade out. Try a gentler release at the cut.".into(),
                     },
-                    change: format!("Fade out · {ticks} ticks"),
+                    change: format!("Fade out · {}", beat_text(ticks, meter.at(end.saturating_sub(1)).ticks_per_beat())),
                     action: json!({"tool":"edit_audio_clips","args":{"track":track.id,"clip_id":id,"operation":"fade","fade_out":{"ticks":ticks}}}),
                 });
             }
@@ -217,7 +234,7 @@ fn midi_ideas(
             p.ideas.push(Idea {
                 title: "Anticipate the final note",
                 reason: "The last note lands on a beat with space before it. Move it half a beat earlier for a syncopated finish.".into(),
-                change: format!("Last note · −{ahead} ticks"),
+                change: "Last note · half a beat earlier".into(),
                 action: action(last, "start_delta_ticks", -(ahead as i64)),
             });
         }
@@ -234,7 +251,7 @@ fn midi_ideas(
         p.ideas.push(Idea {
             title: "Separate repeated notes",
             reason: format!("Two notes at MIDI pitch {} touch. Shorten the first to give the next attack some space.",note.pitch),
-            change: format!("New gap · {gap} ticks"),
+            change: format!("New gap · {}", beat_text(gap, meter.at(tick(note)).ticks_per_beat())),
             action: action(note, "duration_ticks", (note.duration_ticks - gap) as i64),
         });
     }
@@ -300,11 +317,12 @@ impl DawApp {
                 ..Default::default()
             };
         }
-        crate::theme::segmented(
+        crate::theme::tabs(
             ui,
             "ideas_scope",
             &mut self.coproducer.arrangement_open,
             &[(false, "Clip"), (true, "Arrangement")],
+            &[],
             crate::theme::Size::Small,
         );
         ui.add_space(8.);

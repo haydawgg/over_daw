@@ -362,3 +362,39 @@ fn frozen_track_insert_bypass_clicks_do_nothing() {
         "frozen insert bypass stays unchanged"
     );
 }
+
+#[test]
+fn strips_share_spare_width_up_to_a_limit() {
+    let size = StripSize::default();
+    let base = size.width(false);
+    assert_eq!(
+        size.fitted(false, 400., 12, 0.),
+        base,
+        "crowded: scroll instead"
+    );
+    assert_eq!(size.fitted(false, 9000., 4, 0.), base * 1.6);
+    let compact = StripSize::Compact;
+    assert_eq!(compact.fitted(false, 9000., 4, 0.), compact.width(false));
+}
+
+#[test]
+fn the_channel_panel_only_takes_width_the_strips_cannot_use() {
+    let size = StripSize::default();
+    let widest = (size.width(false) * 1.6 + 26.) * 4.;
+    let panel = |room| channel_panel(size, false, room, 4, 0.);
+    assert_eq!(
+        panel(widest + 200.),
+        None,
+        "strips still growing or little left"
+    );
+    let width = panel(widest + 400.).unwrap();
+    assert!((387. ..=388.).contains(&width), "{width}");
+    assert_eq!(panel(widest + 2000.), Some(480.));
+    // The strips keep the width they had without the panel.
+    let room = widest + 400.;
+    assert_eq!(
+        size.fitted(false, room, 4, 0.),
+        size.fitted(false, room - width, 4, 0.)
+    );
+    assert_eq!(channel_panel(size, true, room, 4, 0.), None, "small window");
+}

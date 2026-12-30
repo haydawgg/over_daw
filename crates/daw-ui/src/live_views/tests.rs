@@ -474,10 +474,9 @@ fn cue_pads_never_cut_the_section_state_and_the_hint_keeps_its_keys() {
             for state in ["NOW · ", "NEXT · "] {
                 let pad = texts
                     .iter()
-                    .find(|t| t.contains(&format!("\n{state}")))
+                    .find(|t| t.starts_with(state))
                     .unwrap_or_else(|| panic!("no {state:?} pad in {texts:?}"));
-                let line = pad.lines().nth(1).unwrap();
-                assert!(!line.contains('…'), "{width}x{height}: {pad:?}");
+                assert!(!pad.contains('…'), "{width}x{height}: {pad:?}");
             }
             assert!(
                 texts

@@ -302,7 +302,7 @@ impl DawApp {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.;
-                    ui.label(theme::micro_heading("Pattern Desk"));
+                    ui.label(theme::micro_heading("Patterns"));
                     ui.add_space(4.);
                     let mut views = vec![
                         (DeskView::Rack, "Rack"),
@@ -318,13 +318,13 @@ impl DawApp {
                         (false, BottomTab::Mixer) => DeskView::Mixer,
                         (false, _) => DeskView::Clip,
                     };
-                    if theme::segmented_with_tips(
+                    if theme::tabs(
                         ui,
                         "desk_view",
                         &mut view,
                         &views,
                         &[
-                            "Build a beat in the channel rack (Alt+1)",
+                            "Build a beat step by step (Alt+1)",
                             "Lay independent phrases out by bar (Alt+2)",
                             "Open the selected clip's native piano roll, step editor, or audio editor (Alt+3)",
                             "Open the live mixer and routing (Alt+4)",

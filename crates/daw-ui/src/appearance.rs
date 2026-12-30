@@ -27,7 +27,7 @@ impl DawApp {
         let mut picked = self.layout.appearance;
         let columns = (Theme::ALL.len() as f32) * (CARD.x + GAP) - GAP;
         let width = columns.min(ctx.content_rect().width() - 64.0);
-        egui::Window::new("Appearance")
+        egui::Window::new(crate::theme::window_title("Appearance"))
             .id(crate::modal_focus::Window::Appearance.id())
             .open(&mut open)
             .collapsible(false)

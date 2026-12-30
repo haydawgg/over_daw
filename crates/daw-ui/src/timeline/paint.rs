@@ -250,7 +250,8 @@ pub(crate) fn draw_waveform(
 
     let mid_y = rect.center().y;
     let half_h = (rect.height() * 0.48).max(1.0);
-    let gain_scale = gain.clamp(0.0, 2.0);
+    // Clip gain tops out at 2; the editor also magnifies quiet takes.
+    let gain_scale = gain.clamp(0.0, 48.0);
     let width = f64::from(rect.width());
     let u_at = |x: f32| (f64::from(x - rect.left()) / width).clamp(0.0, 1.0);
 

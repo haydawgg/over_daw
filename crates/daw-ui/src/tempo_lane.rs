@@ -251,7 +251,7 @@ impl TempoLane {
             let enter =
                 crate::modal_focus::window_owns_keys(ui.ctx(), crate::modal_focus::Window::Tempo)
                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            egui::Window::new("Tempo Change")
+            egui::Window::new(crate::theme::window_title("Tempo Change"))
                 .id(crate::modal_focus::Window::Tempo.id())
                 .open(&mut open)
                 .collapsible(false)

@@ -166,6 +166,7 @@ commands! {
     Tips, General, "Tips Strip";
     ReduceMotion, General, "Reduce Motion";
     Appearance, General, "Appearance…";
+    FullScreen, General, "Full Screen", plain(Key::F11);
     Rename, Arrangement, "Rename Clip or Track", plain(Key::F2);
     EditClip, Arrangement, "Edit Clip", plain(Key::Enter);
     RepeatToLoopEnd, Arrangement, "Repeat Clips to Loop End";
@@ -221,6 +222,10 @@ commands! {
     OctaveUp, Computer, "Octave Up", plain(Key::X);
 }
 
+pub(crate) fn is_full_screen(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().fullscreen.unwrap_or(false))
+}
+
 impl CommandId {
     /// Unlike editor-focus routing, this applies to every invocation surface.
     pub(super) fn requires_track(self) -> bool {
@@ -260,6 +265,7 @@ impl CommandId {
             Self::Reliability => &["takes", "gaps", "plug-in cpu", "dropouts"],
             Self::AddVca => &["vca", "fader group", "dca"],
             Self::Appearance => &["theme", "color", "accent", "dark mode"],
+            Self::FullScreen => &["fullscreen", "window", "maximize"],
             Self::Mixer => &["snapshot", "mix a/b"],
             Self::DevicesUnderEditor => &["device strip", "split devices", "instrument"],
             _ => &[],
@@ -584,6 +590,10 @@ impl DawApp {
             ZoomIn => egui::gui_zoom::zoom_in(ctx),
             ZoomOut => egui::gui_zoom::zoom_out(ctx),
             ActualSize => ctx.set_zoom_factor(1.0),
+            FullScreen => {
+                let on = is_full_screen(ctx);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!on));
+            }
             OctaveUp => self.keys.base_octave += 1,
             OctaveDown => self.keys.base_octave -= 1,
             PreviousMarker | NextMarker => {

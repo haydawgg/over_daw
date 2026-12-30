@@ -10,6 +10,28 @@ use daw_core::{
 };
 use eframe::egui;
 
+/// The card at the right end of the transport row.
+fn end_card() -> egui::Frame {
+    egui::Frame::new()
+        .fill(palette::bg0())
+        .stroke(egui::Stroke::new(
+            1.0,
+            theme::alpha(theme::palette::HIGHLIGHT, 20),
+        ))
+        .corner_radius(egui::CornerRadius::same(theme::radius::MD))
+        .inner_margin(egui::Margin::symmetric(10, 6))
+}
+
+/// The end card with only the song overview, as tall as [`master_controls`].
+fn overview_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    end_card()
+        .show(ui, |ui| {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), add)
+                .inner
+        })
+        .inner
+}
+
 /// Master output: fader, level, meter and (when `wide`) a scaled meter with a
 /// loudness readout. `lead` fills the room left of the controls (the song overview
 /// in a wide header) and gets the engine channel after the fader is done with it.
@@ -21,14 +43,7 @@ fn master_controls<R>(
     wide: bool,
     lead: impl FnOnce(&mut egui::Ui, Option<&mut EngineCommands>) -> R,
 ) -> R {
-    egui::Frame::new()
-        .fill(palette::bg0())
-        .stroke(egui::Stroke::new(
-            1.0,
-            theme::alpha(theme::palette::HIGHLIGHT, 20),
-        ))
-        .corner_radius(egui::CornerRadius::same(theme::radius::MD))
-        .inner_margin(egui::Margin::symmetric(10, 6))
+    end_card()
         .show(ui, |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -305,7 +320,8 @@ fn destination_button(
     response
 }
 
-/// Master output shown at the right end of the transport row, visible in every view.
+/// Master output shown at the right end of the transport row, in every view that
+/// doesn't have the master strip.
 pub struct TransportMasterUi<'a> {
     pub volume: &'a mut f32,
     pub peak_left: f32,
@@ -371,6 +387,8 @@ pub struct TransportBar {
     pub show_overview: bool,
     /// Hide the overview regardless of `show_overview` (e.g. in the Mixer view).
     pub suppress_overview: bool,
+    /// The master strip is on screen, so a wide header leaves the master to it.
+    pub master_strip_shown: bool,
     /// Overview drag: ticks between the visible window's left edge and the pointer.
     overview_grab: Option<u64>,
     /// Smoothed playhead for drawing between audio callbacks.
@@ -408,6 +426,7 @@ impl Default for TransportBar {
             sections: Vec::new(),
             show_overview: false,
             suppress_overview: false,
+            master_strip_shown: false,
             overview_grab: None,
             display: DisplayClock::default(),
         }
@@ -901,7 +920,8 @@ impl TransportBar {
         let condensed = width < 1120.0;
         let inline_auto = width >= 920.0;
         let compact = width < 1360.0;
-        let inline = !self.show_overview && !self.suppress_overview;
+        // The Mixer has no overview row, so its header always has room for one.
+        let inline = !self.show_overview || self.suppress_overview;
         let recording =
             record.session.is_some() || record.recording || record.count_in_beats_left.is_some();
         // At high zoom keep the dropdown (and its full accessible name)
@@ -1535,6 +1555,14 @@ impl TransportBar {
                     });
             } else {
                 let wide = room >= 680.0;
+                if room >= 360.0 && inline && self.master_strip_shown {
+                    out.overview_tick = overview_card(ui, |ui| {
+                        self.draw_bar_progress(
+                            ui, transport, tracks, &meter, max_bars, viewport, can_seek,
+                            cmd_tx.as_deref_mut(),
+                        )
+                    });
+                } else {
                 let mut card_out = TransportOutput::default();
                 let overview_tick = master_controls(
                     ui,
@@ -1560,6 +1588,7 @@ impl TransportBar {
                 out.gesture_active |= card_out.gesture_active;
                 out.discrete_edited |= card_out.discrete_edited;
                 out.master_volume_written = card_out.master_volume_written;
+                }
             }
 
             if let Some((chosen, start_resp, end_resp)) = range_edit {

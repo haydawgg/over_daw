@@ -30,7 +30,7 @@ fn graph(ui: &mut egui::Ui, flow: &mut Flow) {
         let selected = (start..start + chunk.len()).contains(&flow.selected);
         let drop = chunk.iter().any(|p| p.change.is_some_and(|v| v <= -0.20));
         let color = if selected {
-            theme::palette::FIELD_ACCENT
+            theme::role::accent()
         } else if drop {
             theme::role::SOLO
         } else {
@@ -86,7 +86,7 @@ pub(super) fn panel(
     ui.add_space(5.);
     graph(ui, flow);
     ui.horizontal_wrapped(|ui| {
-        ui.colored_label(theme::palette::FIELD_ACCENT, "● Selected");
+        ui.colored_label(theme::role::accent(), "● Selected");
         ui.colored_label(theme::role::SOLO, "● Drop of 20% or more");
     });
     ui.add_space(6.);
