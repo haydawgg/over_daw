@@ -227,18 +227,64 @@ impl Project {
             }
         }
         normalize_tempo_points(&mut draft.tempo_points);
-        crate::normalize_signature_points(&mut draft.signature_points);
         let mut last = draft.transport.bpm;
         draft.tempo_points.retain(|p| {
             let changed = p.bpm != last;
             last = p.bpm;
             changed
         });
-        let mut last = draft.transport.time_signature;
+        // A repeated meter can be an authored downbeat (a pickup or a
+        // shortened bar). Keep those events, including ones outside the
+        // move. Only elide redundant points we manufactured at the seams.
+        let mut anchors = [a, b, c]
+            .map(|old| {
+                (
+                    shift(old),
+                    self.signature_points.iter().any(|p| p.tick == old),
+                    meter.floor(old, GridDivision::Bar) == old,
+                )
+            })
+            .to_vec();
+        // If a splice resumes partway through an old bar, its next natural
+        // downbeat may no longer line up with the new grid. Restore it. No
+        // need to enumerate bars: subsequent ones follow from this anchor.
+        for (old, until) in [(a, b), (b, c), (c, u64::MAX)] {
+            if meter.floor(old, GridDivision::Bar) == old {
+                continue;
+            }
+            let next = meter.bar_tick(meter.bar_index(old).saturating_add(1));
+            if next <= old || next >= until {
+                continue;
+            }
+            let tick = shift(next);
+            if !draft.signature_points.iter().any(|p| p.tick == tick) {
+                draft.signature_points.push(crate::SignaturePoint {
+                    tick,
+                    signature: meter.at(next),
+                });
+                anchors.push((tick, false, true));
+            }
+        }
+        crate::normalize_signature_points(&mut draft.signature_points);
+        let mut previous = crate::SignaturePoint {
+            tick: 0,
+            signature: draft.transport.time_signature,
+        };
         draft.signature_points.retain(|p| {
-            let changed = p.signature != last;
-            last = p.signature;
-            changed
+            let keep = anchors
+                .iter()
+                .find(|(tick, _, _)| *tick == p.tick)
+                .is_none_or(|(_, authored, downbeat)| {
+                    *authored
+                        || p.signature != previous.signature
+                        || (*downbeat
+                            && !(p.tick - previous.tick)
+                                .is_multiple_of(previous.signature.ticks_per_bar()))
+                });
+            if keep {
+                previous = *p;
+            }
+            keep
         });
         draft.validate_loop_budgets().map_err(|_| refused)?;
         let mut setups = Vec::new();
@@ -274,6 +320,61 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn section_move_preserves_authored_pickup_and_does_not_shift_bar_addresses() {
+        let mut p = Project::default();
+        // A MIDI conductor can repeat 4/4 at the end of a half-beat pickup.
+        let sig = p.transport.time_signature;
+        p.signature_points = [480, 21120]
+            .map(|tick| crate::SignaturePoint {
+                tick,
+                signature: sig,
+            })
+            .to_vec();
+        let before = p.signature_map();
+        assert_eq!(before.bar_tick(4), 12000);
+        for (start, end, dest) in [(4320, 8160, 12000), (8160, 12000, 4320)] {
+            let mut edited = p.clone();
+            edited.move_section(start, end, dest).unwrap();
+            assert_eq!(edited.signature_points, p.signature_points);
+            let after = edited.signature_map();
+            for tick in [0, 479, 480, 4319, 4320, 8160, 12000, 21119, 21120, 24960] {
+                assert_eq!(after.position(tick), before.position(tick), "tick {tick}");
+            }
+        }
+    }
+
+    #[test]
+    fn section_move_shifts_an_authored_pickup_even_if_it_is_a_splice_boundary() {
+        let mut p = Project::default();
+        let sig = p.transport.time_signature;
+        p.signature_points.push(crate::SignaturePoint {
+            tick: 4800,
+            signature: sig,
+        });
+        p.move_section(3840, 4800, 7680).unwrap();
+        // The explicitly authored barline at 4800 is now at 3840, despite the same meter.
+        assert!(p.signature_points.iter().any(|p| p.tick == 3840));
+        // Start of the moved material was a downbeat; keep it even after the partial bar.
+        assert_eq!(p.signature_map().position(6720).beat, 1);
+        assert_eq!(
+            p.signature_map().floor(6720, crate::GridDivision::Bar),
+            6720
+        );
+        // The destination resumes three beats into the old bar. The first
+        // downbeat in untouched tail music still belongs at 8640.
+        assert_eq!(p.signature_map().bar_tick(3), 8640);
+    }
+
+    #[test]
+    fn section_move_does_not_add_spurious_meter_points_to_a_regular_song() {
+        let mut p = Project::default();
+        p.move_section(3840, 7680, 11520).unwrap();
+        assert!(p.signature_points.is_empty());
+        p.move_section(480, 960, 1440).unwrap();
+        assert!(p.signature_points.is_empty());
+    }
+
     #[test]
     fn section_move_chases_all_three_midi_seams_in_both_directions() {
         use MidiControlKind::{ControlChange as Cc, PitchBend as Bend, ProgramChange as Program};

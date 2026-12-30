@@ -498,50 +498,7 @@ impl Project {
         let Some(clip) = self.audio_clip_mut(track_id, clip_id) else {
             return false;
         };
-        if index >= clip.takes.len() || clip.active_take == index {
-            return false;
-        }
-        // Preserve edits made to the outgoing take before mirroring the new
-        // one onto the clip.
-        let outgoing = clip.active_take.min(clip.takes.len() - 1);
-        clip.takes[outgoing].file_path = clip.file_path.clone();
-        clip.takes[outgoing].offset_secs = clip.offset_secs;
-        clip.takes[outgoing]
-            .recording_gaps
-            .clone_from(&clip.recording_gaps);
-        clip.takes[outgoing].recording_errors = clip.recording_errors;
-        let old_file = clip.takes[outgoing].file_path.clone();
-        let old_offset = clip.takes[outgoing].offset_secs;
-        clip.active_take = index;
-        clip.file_path.clone_from(&clip.takes[index].file_path);
-        clip.offset_secs = clip.takes[index].offset_secs;
-        clip.recording_gaps
-            .clone_from(&clip.takes[index].recording_gaps);
-        clip.recording_errors = clip.takes[index].recording_errors;
-        if clip.file_path != old_file {
-            // Warp pins describe the previous file; never apply them to a
-            // different recording.
-            clip.warp_markers.clear();
-        } else if clip.offset_secs != old_offset {
-            let delta = clip.offset_secs - old_offset;
-            let window_end = if clip.looped {
-                clip.start_tick.saturating_add(clip.loop_cycle_ticks())
-            } else {
-                clip.end_tick()
-            };
-            let window_secs = clip.source_duration_secs(&tempo);
-            for marker in &mut clip.warp_markers {
-                marker.source_secs += delta;
-            }
-            let start = clip.start_tick;
-            clip.warp_markers.retain(|marker| {
-                marker.offset_ticks > 0
-                    && start.saturating_add(marker.offset_ticks) < window_end
-                    && marker.source_secs >= clip.offset_secs
-                    && marker.source_secs < clip.offset_secs + window_secs
-            });
-        }
-        true
+        activate_audio_take(clip, index, &tempo)
     }
 
     /// Swipe-comp: within `[start_tick, end_tick)` of MIDI clip `clip_id`,
@@ -709,6 +666,10 @@ impl Project {
             .file_path
             .clone_from(&original.file_path);
         original.takes[sync_index].offset_secs = original.offset_secs;
+        original.takes[sync_index]
+            .recording_gaps
+            .clone_from(&original.recording_gaps);
+        original.takes[sync_index].recording_errors = original.recording_errors;
         let clip_start = original.start_tick;
         let clip_end = clip_start.saturating_add(original.length_ticks);
         let range_start = start_tick.clamp(clip_start, clip_end);
@@ -717,6 +678,14 @@ impl Project {
             return false;
         }
         let tempo = self.tempo_map();
+        // Select on the unsliced timeline: a different recording has no warp
+        // pins from this one. Slicing first would bake its mapping into the
+        // replacement's offset, duration and follow-tempo flag. The common
+        // slice implementation also accounts for the actual Repitch rate.
+        let mut selected = original.clone();
+        if !activate_audio_take(&mut selected, take, &tempo) {
+            return false;
+        }
         let mut next_id = self.next_id.max(1);
         let mut allocate = || {
             let id = next_id;
@@ -724,46 +693,56 @@ impl Project {
             id
         };
         let mut pieces = Vec::new();
-        let mut middle_ids: Vec<u64> = Vec::new();
-        if range_start > clip_start {
-            for piece in Self::audio_slice_pieces(
-                &mut allocate,
-                &original,
-                clip_start,
-                range_start,
-                &tempo,
-                original.id,
-            ) {
-                pieces.push(piece);
+        for (from, to, source) in [
+            (clip_start, range_start, &original),
+            (range_start, range_end, &selected),
+            (range_end, clip_end, &original),
+        ] {
+            if from < to {
+                let first_id = if pieces.is_empty() {
+                    original.id
+                } else {
+                    allocate()
+                };
+                pieces.extend(Self::audio_slice_pieces(
+                    &mut allocate,
+                    source,
+                    from,
+                    to,
+                    &tempo,
+                    first_id,
+                ));
             }
         }
-        let middle_first_id = if pieces.is_empty() {
-            original.id
-        } else {
-            allocate()
-        };
-        for piece in Self::audio_slice_pieces(
-            &mut allocate,
-            &original,
-            range_start,
-            range_end,
-            &tempo,
-            middle_first_id,
-        ) {
-            middle_ids.push(piece.id);
-            pieces.push(piece);
-        }
-        if range_end < clip_end {
-            let rest_first_id = allocate();
-            for piece in Self::audio_slice_pieces(
-                &mut allocate,
-                &original,
-                range_end,
-                clip_end,
-                &tempo,
-                rest_first_id,
-            ) {
-                pieces.push(piece);
+        // Inactive passes must remain selectable on every resulting piece.
+        // Passes from the pinned file share its mapping; a different file
+        // keeps the unwarped cursor it would use if selected whole.
+        if !original.warp_markers.is_empty()
+            && original
+                .takes
+                .iter()
+                .any(|t| t.file_path != original.file_path)
+        {
+            let mut unpinned = original.clone();
+            unpinned.warp_markers.clear();
+            for piece in &mut pieces {
+                let delta = |source: &AudioClip| {
+                    let at = piece.start_tick;
+                    source.edit_source_origin(at, &tempo, source.source_secs_at_tick(at, &tempo))
+                        - source.offset_secs
+                };
+                let (pinned_delta, unpinned_delta) = (delta(&original), delta(&unpinned));
+                for (index, (out, pass)) in piece.takes.iter_mut().zip(&original.takes).enumerate()
+                {
+                    if index != piece.active_take {
+                        let slip = if pass.file_path == original.file_path {
+                            pinned_delta
+                        } else {
+                            unpinned_delta
+                        };
+                        out.offset_secs = (pass.offset_secs + slip).max(0.0);
+                    }
+                }
             }
         }
         let Some(track) = self.track_mut(track_id) else {
@@ -772,20 +751,58 @@ impl Project {
         let Some(pos) = track.audio_clips.iter().position(|c| c.id == clip_id) else {
             return false;
         };
-        // audio_slice_pieces already shifts every take by the physical source
-        // cursor, preserving the shared loop phase and repitch rate. Do not
-        // overwrite those offsets with nominal tick-to-source positions.
         track.audio_clips.splice(pos..pos + 1, pieces);
         self.next_id = next_id;
-        // Mirror the comped take onto every piece overlapping the range.
-        // `set_audio_clip_take` shifts warp pins with the chosen take's
-        // offset and prunes pins outside the new window, so loop takes on
-        // the same file keep their warps aligned.
-        for middle_id in middle_ids {
-            self.set_audio_clip_take(track_id, middle_id, take);
-        }
         true
     }
+}
+
+/// Select on a whole clip before any split; warp pins are file-specific.
+fn activate_audio_take(clip: &mut AudioClip, index: usize, tempo: &TempoMap) -> bool {
+    if index >= clip.takes.len() || clip.active_take == index {
+        return false;
+    }
+    // Preserve edits made to the outgoing take before mirroring the new
+    // one onto the clip.
+    let outgoing = clip.active_take.min(clip.takes.len() - 1);
+    clip.takes[outgoing].file_path = clip.file_path.clone();
+    clip.takes[outgoing].offset_secs = clip.offset_secs;
+    clip.takes[outgoing]
+        .recording_gaps
+        .clone_from(&clip.recording_gaps);
+    clip.takes[outgoing].recording_errors = clip.recording_errors;
+    let old_file = clip.takes[outgoing].file_path.clone();
+    let old_offset = clip.takes[outgoing].offset_secs;
+    clip.active_take = index;
+    clip.file_path.clone_from(&clip.takes[index].file_path);
+    clip.offset_secs = clip.takes[index].offset_secs;
+    clip.recording_gaps
+        .clone_from(&clip.takes[index].recording_gaps);
+    clip.recording_errors = clip.takes[index].recording_errors;
+    if clip.file_path != old_file {
+        // Warp pins describe the previous file; never apply them to a
+        // different recording.
+        clip.warp_markers.clear();
+    } else if clip.offset_secs != old_offset {
+        let delta = clip.offset_secs - old_offset;
+        let window_end = if clip.looped {
+            clip.start_tick.saturating_add(clip.loop_cycle_ticks())
+        } else {
+            clip.end_tick()
+        };
+        let window_secs = clip.source_duration_secs(tempo);
+        for marker in &mut clip.warp_markers {
+            marker.source_secs += delta;
+        }
+        let start = clip.start_tick;
+        clip.warp_markers.retain(|marker| {
+            marker.offset_ticks > 0
+                && start.saturating_add(marker.offset_ticks) < window_end
+                && marker.source_secs >= clip.offset_secs
+                && marker.source_secs < clip.offset_secs + window_secs
+        });
+    }
+    true
 }
 
 #[cfg(test)]

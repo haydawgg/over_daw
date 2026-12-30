@@ -429,6 +429,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "clear_sends": { "type": "boolean", "default": false, "description": "Remove existing sends before applying `sends`." },
                     "sends": {
                         "type": "array",
+                        "description": "Specify one level and tap per destination. If return and return_id are both supplied they must identify the same return.",
                         "items": {
                             "type": "object",
                             "required": ["level"],
@@ -658,7 +659,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "velocity_range": { "type": "integer", "minimum": 0, "maximum": 127, "description": "For humanize (default 10)." },
                     "seed": { "type": "integer", "minimum": 0, "description": "For humanize." },
                     "step": { "description": "For chop (e.g. \"1/16\", \"1/32\")." },
-                    "spread_ticks": { "type": "integer", "description": "For strum (positive=up, negative=down)." },
+                    "spread_ticks": { "type": "integer", "description": "For strum (positive=up, negative=down). Rolled voices keep their releases and individual key-pressure curves. A voice too short in any audible repeat stays in place." },
                     "semitones": { "type": "integer", "description": "For transpose." },
                     "num": { "type": "integer", "description": "For scale_time numerator." },
                     "den": { "type": "integer", "description": "For scale_time denominator." }

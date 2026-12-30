@@ -347,30 +347,24 @@ fn cmd_serve(argv: &[String]) -> Result<(), String> {
     let path = PathBuf::from(a.get("project").ok_or("serve needs --project FILE")?);
     let log_path = a.get("log").map(PathBuf::from);
     let session_path = a.get("session").map(PathBuf::from);
+    // A saved --start song is an input too: creating its variation must
+    // never truncate the original as a tool log or replace it with stats.
     let start = a.get("start");
     let source = start
         .filter(|s| !matches!(*s, "empty" | "demo"))
         .map(Path::new);
     for (flag, out) in [("--log", &log_path), ("--session", &session_path)] {
-        if let Some(out) = out
-            && paths_overlap(&path, out)
-        {
-            return Err(format!(
-                "{flag} ({}) must not point to the same file as --project ({})",
-                out.display(),
-                path.display()
-            ));
-        }
-        // A new destination leaves the input song separate from the host's
-        // writable project. Protect it before creating even the working copy.
-        if let (Some(out), Some(source)) = (out, source)
-            && paths_overlap(source, out)
-        {
-            return Err(format!(
-                "{flag} ({}) must not point to the same file as --start ({})",
-                out.display(),
-                source.display()
-            ));
+        let Some(out) = out else { continue };
+        for (input_flag, input) in [("--project", Some(path.as_path())), ("--start", source)] {
+            if let Some(input) = input
+                && paths_overlap(input, out)
+            {
+                return Err(format!(
+                    "{flag} ({}) must not point to the same file as {input_flag} ({})",
+                    out.display(),
+                    input.display()
+                ));
+            }
         }
     }
     if let (Some(log), Some(session)) = (&log_path, &session_path)

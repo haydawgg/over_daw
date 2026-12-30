@@ -1839,15 +1839,26 @@ fn action_set_track_mix(
         track.sends.clear();
     }
     if let Some(sends) = args.get("sends").and_then(Value::as_array) {
+        // A controller may send both the displayed name and its cached ID.
+        // Never route audio when those identify different returns.
+        let mut requested = HashMap::<u64, (f32, Option<bool>)>::new();
         for send in sends {
             let obj = send
                 .as_object()
                 .ok_or_else(|| "each send entry must be {return, level, pre_fader?}".to_owned())?;
-            let ret_val = obj
-                .get("return")
-                .or_else(|| obj.get("return_id"))
-                .ok_or_else(|| "send entry requires `return` (id or name)".to_owned())?;
-            let return_id = resolve_track_id_value(project, ret_val)?;
+            let return_id = match (obj.get("return"), obj.get("return_id")) {
+                (Some(target), Some(alias)) => {
+                    let id = resolve_track_id_value(project, target)?;
+                    if resolve_track_id_value(project, alias)? != id {
+                        return Err("send selectors return and return_id identify different tracks; use one destination".into());
+                    }
+                    id
+                }
+                (Some(target), None) | (None, Some(target)) => {
+                    resolve_track_id_value(project, target)?
+                }
+                (None, None) => return Err("send entry requires `return` (id or name)".into()),
+            };
             let level = obj
                 .get("level")
                 .and_then(Value::as_f64)
@@ -1856,6 +1867,16 @@ fn action_set_track_mix(
                 .get("pre_fader")
                 .map(|v| v.as_bool().ok_or("pre_fader must be a boolean"))
                 .transpose()?;
+            let level = level as f32;
+            let (earlier_level, earlier_tap) = requested.entry(return_id).or_insert((level, pre));
+            if *earlier_level != level || earlier_tap.zip(pre).is_some_and(|(a, b)| a != b) {
+                return Err(format!(
+                    "conflicting send settings for return {return_id}; specify one level and tap per destination"
+                ));
+            }
+            // An omitted tap preserves the current setting, including an
+            // explicit tap in a previous equivalent entry.
+            *earlier_tap = earlier_tap.or(pre);
             if let Some(send) = project.track_mut(track_id).and_then(|t| {
                 t.send_automation
                     .iter_mut()
@@ -1867,7 +1888,7 @@ fn action_set_track_mix(
                     disable_automation,
                 )?;
             }
-            if !project.set_send_level_and_tap(track_id, return_id, level as f32, pre) {
+            if !project.set_send_level_and_tap(track_id, return_id, level, pre) {
                 return Err(format!(
                     "could not set send from track {track_id} to return {return_id}"
                 ));

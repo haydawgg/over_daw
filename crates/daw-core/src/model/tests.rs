@@ -3480,6 +3480,96 @@ fn looped_trim_allocates_globally_unique_ids() {
 }
 
 #[test]
+fn partial_audio_take_matches_slicing_the_selected_pass() {
+    // A partial selection must play the same phrase as auditioning that take
+    // whole: neither pitch nor a warp pin on the discarded file can move it.
+    for (pitch, warped, same_file) in [
+        (0, false, false),
+        (12, false, false),
+        (-12, false, true),
+        (0, true, false),
+        (0, true, true),
+    ] {
+        let mut project = Project::demo_4bar();
+        project.transport.bpm = 120.0;
+        let track = project.tracks[0].id;
+        let id = project
+            .add_audio_clip(track, "Tines", "first.wav", 0, 3840)
+            .unwrap();
+        let clip = project.audio_clip_mut(track, id).unwrap();
+        clip.source_window_secs = Some(2.0);
+        clip.pitch_semitones = pitch;
+        clip.stretch_mode = StretchMode::Repitch;
+        if warped {
+            clip.warp_markers = vec![WarpMarker {
+                offset_ticks: 1920,
+                source_secs: 1.5,
+            }];
+        }
+        clip.takes = [
+            "first.wav",
+            if same_file { "first.wav" } else { "second.wav" },
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, file)| AudioTake {
+            name: format!("Pass {i}"),
+            file_path: (*file).into(),
+            offset_secs: i as f64 * 8.0,
+            recording_gaps: vec![],
+            recording_errors: 0,
+        })
+        .collect();
+        let (lo, hi) = (1920, 2880);
+        let mut reference = project.clone();
+        assert!(reference.set_audio_clip_take(track, id, 1));
+        let rhs = reference.split_audio_clip(track, id, lo).unwrap()[1];
+        reference.split_audio_clip(track, rhs, hi).unwrap();
+        assert!(project.comp_audio_take_range(track, id, 1, lo, hi));
+        let comp = project
+            .track(track)
+            .unwrap()
+            .audio_clips
+            .iter()
+            .find(|c| c.start_tick == lo)
+            .unwrap();
+        if warped && !same_file {
+            // The original pass is still on its own source cursor when muted,
+            // and the unselected alternate on the right hasn't inherited A's pin.
+            assert_eq!(comp.takes[0].offset_secs, 1.5);
+            let right = project
+                .track(track)
+                .unwrap()
+                .audio_clips
+                .iter()
+                .find(|c| c.start_tick == hi)
+                .unwrap();
+            assert_eq!(right.takes[1].offset_secs, 8.0 + 1.5);
+        }
+        let expected = reference.audio_clip(track, rhs).unwrap();
+        assert_eq!(
+            (comp.active_take, &comp.file_path),
+            (expected.active_take, &expected.file_path)
+        );
+        assert_eq!(
+            (
+                comp.offset_secs,
+                comp.source_window_secs,
+                comp.follow_tempo,
+                &comp.warp_markers
+            ),
+            (
+                expected.offset_secs,
+                expected.source_window_secs,
+                expected.follow_tempo,
+                &expected.warp_markers
+            ),
+            "pitch={pitch} warped={warped} same_file={same_file}"
+        );
+    }
+}
+
+#[test]
 fn comping_a_looped_take_keeps_warp_pins_aligned() {
     // Audit #21: the manual field copy did not shift pins with a
     // same-file take's offset.
@@ -8315,6 +8405,89 @@ fn copying_midi_context_does_not_invent_unknown_resume_or_replay_pending_only_pr
     };
     assert_eq!(at(3840), [(C(0), 1)]);
     assert_eq!(at(4800), [(C(0), 0), (P, 8)]);
+}
+
+#[test]
+fn strum_preserves_key_pressure_inside_rolled_notes_without_moving_shared_lanes() {
+    use MidiControlKind::{ControlChange, PolyPressure};
+    for spread in [-120, 120] {
+        let mut p = Project::demo_4bar();
+        let t = p.tracks[0].id;
+        let c = p.add_clip(t, "Rolled reeds", 0, 1_200).unwrap();
+        let ids: Vec<_> = [52, 60, 67]
+            .map(|k| p.add_note(t, c, k, 84, 100, 600).unwrap())
+            .to_vec();
+        let moving_key = if spread > 0 { 67 } else { 52 };
+        let hold_key = if spread > 0 { 52 } else { 67 };
+        let mut point = |k, tick, ch| {
+            p.add_control_point_with_channel(t, c, k, tick, 63, ch)
+                .unwrap()
+        };
+        let attack = point(PolyPressure(moving_key), 130, Some(0)); // Track follows channel 0.
+        let release = point(PolyPressure(moving_key), 699, None);
+        let unmoved = point(PolyPressure(hold_key), 135, None);
+        let other_channel = point(PolyPressure(moving_key), 140, Some(3));
+        let cc = point(ControlChange(64), 145, None);
+        let ambiguous = point(PolyPressure(60), 150, None);
+        let outside = point(PolyPressure(moving_key), 702, None);
+        p.add_note(t, c, 60, 80, 140, 25).unwrap(); // Another live owner: do not drag its pressure.
+        assert_eq!(p.strum_notes(t, c, &ids, spread), 2);
+        let cl = p.clip(t, c).unwrap();
+        let tick = |id| cl.control_events.iter().find(|e| e.id == id).unwrap().tick;
+        assert_eq!([tick(attack), tick(release)], [358, 699]); // 30/600 of the 360 ticks, same release.
+        assert_eq!(
+            [
+                tick(unmoved),
+                tick(other_channel),
+                tick(cc),
+                tick(ambiguous),
+                tick(outside)
+            ],
+            [135, 140, 145, 150, 702]
+        );
+        assert!(
+            cl.notes
+                .iter()
+                .filter(|n| ids.contains(&n.id))
+                .all(|n| n.end_tick() == 700)
+        );
+        assert!(
+            cl.control_events
+                .windows(2)
+                .all(|w| w[0].dispatch_key() <= w[1].dispatch_key())
+        );
+    }
+}
+
+#[test]
+fn strum_preserves_final_repeat_attacks_and_expression_and_leaves_hidden_notes_alone() {
+    use MidiControlKind::PolyPressure;
+    let mut p = Project::demo_4bar();
+    let t = p.tracks[0].id;
+    let c = p.add_clip(t, "Cut repeat", 0, 1240).unwrap();
+    {
+        let cl = p.clip_mut(t, c).unwrap();
+        cl.looped = true;
+        cl.loop_length_ticks = Some(1000);
+    }
+    let keys = [52, 59, 65, 72];
+    let ids = keys.map(|k| p.add_note(t, c, k, 90, 100, 450).unwrap());
+    let before = p
+        .add_control_point(t, c, PolyPressure(65), 125, 110)
+        .unwrap();
+    let after = p
+        .add_control_point(t, c, PolyPressure(65), 250, 39)
+        .unwrap();
+    let hidden_chord = [65, 69].map(|k| p.add_note(t, c, k, 90, 1030, 230).unwrap());
+    assert_eq!(p.strum_notes(t, c, &[], 55), 2); // 4th would miss the audible partial repeat (start 265 > 240).
+    let cl = p.clip(t, c).unwrap();
+    let start = |id| cl.notes.iter().find(|e| e.id == id).unwrap().start_tick;
+    assert_eq!(ids.map(start), [100, 155, 210, 100]);
+    assert_eq!(hidden_chord.map(start), [1030, 1030]);
+    let tick = |id| cl.control_events.iter().find(|e| e.id == id).unwrap().tick;
+    assert_eq!([tick(before), tick(after)], [215, 250]); // After 240 was and stays exclusive to full cycles.
+    // The arithmetic on very wide spreads must not wrap even before comparison with the gate.
+    assert_eq!(p.strum_notes(t, c, &[], i64::MIN), 0);
 }
 
 #[test]

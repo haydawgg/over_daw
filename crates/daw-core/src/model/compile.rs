@@ -101,10 +101,13 @@ impl Project {
         let automation = self
             .tracks
             .iter()
-            .filter(|track| !track.is_frozen())
             .filter_map(|track| {
+                // Freeze prints inserts, fader and pan into the dry stereo file.
+                // Sends are downstream of that print: their envelopes still
+                // control how much of it reaches each live return.
+                let printed = track.is_frozen();
                 let lane = |lane: &AutomationLane| {
-                    if lane.is_active() {
+                    if !printed && lane.is_active() {
                         lane.points.clone()
                     } else {
                         Vec::new()
@@ -123,7 +126,7 @@ impl Project {
                 let params: Vec<ParamAutomation> = track
                     .param_automation
                     .iter()
-                    .filter(|p| p.lane.is_active())
+                    .filter(|p| !printed && p.lane.is_active())
                     .map(|p| ParamAutomation {
                         slot: p.slot,
                         param_id: p.param_id,

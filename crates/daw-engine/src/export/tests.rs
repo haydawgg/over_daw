@@ -2851,3 +2851,96 @@ fn migrated_master_delay_switch_still_echoes() {
         tail(&wet)
     );
 }
+
+#[test]
+fn auto_sampler_trims_only_zero_padding_after_the_requested_floor() {
+    const SR: u32 = 8000;
+    let mut p = Project::demo_4bar();
+    p.tracks.truncate(1);
+    let track = p.tracks[0].id;
+    p.tracks[0].clips.clear();
+    let clip = p.add_clip(track, "Late stereo tap", 0, 960).unwrap();
+    p.add_note(track, clip, 48, 110, 900, 50).unwrap();
+    // The second tap is on the right only and follows a genuinely silent
+    // span. MIDI 48 transposes the custom sample an octave below root 60.
+    let mut right = vec![0.; 2000];
+    right[100..200].fill(0.2);
+    right[1450..1500].fill(0.1);
+    let state = daw_plugins::preset_state(daw_plugins::SAMPLER_ID, &[(5, 1.)]).unwrap();
+    let pcm = daw_plugins::sampler::pack_full_state(&state, 4000, &vec![0.; 2000], &right);
+    p.tracks[0].clap_instrument = Some(daw_core::ClapPluginConfig {
+        bundle_path: crate::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
+        plugin_id: daw_plugins::SAMPLER_ID.to_owned(),
+        state_blob: pcm.into(),
+        ..Default::default()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let render = |name: &str, tail_secs, auto_plugin_tail, normalize: bool, dither: bool| {
+        let path = dir.path().join(format!("{normalize}_{dither}_{name}"));
+        let config = ExportConfig {
+            sample_rate: SR,
+            tail_secs,
+            auto_plugin_tail,
+            dither,
+            format: if dither {
+                WavFormat::Pcm16
+            } else {
+                WavFormat::Float32
+            },
+            normalize_peak_ceiling_db: normalize.then_some(-1.),
+            ..Default::default()
+        };
+        let sum = export_project_to_wav(&p, &path, config).unwrap();
+        let mut r = hound::WavReader::open(&path).unwrap();
+        assert_eq!(sum.frames_written, u64::from(r.duration()));
+        let pcm: Vec<u32> = if dither {
+            r.samples::<i16>()
+                .map(|s| u32::from(s.unwrap() as u16))
+                .collect()
+        } else {
+            r.samples::<f32>().map(|s| s.unwrap().to_bits()).collect()
+        };
+        pcm
+    };
+    for (normalize, dither) in [(false, false), (true, false), (false, true)] {
+        let automatic = render("auto.wav", 0., true, normalize, dither);
+        let reference = render("manual.wav", 2., false, normalize, dither);
+        assert!(automatic.len() < reference.len());
+        assert_eq!(
+            automatic,
+            reference[..automatic.len()],
+            "late tap and its silent lead-in survive, including deterministic dither"
+        );
+        if !dither {
+            assert!(
+                reference[automatic.len()..]
+                    .iter()
+                    .all(|b| f32::from_bits(*b) == 0.)
+            );
+            let song = p.tempo_map().tick_to_sample(960, SR) as usize;
+            assert!(
+                automatic[song.saturating_add(3000) * 2..]
+                    .iter()
+                    .any(|b| f32::from_bits(*b).abs() > 0.01)
+            );
+        }
+        // A long requested tail remains intentional, even after the voice ends.
+        let requested = render("floor.wav", 2., true, normalize, dither);
+        assert_eq!(requested, reference);
+    }
+}
+
+#[test]
+fn silence_suffix_flushes_an_arbitrarily_late_event_on_either_channel() {
+    let mut s = SilentSuffix::default();
+    assert_eq!(s.split(&[0.; 8], 0, 2), (0, &[0.; 4][..]));
+    assert_eq!(s.split(&[0.; 8], 2, 2), (0, &[][..]));
+    // Even one exact subnormal right-channel sample is not digital silence.
+    let event = [0., f32::from_bits(1), 0., 0.];
+    assert_eq!(s.split(&event, 2, 2), (6, &event[..2]));
+    assert_eq!(s.pending_frames, 1);
+    let signed = [-0.0, 0.0];
+    let (flush, kept) = s.split(&signed, 9, 2);
+    assert_eq!(flush, 1);
+    assert_eq!(kept[0].to_bits(), (-0.0_f32).to_bits());
+}

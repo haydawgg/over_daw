@@ -1010,6 +1010,39 @@ impl Project {
         self.tempo_points.extend(tempo_copies);
         normalize_tempo_points(&mut self.tempo_points);
         crate::normalize_signature_points(&mut self.signature_points);
+
+        // Equal meter values can still have different downbeats. Preserve
+        // the first source downbeat in the copy and in the resumed material,
+        // including a partial source bar at either join. An ordinary full
+        // bar copy already lines up and needs no synthetic conductor events.
+        for (src, dst, span) in [
+            (start_tick, dest_tick, len),
+            (
+                dest_tick,
+                dest_tick.saturating_add(len),
+                u64::MAX - dest_tick,
+            ),
+        ] {
+            let downbeat = if meter.floor(src, GridDivision::Bar) == src {
+                src
+            } else {
+                meter.bar_tick(meter.bar_index(src).saturating_add(1))
+            };
+            let delta = downbeat.saturating_sub(src);
+            if delta >= span {
+                continue;
+            }
+            let Some(tick) = dst.checked_add(delta) else {
+                continue;
+            };
+            if self.signature_map().floor(tick, GridDivision::Bar) != tick {
+                self.signature_points.push(crate::SignaturePoint {
+                    tick,
+                    signature: meter.at(downbeat),
+                });
+                crate::normalize_signature_points(&mut self.signature_points);
+            }
+        }
         true
     }
 }

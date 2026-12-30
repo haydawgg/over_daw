@@ -285,6 +285,63 @@ mod tests {
     }
 
     #[test]
+    fn copying_a_pickup_preserves_the_next_sections_downbeat() {
+        let mut p = Project::default();
+        let sig = p.transport.time_signature;
+        p.signature_points.push(crate::SignaturePoint {
+            tick: 480,
+            signature: sig,
+        });
+        let pickup = p.add_section(0, "Pickup");
+        p.add_section(480, "Rain");
+        let chorus = p.add_section(8160, "Chorus");
+        let copy = p.copy_section_to(pickup, 8160).unwrap();
+        let after = p.signature_map();
+        assert_eq!(p.section(copy).unwrap().start_tick, 8160);
+        assert_eq!(p.section(chorus).unwrap().start_tick, 8640);
+        assert_eq!(after.bar_tick(4), 8640); // now bar 5, not half a beat after bar 4
+        assert_eq!(after.bar_tick(5), 12480);
+        // A duplicate of the pickup at the start must also preserve two short bars.
+        let mut short = Project::default();
+        short.signature_points.push(crate::SignaturePoint {
+            tick: 480,
+            signature: sig,
+        });
+        let pickup = short.add_section(0, "Pickup");
+        short.add_section(480, "Rain");
+        assert!(short.duplicate_section(pickup));
+        assert_eq!(short.signature_map().bar_tick(1), 480);
+        assert_eq!(short.signature_map().bar_tick(2), 960);
+    }
+
+    #[test]
+    fn copying_between_offbeat_markers_keeps_both_next_downbeats() {
+        let mut p = Project::default();
+        // The source crosses tick 3840, while music resuming at 9000 used
+        // to hit its next bar at 11520. Neither splice is on a downbeat.
+        let a = p.add_section(1000, "A");
+        p.add_section(5000, "B");
+        p.add_section(9000, "C");
+        p.copy_section_to(a, 9000).unwrap();
+        let grid = p.signature_map();
+        let copied_downbeat = 9000 + (3840 - 1000);
+        let resumed_downbeat = 11520 + (5000 - 1000);
+        for tick in [copied_downbeat, resumed_downbeat] {
+            assert_eq!(grid.floor(tick, GridDivision::Bar), tick);
+        }
+    }
+
+    #[test]
+    fn copying_a_regular_section_keeps_the_regular_grid_and_no_meter_points() {
+        let mut p = Project::default();
+        let a = p.add_section(0, "A");
+        p.add_section(3840, "B");
+        assert!(p.duplicate_section(a));
+        assert!(p.signature_points.is_empty());
+        assert_eq!(p.signature_map().bar_tick(3), 11520);
+    }
+
+    #[test]
     fn copying_to_another_boundary_preserves_the_original_and_returns_a_new_marker() {
         let (mut project, bar) = song();
         let intro = project.sections()[0].marker_id;
