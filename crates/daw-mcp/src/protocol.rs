@@ -485,13 +485,13 @@ pub fn tool_definitions() -> Vec<Value> {
                     "pad": { "description": "Pad index 0..15, MIDI note 36..51, or drum lane alias (\"kick\", \"snare\", \"closed_hat\", etc.)." },
                     "sample_path": { "type": "string", "description": "Path to a wav/flac/mp3/ogg one-shot sample." },
                     "name": { "type": "string" },
-                    "gain_db": { "type": "number", "minimum": -60.0, "maximum": 24.0 },
+                    "gain_db": { "type": "number", "minimum": daw_plugins::DrumPadMeta::MIN_GAIN_DB, "maximum": daw_plugins::DrumPadMeta::MAX_GAIN_DB },
                     "pan": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
                     "pitch_semitones": { "type": "number", "minimum": -24.0, "maximum": 24.0 },
                     "tune_to": { "type": "string", "description": "Tune a pitched sample (808, tuned kick, bass hit) to the song: measure the selected pad source range (including inherited trim bounds) and set pitch_semitones. A pitch class like \"F\" takes the nearest shift; \"F1\" is exact. Requires sample_path; not with pitch_semitones." },
                     "start_frac": { "type": "number", "minimum": 0.0, "maximum": 0.99 },
                     "end_frac": { "type": "number", "minimum": 0.01, "maximum": 1.0 },
-                    "decay_secs": { "type": "number", "minimum": 0.01, "maximum": 30.0 },
+                    "decay_secs": { "type": "number", "minimum": 0.0, "maximum": daw_plugins::DrumPadMeta::MAX_DECAY_SECS, "description":"0 disables the decay envelope; positive values decay the sample." },
                     "one_shot": { "type": "boolean" },
                     "reverse": { "type": "boolean" },
                     "muted": { "type": "boolean" },
@@ -901,7 +901,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
     };
     add(
         "sound_design",
-        "Create a new project-local WAV and JSON recipe from 1–8 search results or an isolated native track/bus range. Start, then poll status with job_id. Returns exact sample paths accepted by the sampler and Drum Rack. No clip, source, plugin or song is replaced.",
+        "Create a new project-local WAV and JSON recipe from 1–8 search results or an isolated native track/bus range. Like an isolated stem export, selecting a track ignores its mute and unrelated solos; muted contributors to a bus stay excluded. Start, then poll status with job_id. Returns exact sample paths accepted by the sampler and Drum Rack. No clip, source, plugin or song is replaced.",
         &["action"],
         crate::tools::sound_design_schema(),
     );

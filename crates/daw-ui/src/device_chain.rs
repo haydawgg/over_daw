@@ -3118,12 +3118,24 @@ impl DawApp {
                         discrete |= resp.drag_stopped();
                     });
                 };
-                row(ui, "Gain", &mut meta.gain_db, -24.0..=6.0, " dB");
+                row(
+                    ui,
+                    "Gain",
+                    &mut meta.gain_db,
+                    DrumPadMeta::MIN_GAIN_DB..=DrumPadMeta::MAX_GAIN_DB,
+                    " dB",
+                );
                 row(ui, "Pan", &mut meta.pan, -1.0..=1.0, "");
                 row(ui, "Pitch", &mut meta.pitch_semitones, -24.0..=24.0, " st");
                 row(ui, "Start", &mut meta.start_frac, 0.0..=1.0, "");
                 row(ui, "End", &mut meta.end_frac, 0.0..=1.0, "");
-                row(ui, "Decay", &mut meta.decay_secs, 0.0..=10.0, " s");
+                row(
+                    ui,
+                    "Decay",
+                    &mut meta.decay_secs,
+                    0.0..=DrumPadMeta::MAX_DECAY_SECS,
+                    " s",
+                );
                 discrete |= ui.checkbox(&mut meta.one_shot, "One-Shot").changed();
                 discrete |= ui.checkbox(&mut meta.reverse, "Reverse").changed();
                 let mut choke = i32::from(meta.choke_group);

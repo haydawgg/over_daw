@@ -156,6 +156,47 @@ fn drum_pad_tunes_a_pitched_sample_to_the_key() {
 }
 
 #[test]
+fn drum_pad_gain_and_decay_accept_audible_bounds_and_reject_edits_atomically() {
+    let mut h = TestHost::default();
+    call_tool(
+        &mut h,
+        "create_track",
+        &json!({"name":"Rack","plugin":"drum-rack"}),
+    )
+    .unwrap();
+    let dir = sample_dir();
+    let sample = dir.path().join("808 G1.wav");
+    for (gain, decay) in [(-24.0, 0.0), (6.0, 10.0), (-6.0, 1.5)] {
+        let r = call_tool(
+            &mut h,
+            "load_drum_rack_pad",
+            &json!({"track":"Rack","pad":0,"sample_path":sample,"gain_db":gain,"decay_secs":decay}),
+        )
+        .unwrap();
+        assert_eq!(r["gain_db"], gain);
+        assert_eq!(r["decay_secs"], decay);
+    }
+    let before = h.project.clone();
+    for (field, value) in [
+        ("gain_db", -60.0),
+        ("gain_db", 24.0),
+        ("decay_secs", 30.0),
+        ("decay_secs", -0.1),
+    ] {
+        let bad = json!({"track":"Rack","pad":0, (field):value});
+        let err = call_tool(&mut h, "load_drum_rack_pad", &bad).unwrap_err();
+        assert!(err.contains(field), "{err}");
+        let batched = json!({"dry_run":true,"actions":[
+            {"tool":"load_drum_rack_pad","args":{"track":"Rack","pad":0,"gain_db":3}},
+            {"tool":"load_drum_rack_pad","args":bad}
+        ]});
+        let err = call_tool(&mut h, "batch", &batched).unwrap_err();
+        assert!(err.contains(field), "{err}");
+        assert_eq!(h.project, before);
+    }
+}
+
+#[test]
 fn previews_report_which_beat_warnings_they_add_and_fix() {
     let mut h = TestHost::default();
     h.project.tracks.clear();
