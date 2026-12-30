@@ -355,7 +355,7 @@ impl DawApp {
                                             }
                                         },
                                     );
-                                    let has_sidechain = cfg.plugin_id == "org.overdaw.compressor"
+                                    let has_sidechain = matches!(cfg.plugin_id.as_str(),daw_plugins::COMPRESSOR_ID|daw_plugins::DYNAMIC_EQ_ID|daw_plugins::LOOKAHEAD_EQ_ID)
                                         || self.clap.discovered.iter().any(|plugin| {
                                             plugin.id == cfg.plugin_id
                                                 && plugin.has_sidechain

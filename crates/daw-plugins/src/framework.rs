@@ -214,6 +214,8 @@ pub trait Kernel: Send + Sized + 'static {
     const LEGACY_PARAM_COUNT: Option<usize> = None;
     /// Current host tempo, at the same sample boundary as the event.
     fn set_tempo(&mut self, _bpm: f64) {}
+    /// Current base controls at the exact note boundary, including preceding parameter events.
+    fn before_attack(&mut self, _params: &[f32]) {}
     fn note_on(&mut self, _key: u8, _velocity: f32) {}
     fn note_off(&mut self, _key: u8) {}
     /// ID-aware note entry used by the CLAP event loop. `note_id` is `None`
@@ -1146,6 +1148,7 @@ fn handle_event<K: Kernel>(
                         Match::All => None,
                     };
                     if note.velocity() > 0.0 {
+                        kernel.before_attack(params);
                         dispatch_note_on(
                             kernel,
                             *damper,
@@ -1203,6 +1206,7 @@ fn handle_event<K: Kernel>(
                 let [status, data1, data2] = midi.data();
                 match status & 0xF0 {
                     0x90 if data2 > 0 => {
+                        kernel.before_attack(params);
                         let key = data1 & 0x7F;
                         dispatch_note_on(
                             kernel,
