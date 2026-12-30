@@ -86,3 +86,47 @@ fn midi_trailing_rest_must_fit_the_smf_delta_before_replacing_a_file() {
     ));
     assert_eq!(std::fs::read(path).unwrap(), b"prior export");
 }
+
+#[test]
+fn file_import_preserves_a_cross_meter_phrase_and_its_trailing_breath() {
+    // A 5/8 ostinato against a 7/8 backing. The phrase's first note is a
+    // downbeat; Ctrl+D should put the next one at the file's explicit end,
+    // not at the next barline. The final note leaves a 390-tick breath.
+    let mut song = blank();
+    song.transport.time_signature = daw_core::TimeSignature {
+        numerator: 7,
+        denominator: 8,
+    };
+    let stamps = song.add_track("Cinder stamps").unwrap();
+    let short = song
+        .add_clip(stamps, "Five against seven", 0, 2400)
+        .unwrap();
+    song.add_note(stamps, short, 64, 92, 0, 175).unwrap();
+    song.add_note(stamps, short, 62, 73, 1850, 160).unwrap();
+    let bed = song.add_track("Typewheel").unwrap();
+    let full = song.add_clip(bed, "Seven", 0, 3360).unwrap();
+    song.add_note(bed, full, 37, 80, 10, 810).unwrap();
+
+    let bytes = export_project_to_midi_bytes(&song).unwrap();
+    let parts = daw_core::midi::clip_sources(&bytes).unwrap().parts;
+    assert_eq!(
+        parts[0].1.length_ticks, 2400,
+        "Co-Producer clip import oracle"
+    );
+    assert_eq!(parts[1].1.length_ticks, 3360);
+    let mut received = blank();
+    let ids = received.import_midi(import_midi_bytes(&bytes).unwrap());
+    let phrase = &received.track(ids[0]).unwrap().clips[0];
+    assert_eq!(
+        phrase.length_ticks, 2400,
+        "File → Import MIDI must keep EOT"
+    );
+    assert_eq!(phrase.notes.len(), 2);
+    assert_eq!(phrase.length_ticks - phrase.notes[1].end_tick(), 390);
+    assert_eq!(received.track(ids[1]).unwrap().clips[0].length_ticks, 3360);
+
+    let second =
+        daw_core::midi::clip_sources(&export_project_to_midi_bytes(&received).unwrap()).unwrap();
+    assert_eq!(second.parts[0].1.length_ticks, 2400);
+    assert_eq!(second.parts[1].1.length_ticks, 3360);
+}

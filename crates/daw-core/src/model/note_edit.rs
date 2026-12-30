@@ -474,6 +474,39 @@ impl Project {
         true
     }
 
+    /// Apply explicit position, pitch, velocity, and duration edits as one performance.
+    /// IDs identify notes on this clip; the original recorded channels stay unchanged.
+    pub fn update_notes(&mut self, track_id: u64, clip_id: u64, edits: &[MidiNote]) -> usize {
+        let Some(channel) = self.track(track_id).map(|track| track.midi_output_channel) else {
+            return 0;
+        };
+        let Some(clip) = self.clip_mut(track_id, clip_id) else {
+            return 0;
+        };
+        let by_id: std::collections::HashMap<_, _> = edits.iter().map(|n| (n.id, n)).collect();
+        let changed: Vec<_> = clip
+            .notes
+            .iter()
+            .enumerate()
+            .filter_map(|(i, old)| {
+                let n = by_id.get(&old.id)?;
+                let next = MidiNote {
+                    start_tick: n.start_tick,
+                    pitch: n.pitch.min(127),
+                    duration_ticks: n.duration_ticks.max(1),
+                    velocity: n.velocity.clamp(1, 127),
+                    ..*old
+                };
+                (next != *old).then_some((i, next))
+            })
+            .collect();
+        control_time::edit_note_pressure(clip, &changed, channel);
+        for &(index, note) in &changed {
+            clip.notes[index] = note;
+        }
+        changed.len()
+    }
+
     /// Snap a note only when every currently audible occurrence will keep its duration.
     /// Explicit move/resize commands remain free to edit beyond the arranged range.
     pub fn quantize_note_to(

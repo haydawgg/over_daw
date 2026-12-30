@@ -2707,3 +2707,35 @@ fn a_hit_on_the_first_beat_shows_whole_with_its_velocity_handle() {
         "{handle:?} at {at:?}"
     );
 }
+
+#[test]
+fn piano_roll_quantize_retimes_aftertouch_on_two_distinct_repeated_keys() {
+    let mut e = Editor::new();
+    e.view.snap = GridDivision::Beat;
+    let (t, c) = (e.track, e.clip);
+    for (at, duration) in [(750, 700), (1510, 280)] {
+        let id = e.project.add_note(t, c, 70, 89, at, duration).unwrap();
+        e.view.selected_notes.push(id);
+    }
+    e.project
+        .add_control_point(t, c, MidiControlKind::PolyPressure(70), 1570, 116)
+        .unwrap();
+    let mut out = PianoRollOutput::default();
+    e.view.apply_note_action(
+        &e.ctx,
+        &mut e.project,
+        t,
+        c,
+        NoteAction::Quantize,
+        0,
+        960,
+        &mut out,
+    );
+    assert!(out.sequence_dirty && out.discrete_edited);
+    let clip = e.project.clip(t, c).unwrap();
+    assert_eq!(
+        clip.notes.iter().map(|n| n.start_tick).collect::<Vec<_>>(),
+        [960, 1920]
+    );
+    assert_eq!(clip.control_events[0].tick, 1980);
+}

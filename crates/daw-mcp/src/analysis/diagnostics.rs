@@ -213,15 +213,22 @@ pub(super) fn inspect(
                     continue;
                 }
                 shared += 1;
-                similarity += x
-                    .narrow
-                    .iter()
-                    .zip(y.narrow)
-                    .map(|(a, b)| a.min(b))
-                    .sum::<f32>();
-                let k = x.dominant();
+                // Measure the strongest common band while computing similarity,
+                // not the dominant band of whichever source has the higher ID.
+                let mut k = 0;
+                let mut common_share = 0.;
+                let mut window_similarity = 0.;
+                for (band_index, (a, b)) in x.narrow.iter().zip(y.narrow).enumerate() {
+                    let overlap = a.min(b);
+                    window_similarity += overlap;
+                    if overlap > common_share {
+                        k = band_index;
+                        common_share = overlap;
+                    }
+                }
+                similarity += window_similarity;
                 let delta = (x.db() - y.db()).abs();
-                if x.narrow[k].min(y.narrow[k]) < 0.32
+                if common_share < 0.32
                     || delta > 9.
                     || x.crest().max(y.crest()) > 12.
                     || (x.activity & y.activity).count_ones() < 2
@@ -358,6 +365,44 @@ mod tests {
             .collect::<Vec<_>>();
         measure_spectrum(48000, &l, &r, Some(4096), true).1
     }
+    #[test]
+    fn shared_low_mid_evidence_does_not_depend_on_track_ids() {
+        let mut p = Project::demo_4bar();
+        let first = p.tracks[0].id;
+        let second = p.add_track("Alternate").unwrap();
+        let low = windows(290., |_| true, false);
+        let mix: Vec<_> = (0..48000)
+            .map(|i| {
+                let phase = std::f32::consts::TAU * i as f32 / 48000.;
+                0.24 * (290. * phase).sin() + 0.30 * (880. * phase).sin()
+            })
+            .collect();
+        let dual = measure_spectrum(48000, &mix, &mix, Some(4096), true).1;
+        let result = |left, right| {
+            let map = HashMap::from([(first, left), (second, right)]);
+            inspect(&p, (0, 3840), 48000, &map)["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["type"] == "low_mid_congestion")
+                .map(|f| (f["frequency_hz"].clone(), f["range_ticks"].clone()))
+        };
+        let forward = result(low.clone(), dual.clone());
+        let backward = result(dual, low);
+        assert_eq!(
+            forward, backward,
+            "exchanging track IDs changed the measured evidence"
+        );
+        assert_eq!(forward.unwrap().0, json!([250, 320]));
+        assert!(
+            result(
+                windows(290., |_| true, false),
+                windows(880., |_| true, false)
+            )
+            .is_none()
+        );
+    }
+
     #[test]
     fn controlled_cues() {
         let mut p = Project::demo_4bar();

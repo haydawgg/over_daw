@@ -3272,8 +3272,8 @@ fn action_edit_midi_notes(
         );
     }
 
-    let (matched_ids, is_looped, loop_len) = {
-        let ids: Vec<u64> = clip
+    let (mut matched, is_looped, loop_len) = {
+        let notes: Vec<_> = clip
             .notes
             .iter()
             .filter(|n| note_ids.is_empty() || note_ids.binary_search(&n.id).is_ok())
@@ -3285,17 +3285,18 @@ fn action_edit_midi_notes(
                 (None, Some(to)) => n.start_tick < to,
                 (None, None) => true,
             })
-            .map(|n| n.id)
+            .copied()
             .collect();
         (
-            ids,
+            notes,
             clip.looped,
             clip.loop_cycle_ticks().min(clip.length_ticks.max(1)),
         )
     };
 
     if args.get("delete").and_then(Value::as_bool).unwrap_or(false) {
-        let deleted = project.delete_notes(track_id, clip_id, &matched_ids);
+        let ids: Vec<_> = matched.iter().map(|n| n.id).collect();
+        let deleted = project.delete_notes(track_id, clip_id, &ids);
         *focus = Some((track_id, Some(clip_id)));
         let total = project.clip(track_id, clip_id).map_or(0, |c| c.notes.len());
         return Ok(json!({
@@ -3346,17 +3347,11 @@ fn action_edit_midi_notes(
         );
     }
 
-    let mut updated = 0_usize;
-    for nid in &matched_ids {
-        let current = project
-            .clip(track_id, clip_id)
-            .and_then(|c| c.notes.iter().find(|n| n.id == *nid))
-            .map(|n| (n.start_tick, n.pitch));
-        let Some((cur_start, cur_pitch)) = current else {
-            continue;
-        };
-        let target_pitch = new_pitch.unwrap_or(cur_pitch);
-        let base_start = new_start.unwrap_or(cur_start);
+    // Validate and compute every destination from the same original performance.
+    // Applying each note separately briefly overlays adjacent gates and can strand
+    // pressure accents (or attach them to a neighbor) in a group nudge.
+    for note in &mut matched {
+        let base_start = new_start.unwrap_or(note.start_tick);
         let target_start = match start_delta_ticks {
             Some(delta) if delta >= 0 => base_start.saturating_add(delta as u64),
             Some(delta) => base_start.saturating_sub(delta.unsigned_abs()),
@@ -3367,22 +3362,18 @@ fn action_edit_midi_notes(
                 "updated note start ({target_start}) exceeds looped clip length ({loop_len} ticks)"
             ));
         }
-        let mut changed = false;
-        changed |= project.move_note(track_id, clip_id, *nid, target_start, target_pitch);
-        if let Some(vel) = new_velocity {
-            changed |= project.set_note_velocity(track_id, clip_id, *nid, vel);
-        }
+        note.start_tick = target_start;
+        note.pitch = new_pitch.unwrap_or(note.pitch);
+        note.velocity = new_velocity.unwrap_or(note.velocity);
         if let Some(dur) = new_duration
             .map(|value| parse_duration(value, &meter, target_start))
             .transpose()?
             .or(duration_ticks)
         {
-            changed |= project.resize_note(track_id, clip_id, *nid, dur);
-        }
-        if changed {
-            updated += 1;
+            note.duration_ticks = dur;
         }
     }
+    let updated = project.update_notes(track_id, clip_id, &matched);
     if updated > 0
         && let Some(clip) = project.clip_mut(track_id, clip_id)
     {
@@ -3392,7 +3383,7 @@ fn action_edit_midi_notes(
     Ok(json!({
         "track_id": track_id,
         "clip_id": clip_id,
-        "matched_count": matched_ids.len(),
+        "matched_count": matched.len(),
         "updated_count": updated,
     }))
 }
@@ -3459,7 +3450,7 @@ fn action_quantize_notes(
     let note_ids = note_selection(track, clip_id, args)?;
 
     let meter = project.signature_map();
-    let (clip_start, notes_snapshot) = {
+    let (clip_start, mut notes_snapshot) = {
         let clip = project
             .clip(track_id, clip_id)
             .ok_or_else(|| format!("clip {clip_id} not found on track {track_id}"))?;
@@ -3472,8 +3463,7 @@ fn action_quantize_notes(
         (clip.start_tick, snap)
     };
 
-    let mut moved = 0_usize;
-    for (nid, old_start) in &notes_snapshot {
+    for (_, old_start) in &mut notes_snapshot {
         let abs_tick = clip_start.saturating_add(*old_start);
         let snapped_abs = match grid {
             Grid::Fixed(step, _) => snap_tick_with_swing(abs_tick, step, effective_swing),
@@ -3500,10 +3490,9 @@ fn action_quantize_notes(
         let blended = ((*old_start as f64) + ((target_local as f64 - *old_start as f64) * strength))
             .round()
             .max(0.0) as u64;
-        if project.quantize_note_to(track_id, clip_id, *nid, blended) {
-            moved += 1;
-        }
+        *old_start = blended;
     }
+    let moved = project.quantize_notes_to(track_id, clip_id, &notes_snapshot);
     if let Some(clip) = project.clip_mut(track_id, clip_id) {
         clip.notes.sort_by_key(|n| (n.start_tick, n.pitch));
     }

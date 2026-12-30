@@ -81,8 +81,20 @@ fn outside(mut project: Project, [start, end]: [u64; 2]) -> Project {
                 && c.start_tick.saturating_add(c.length_ticks) > start
             {
                 let base = c.start_tick;
-                c.notes
-                    .retain(|n| !inside(base.saturating_add(n.start_tick), n.duration_ticks));
+                c.notes.retain_mut(|n| {
+                    let at = base.saturating_add(n.start_tick);
+                    if inside(at, n.duration_ticks) {
+                        return false;
+                    }
+                    // An unchanged attack before the selection remains protected,
+                    // but its release may move within the selection. Keep the
+                    // prefix of the gate; compare_audio still verifies the actual
+                    // protected samples, including tails and downstream effects.
+                    if at < start && (start..=end).contains(&at.saturating_add(n.duration_ticks)) {
+                        n.duration_ticks = start - at;
+                    }
+                    true
+                });
                 c.control_events
                     .retain(|e| !inside(base.saturating_add(e.tick), 1));
             }
@@ -903,6 +915,41 @@ mod tests {
         assert_eq!(
             projects[2].clip(track, clip).unwrap().notes[1].start_tick,
             1120
+        );
+    }
+
+    #[test]
+    fn protected_note_attack_allows_only_its_in_range_release_to_move() {
+        let mut p = Project::default();
+        let track = p.add_track("Held glass").unwrap();
+        let clip = p.add_clip(track, "Verse", 960, 24_000).unwrap();
+        p.add_note(track, clip, 70, 93, 5000, 3600).unwrap();
+        let range = [8000, 12_000];
+        let project_with = |duration, velocity, looped| {
+            let mut edit = p.clone();
+            let c = edit.clip_mut(track, clip).unwrap();
+            c.looped = looped;
+            c.notes[0].duration_ticks = duration;
+            c.notes[0].velocity = velocity;
+            edit
+        };
+        let original = outside(p.clone(), range);
+        for end in [8000, 8400, 10_400, 12_000] {
+            assert_eq!(
+                original,
+                outside(project_with(end - 5960, 93, false), range)
+            );
+        }
+        for end in [7999, 12_001] {
+            assert_ne!(
+                original,
+                outside(project_with(end - 5960, 93, false), range)
+            );
+        }
+        assert_ne!(original, outside(project_with(3600, 75, false), range));
+        assert_ne!(
+            outside(project_with(3600, 93, true), range),
+            outside(project_with(4100, 93, true), range)
         );
     }
 

@@ -90,7 +90,7 @@ impl PianoRollView {
                 };
                 let origin = clip.start_tick;
                 let meter = project.signature_map();
-                let targets: Vec<(u64, u64)> = clip
+                let mut targets: Vec<(u64, u64)> = clip
                     .notes
                     .iter()
                     .filter(|n| {
@@ -98,8 +98,7 @@ impl PianoRollView {
                     })
                     .map(|n| (n.id, n.start_tick))
                     .collect();
-                let mut moved = 0;
-                for (id, start) in &targets {
+                for (_, start) in &mut targets {
                     let tick = origin.saturating_add(*start);
                     let raw_snapped = if self.groove_strength > 0.
                         && !self.groove.is_empty()
@@ -121,10 +120,9 @@ impl PianoRollView {
                         meter.snap(tick, self.snap)
                     }
                     .saturating_sub(origin);
-                    if project.quantize_note_to(track_id, clip_id, *id, raw_snapped) {
-                        moved += 1;
-                    }
+                    *start = raw_snapped;
                 }
+                let moved = project.quantize_notes_to(track_id, clip_id, &targets);
                 let scope = if self.selected_notes.is_empty() {
                     "clip"
                 } else {

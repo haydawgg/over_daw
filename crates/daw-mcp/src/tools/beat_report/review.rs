@@ -243,7 +243,13 @@ fn musicianship(
     let mut textures = vec![];
     let mut drumming = BTreeMap::new();
     let mut bars = vec![BTreeSet::new(); g.count()];
-    let mut section_offsets = vec![vec![]; g.count()];
+    let section_bounds: Vec<_> = p
+        .sections()
+        .into_iter()
+        .filter(|s| s.start_tick < g.end() && s.end_tick > g.begin())
+        .take(64)
+        .collect();
+    let mut section_timing = vec![(0usize, 0.0_f64); section_bounds.len()];
     let mut focus = vec![];
     for t in parts {
         let mut by_instrument: BTreeMap<&str, Vec<&Ev>> = BTreeMap::new();
@@ -270,7 +276,16 @@ fn musicianship(
             if t.role == Role::Drums {
                 drumming.entry(class).or_insert_with(Vec::new).push(e.start);
             }
-            section_offsets[g.index(e.start)].push(offset(e.start));
+            // Markers can split a bar. Index the actual attack, rather than
+            // counting that bar's attacks in every intersecting section.
+            let si = section_bounds.partition_point(|s| s.end_tick <= e.start);
+            if section_bounds
+                .get(si)
+                .is_some_and(|s| s.start_tick <= e.start)
+            {
+                section_timing[si].0 += 1;
+                section_timing[si].1 += offset(e.start);
+            }
         }
         textures.push(json!({"track_id":t.track.id,"role":t.role.label(),"longest_identical_active_bars":longest,
             "unique_active_bars":t.bars.iter().filter(|&&b|b!=0).collect::<BTreeSet<_>>().len(),
@@ -341,21 +356,12 @@ fn musicianship(
     }
     let mut sections = vec![];
     let mut entries = vec![];
-    for s in p
-        .sections()
-        .into_iter()
-        .filter(|s| s.start_tick < g.end() && s.end_tick > g.begin())
-        .take(64)
-    {
+    for (s, (attacks, sum_ms)) in section_bounds.into_iter().zip(section_timing) {
         let x = s.start_tick.max(g.begin());
         let y = s.end_tick.min(g.end());
         let i = g.index(x);
         let j = g.index(y - 1) + 1;
-        let offsets = section_offsets[i..j]
-            .iter()
-            .flatten()
-            .copied()
-            .collect::<Vec<_>>();
+        let mean_offset_ms = (attacks != 0).then(|| (sum_ms * 10. / attacks as f64).round() / 10.);
         let density = bars[i..j].iter().map(BTreeSet::len).sum::<usize>() as f64 / (j - i) as f64;
         let peak = bars[i..j].iter().map(BTreeSet::len).max();
         let melodic = parts
@@ -363,7 +369,7 @@ fn musicianship(
             .filter(|t| t.role == Role::Melodic && t.bars[i..j].iter().any(|&b| b != 0))
             .map(|t| t.track.id)
             .collect::<BTreeSet<_>>();
-        sections.push(json!({"name":s.name,"range_ticks":[x,y],"mean_active_tracks":density,"peak_tracks":peak,"mean_offset_ms":mean(&offsets),"attacks":offsets.len(),
+        sections.push(json!({"name":s.name,"range_ticks":[x,y],"mean_active_tracks":density,"peak_tracks":peak,"mean_offset_ms":mean_offset_ms,"attacks":attacks,
             "melodic_track_ids":melodic,"empty_bars":bars[i..j].iter().filter(|v|v.is_empty()).count()}));
         if s.name.to_lowercase().contains("verse") || intent["vocal_style"].is_string() {
             entries.push(json!({"section":s.name,"tick":x,"active_at_entry_bar":bars[i],"melodic_parts":melodic.len()}));
@@ -382,12 +388,41 @@ fn musicianship(
     json!({"intent":intent,"priorities":focus,"groove":{"instruments":groove,"reference_track":reference,"reference_mean_ms":baseline,"mean_snare_after_kick_ms":mean(&gaps)},
     "arrangement":{"sections":sections,"activity_changes":transitions},"sound_design":textures,
     "vocal_readiness":{"entry_windows":entries,"scope":"Section entries are proxies. Check center-band profiles with the intended voice."},
-    "limits":"Written attack times against straight sixteenths. Section counts use intersecting bars and include audio placements. Roles and quiet accents are inferred. Repetition and syncopation are descriptive."})
+    "limits":"Written attack times against straight sixteenths. Section attack timings use exact marker bounds; density and activity use intersecting bars and include audio placements. Roles and quiet accents are inferred. Repetition and syncopation are descriptive."})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn midbar_sections_only_count_their_own_attacks_and_timing() {
+        let mut p = Project::demo_4bar();
+        p.tracks.clear();
+        p.markers.clear();
+        let t = p.add_track("Paper hinge").unwrap();
+        let c = p.add_clip(t, "Fold", 0, 3840).unwrap();
+        for (at, pitch) in [(240, 62), (480, 67), (1980, 70), (2460, 71)] {
+            p.add_note(t, c, pitch, 80, at, 120).unwrap();
+        }
+        // The off-grid attack at the first boundary belongs to the second
+        // section; the last named segment has no attacks, even in the same bar.
+        for at in [0, 1980, 2900] {
+            p.add_marker(at);
+        }
+        let mut details = Value::Null;
+        review_events(&p, 0, 3840, &Value::Null, None, &mut details);
+        let rows = details["arrangement"]["sections"].as_array().unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|r| r["attacks"].clone())
+                .collect::<Vec<_>>(),
+            vec![json!(2), json!(2), json!(0)]
+        );
+        assert_eq!(rows[0]["mean_offset_ms"], 0.);
+        assert!(rows[1]["mean_offset_ms"].as_f64().unwrap() > 0.);
+        assert!(rows[2]["mean_offset_ms"].is_null());
+    }
+
     #[test]
     fn intent_and_reference_change_focus_without_grading() {
         let p = Project::demo_4bar();

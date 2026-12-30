@@ -296,20 +296,19 @@ fn owned_pressure<'a>(
 /// tick offset, before mutating ANY of the original note gates.
 fn start_pressure_pairs(
     clip: &Clip,
-    accepted: &[(usize, u64)],
+    indices: impl Iterator<Item = usize>,
     track_channel: u8,
 ) -> Vec<(usize, usize, u64)> {
-    let moved: Vec<_> = accepted
-        .iter()
-        .map(|&(index, _)| MovedNote {
+    let moved: Vec<_> = indices
+        .map(|index| MovedNote {
             old: clip.notes[index],
             index,
         })
         .collect();
-    let slots: HashMap<_, _> = accepted
+    let slots: HashMap<_, _> = moved
         .iter()
         .enumerate()
-        .map(|(slot, &(note, _))| (note, slot))
+        .map(|(slot, note)| (note.index, slot))
         .collect();
     owned_pressure(clip, &moved, track_channel)
         .into_iter()
@@ -342,8 +341,31 @@ fn place_start_pressure(
 }
 
 pub(super) fn move_start_pressure(clip: &mut Clip, accepted: &[(usize, u64)], ch: u8) {
-    let pairs = start_pressure_pairs(clip, accepted, ch);
+    let pairs = start_pressure_pairs(clip, accepted.iter().map(|&(index, _)| index), ch);
     place_start_pressure(clip, accepted, pairs);
+}
+
+/// An explicit edit may move multiple notes in time and pitch at once.
+/// Resolve every point on the input voicing, not on a partially edited passage.
+pub(super) fn edit_note_pressure(clip: &mut Clip, edits: &[(usize, MidiNote)], channel: u8) {
+    if !edits.iter().any(|(i, n)| {
+        let old = &clip.notes[*i];
+        old.start_tick != n.start_tick || old.pitch != n.pitch
+    }) || !clip
+        .control_events
+        .iter()
+        .any(|p| matches!(p.kind, MidiControlKind::PolyPressure(_)))
+    {
+        return;
+    }
+    let pairs = start_pressure_pairs(clip, edits.iter().map(|&(i, _)| i), channel);
+    for (point, slot, offset) in pairs {
+        let dst = edits[slot].1;
+        let p = &mut clip.control_events[point];
+        p.tick = dst.start_tick.saturating_add(offset);
+        p.kind = MidiControlKind::PolyPressure(dst.pitch);
+    }
+    sort(clip);
 }
 
 /// A strum keeps the release fixed, unlike Humanize. Rescale a key's own
@@ -359,7 +381,9 @@ pub(super) fn strum_pressure(
         return;
     }
     let mut changed = false;
-    for (point, slot, offset) in start_pressure_pairs(clip, shifts, track_channel) {
+    for (point, slot, offset) in
+        start_pressure_pairs(clip, shifts.iter().map(|&(index, _)| index), track_channel)
+    {
         let (index, new_start) = shifts[slot];
         let old = &clip.notes[index];
         let end = first_release(old);
@@ -389,7 +413,7 @@ pub(super) fn humanize_start_pressure(clip: &mut Clip, accepted: &mut [(usize, u
     } else {
         0
     };
-    let mut pairs = start_pressure_pairs(clip, accepted, ch);
+    let mut pairs = start_pressure_pairs(clip, accepted.iter().map(|&(index, _)| index), ch);
     pairs.retain(|&(point, _, _)| clip.control_events[point].tick < end);
     for &(point, slot, offset) in &pairs {
         let target = &mut accepted[slot].1;

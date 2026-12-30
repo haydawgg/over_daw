@@ -168,6 +168,7 @@ enum Stage {
     Attack,
     Decay,
     Sustain,
+    FollowSustain,
     Release,
 }
 
@@ -236,6 +237,7 @@ pub struct Sampler {
     pcm_rate: u32,
     voices: [Voice; MAX_VOICES],
     bend_semitones: f32,
+    last_sustain: f32,
     /// Cached One-Shot parameter (kept current by `sync_params`/`render`)
     /// so `note_off` can ignore releases while one-shot is armed.
     one_shot: bool,
@@ -300,6 +302,7 @@ impl Kernel for Sampler {
             pcm_rate,
             voices: std::array::from_fn(|_| Voice::new()),
             bend_semitones: 0.0,
+            last_sustain: PARAMS[SUSTAIN].default as f32,
             one_shot: false,
             slices: Vec::new(),
             slice_base_key: 0,
@@ -502,17 +505,25 @@ impl Kernel for Sampler {
         let attack = params[ATTACK].max(0.0);
         let decay = params[DECAY].max(0.001);
         let sustain_level = params[SUSTAIN].clamp(0.0, 1.0);
+        let sustain_changed = self.last_sustain.to_bits() != sustain_level.to_bits();
+        self.last_sustain = sustain_level;
         let release = params[RELEASE].max(0.001);
         let cutoff = params[CUTOFF];
         let resonance = params[RESONANCE];
         let level = db_to_gain(params[LEVEL]);
         let dt = 1.0 / self.sample_rate.max(1.0);
+        let sustain_slew = (dt / 0.003).min(1.0);
         let rate_ratio =
             f64::from(self.pcm_rate.max(1)) / f64::from(self.sample_rate.max(1.0) as u32);
 
         for voice in &mut self.voices {
             if !voice.active {
                 continue;
+            }
+            // Static held notes keep their settled level. A changed target
+            // slews without restarting attack/decay or touching released voices.
+            if sustain_changed && voice.stage == Stage::Sustain {
+                voice.stage = Stage::FollowSustain;
             }
             voice
                 .filter_l
@@ -545,6 +556,13 @@ impl Kernel for Sampler {
                         }
                     }
                     Stage::Sustain => {}
+                    Stage::FollowSustain => {
+                        voice.env += (sustain_level - voice.env) * sustain_slew;
+                        if (voice.env - sustain_level).abs() < 0.00001 {
+                            voice.env = sustain_level;
+                            voice.stage = Stage::Sustain;
+                        }
+                    }
                     Stage::Release => {
                         // Per-voice latch: a voice released while one-shot
                         // was off stays released even if the parameter was
@@ -623,6 +641,58 @@ mod tests {
             .collect();
         let right = left.clone();
         (left, right)
+    }
+
+    #[test]
+    fn held_sampler_voices_follow_sustain_changes_without_retriggering() {
+        let mut params: Vec<f32> = PARAMS.iter().map(|s| s.default as f32).collect();
+        params[LOOP] = 1.;
+        params[ATTACK] = 0.005;
+        params[DECAY] = 0.01;
+        params[SUSTAIN] = 0.8;
+        let mut sampler = Sampler::new(48_000., 256);
+        let (l, r) = sine_pcm(24_000);
+        sampler.load_extra(&pack_sample_state(48_000, &l, &r));
+        let mut left = [0.; 256];
+        let mut right = [0.; 256];
+        let mut render = |sampler: &mut Sampler, params: &[f32], blocks: usize| {
+            assert_no_alloc(|| {
+                for _ in 0..blocks {
+                    left.fill(0.);
+                    right.fill(0.);
+                    sampler.render(params, &mut left, &mut right);
+                }
+            });
+        };
+        {
+            sampler.note_on_with_id(60, 0.8, Some(11));
+            sampler.note_on_with_id(67, 0.7, Some(18));
+            render(&mut sampler, &params, 40);
+            let active = |sampler: &Sampler, lo: f32, hi: f32| {
+                assert_eq!(sampler.voices.iter().filter(|v| v.active).count(), 2);
+                for v in sampler.voices.iter().filter(|v| v.active) {
+                    assert!(matches!(v.note_id, Some(11 | 18)));
+                    assert_eq!(v.stage, Stage::Sustain);
+                    assert!((lo..=hi).contains(&v.env), "held envelope {}", v.env);
+                }
+            };
+            active(&sampler, 0.799, 0.8011);
+            params[SUSTAIN] = 0.08;
+            render(&mut sampler, &params, 40);
+            active(&sampler, 0.079, 0.0811);
+            params[SUSTAIN] = 0.92;
+            render(&mut sampler, &params, 40);
+            active(&sampler, 0.9189, 0.921);
+            sampler.note_off_with_id(60, Some(11));
+            params[SUSTAIN] = 0.45;
+            render(&mut sampler, &params, 1);
+            assert!(
+                sampler
+                    .voices
+                    .iter()
+                    .any(|v| v.note_id == Some(11) && v.stage == Stage::Release)
+            );
+        }
     }
 
     #[test]

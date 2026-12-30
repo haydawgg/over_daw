@@ -169,7 +169,6 @@ impl Project {
             self.retime_audio_for_tempo(&before);
         }
 
-        let meter = self.signature_map();
         let mut created_tracks = Vec::new();
 
         for imp_track in imported.tracks {
@@ -192,9 +191,10 @@ impl Project {
             {
                 track.midi_output_channel = channel.min(15);
             }
-            let clip_len =
-                meter.bar_tick(meter.bar_index(imp_track.length_ticks.saturating_sub(1)) + 1);
-            if let Some(cid) = self.add_clip(tid, "MIDI Import", 0, clip_len) {
+            // The SMF decoder includes each track's EndOfTrack and its final
+            // note/controller. The destination's bar lines don't change the
+            // source phrase's period or the rest before its next repetition.
+            if let Some(cid) = self.add_clip(tid, "MIDI Import", 0, imp_track.length_ticks) {
                 for note in imp_track.notes {
                     let _ = self.add_note_with_channel(
                         tid,
