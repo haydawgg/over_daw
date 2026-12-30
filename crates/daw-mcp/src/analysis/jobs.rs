@@ -224,6 +224,9 @@ fn run(
     Ok(Arc::new(report))
 }
 impl Job {
+    fn is_current(&self, revision: (u64, u64), p: &Project, path: Option<&Path>) -> bool {
+        self.revision == revision && self.snapshot == *p && self.path.as_deref() == path
+    }
     fn launch(&mut self, prior: Option<(Arc<Worker>, bool)>) -> Result<(), String> {
         let w = self.work.clone();
         w.cancel.store(false, Ordering::Release);
@@ -332,6 +335,26 @@ pub fn require_native(p: &Project) -> Result<(), String> {
     }
     Ok(())
 }
+/// Whether an analysis of the current song is still running. A run of an
+/// earlier version is retired here: its result can't be used, and waiting for
+/// it would keep the edited song from being checked.
+fn busy(jobs: &VecDeque<Job>, revision: (u64, u64), p: &Project, path: Option<&Path>) -> bool {
+    let mut busy = false;
+    for job in jobs {
+        let mut state = job.work.lock();
+        if state.phase != "pending" {
+            continue;
+        }
+        if job.is_current(revision, p, path) {
+            busy = true;
+        } else {
+            state.phase = "stale";
+            job.work.cancel.store(true, Ordering::Release);
+        }
+    }
+    busy
+}
+
 pub fn request(
     host: &mut impl LiveHostBackend,
     args: &Map<String, Value>,
@@ -352,7 +375,7 @@ pub fn request(
         if args.contains_key("job_id") {
             return Err("start generates a job_id".into());
         }
-        if jobs.iter().any(|j| j.work.lock().phase == "pending") {
+        if busy(jobs, revision, &p, path.as_deref()) {
             return Err("An analysis is already running".into());
         }
         require_native(&p)?;
@@ -424,14 +447,14 @@ pub fn request(
     if args.len() != 2 {
         return Err("Only action and job_id apply here".into());
     }
-    if action == "resume" && jobs.iter().any(|j| j.work.lock().phase == "pending") {
+    if action == "resume" && busy(jobs, revision, &p, path.as_deref()) {
         return Err("Another analysis is running".into());
     }
     let job = jobs
         .iter_mut()
         .find(|j| args.get("job_id").and_then(Value::as_str) == Some(&j.id))
         .ok_or("Unknown or expired analysis job")?;
-    if job.revision != revision || job.snapshot != p || job.path != path {
+    if !job.is_current(revision, &p, path.as_deref()) {
         job.work.lock().phase = "stale";
         job.work.cancel.store(true, Ordering::Release);
     }
@@ -546,5 +569,22 @@ mod tests {
         assert_eq!(finish(&mut h, id)["status"], "cancelled");
         call(&mut h, json!({"action":"resume","job_id":id}));
         assert_eq!(finish(&mut h, id)["status"], "complete");
+    }
+    #[test]
+    fn an_edit_during_a_check_lets_the_new_version_be_checked() {
+        let mut h = TestHost::default();
+        let args = json!({"action":"start","range":"song"});
+        let first = call(&mut h, args.clone());
+        // The same song is already being checked.
+        let again = call_tool(&mut h, "analysis_job", &args).unwrap_err();
+        assert!(again.contains("already running"), "{again}");
+
+        h.project.master_volume = 0.321;
+        let second = call(&mut h, args);
+        assert_eq!(second["status"], "pending");
+        let old = call(&mut h, json!({"action":"status","job_id":first["job_id"]}));
+        assert_eq!(old["status"], "stale");
+        assert_eq!(old["cancel_requested"], true, "the old run stops working");
+        assert_eq!(finish(&mut h, &second["job_id"])["status"], "complete");
     }
 }
