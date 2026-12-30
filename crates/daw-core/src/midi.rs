@@ -22,18 +22,21 @@ pub struct ImportedMidiTrack {
     pub notes: Vec<MidiNote>,
     pub control_events: Vec<MidiControlPoint>,
     pub length_ticks: u64,
+    /// Exclusive end of playable events in the source track, before
+    /// splitting channels. All channels must share a repetition period.
+    pub source_content_ticks: u64,
 }
 
 impl ImportedMidiTrack {
-    /// Whether the file's EndOfTrack leaves a rest after the last note or
-    /// controller. One MIDI clock (24 per quarter) of slack covers writers
-    /// that put EndOfTrack one tick of their own resolution past that event.
-    pub(crate) fn has_trailing_rest(&self) -> bool {
+    pub(crate) fn import_length(&self, meter: &crate::SignatureMap) -> u64 {
+        // Ignore writer padding of up to one MIDI clock. Round from the
+        // actual content, so padding just past a barline cannot add a bar.
         const SLACK: u64 = PPQ as u64 / 24;
-        let last_note = self.notes.iter().map(|n| n.end_tick()).max();
-        let last_control = self.control_events.iter().map(|p| p.tick).max();
-        let content_end = last_note.max(last_control).unwrap_or(0);
-        self.length_ticks > content_end.saturating_add(SLACK)
+        if self.length_ticks > self.source_content_ticks.saturating_add(SLACK) {
+            self.length_ticks
+        } else {
+            meter.bar_tick(meter.bar_index(self.source_content_ticks.saturating_sub(1)) + 1)
+        }
     }
 }
 
@@ -319,6 +322,14 @@ fn decode(
             }
         }
 
+        // A controller occupies its tick, unlike an exclusive NoteOff.
+        let source_content_ticks = notes
+            .iter()
+            .map(|n| n.end_tick())
+            .chain(control_events.iter().map(|p| p.tick.saturating_add(1)))
+            .max()
+            .unwrap_or(0);
+        let length_ticks = track_end_tick.max(source_content_ticks).max(1);
         // Format 0 packs every channel into one track: split per channel
         // (when more than one carries events) so each keeps independent
         // notes and bend/sustain controllers.
@@ -354,34 +365,23 @@ fn decode(
                 if ch_notes.is_empty() && ch_controls.is_empty() {
                     continue;
                 }
-                let max_note_end = ch_notes.iter().map(|n| n.end_tick()).max().unwrap_or(0);
-                let max_control_end = ch_controls
-                    .iter()
-                    .map(|p| p.tick.saturating_add(1))
-                    .max()
-                    .unwrap_or(0);
                 tracks.push(ImportedMidiTrack {
                     name: format!("{base_name} Ch{}", ch + 1),
                     notes: ch_notes,
                     control_events: ch_controls,
-                    length_ticks: track_end_tick.max(max_note_end).max(max_control_end).max(1),
+                    length_ticks,
+                    source_content_ticks,
                 });
             }
         } else if !notes.is_empty() || !control_events.is_empty() {
             indices.push(track_idx);
             notes.sort_by_key(|n| (n.start_tick, n.pitch));
             control_events.sort_by_key(|p| (p.tick, p.kind.dispatch_order()));
-            let max_note_end = notes.iter().map(|n| n.end_tick()).max().unwrap_or(0);
-            let max_control_end = control_events
-                .iter()
-                .map(|p| p.tick.saturating_add(1))
-                .max()
-                .unwrap_or(0);
-            let length_ticks = track_end_tick.max(max_note_end).max(max_control_end).max(1);
             tracks.push(ImportedMidiTrack {
                 name: track_name.unwrap_or_else(|| format!("MIDI Track {}", track_idx + 1)),
                 notes,
                 control_events,
+                source_content_ticks,
                 length_ticks,
             });
         }

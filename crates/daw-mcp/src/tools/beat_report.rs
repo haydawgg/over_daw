@@ -235,6 +235,40 @@ struct EventBudget {
     unplayable_rack_hits: BTreeMap<u64, UnplayableRackHits>,
 }
 
+fn rack_variations(t: &Track) -> Option<daw_plugins::RackVariations> {
+    let cfg = t
+        .clap_instrument
+        .as_ref()
+        .filter(|c| !c.bypassed && c.plugin_id == DRUM_RACK_ID)?;
+    let values = crate::plugins::parse_odp1_values(&cfg.state_blob);
+    let param = |id| {
+        values
+            .iter()
+            .find(|(key, _)| *key == id)
+            .map_or(0., |(_, v)| *v as f32)
+    };
+    Some(daw_plugins::RackVariations::new(
+        param(20),
+        param(21),
+        param(22),
+    ))
+}
+
+/// Count attacks before the window without expanding every loop in the song.
+fn previous_triggers(t: &Track, key: u8, until: u64) -> usize {
+    let mut total = 0;
+    for clip in t.clips.iter().filter(|c| !c.muted && c.start_tick < until) {
+        let end = (until - clip.start_tick).min(clip.length_ticks);
+        let cycle = clip.editable_midi_ticks().max(1);
+        for n in &clip.notes {
+            if n.pitch == key && n.start_tick < cycle && n.start_tick < end {
+                total += (end - n.start_tick).div_ceil(cycle) as usize;
+            }
+        }
+    }
+    total
+}
+
 /// Reads a track's notes and audio placements inside the window.
 fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut EventBudget) -> Vec<Part<'a>> {
     let RackPitches {
@@ -250,6 +284,9 @@ fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut EventBudget) -> Vec<Part<
     let mut pitched = Vec::new();
     let (ws, we) = (grid.begin(), grid.end());
     let mut events = Vec::new();
+    let variations = rack_variations(t);
+    let round_robin = variations.and_then(|v| v.round_robin_key());
+    let mut occurrences = Vec::new();
     for c in t.clips.iter().filter(|c| {
         !t.is_frozen()
             && !c.muted
@@ -266,46 +303,69 @@ fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut EventBudget) -> Vec<Part<
                 break;
             }
             budget.used += 1;
-            let pad = n
-                .pitch
-                .checked_sub(daw_plugins::RACK_BASE_KEY)
-                .map(usize::from)
-                .filter(|i| *i < mapped.len());
-            if pad.is_some_and(|i| muted[i]) {
-                continue;
-            }
-            // The actual 16-pad Drum Rack never starts a voice for a
-            // different key or a pad without a source. Keep the written
-            // MIDI intact, but don't let these silent triggers masquerade
-            // as instrument attacks, drum lanes or pitched evidence.
-            if is_rack && (pad.is_none() || pad.is_some_and(|i| empty[i])) {
-                if start >= ws {
-                    let hits = budget.unplayable_rack_hits.entry(t.id).or_default();
-                    if pad.is_none() {
-                        hits.out_of_range += 1;
-                    } else {
-                        hits.empty += 1;
-                    }
-                }
-                continue;
-            }
-            let note = pad.and_then(|i| mapped[i]);
-            let dest = if note.is_some() {
-                &mut pitched
-            } else {
-                &mut events
-            };
-            dest.push(Ev {
-                attack: start >= ws,
-                choke: pad.map_or(0, |i| chokes[i]),
-                open_hat: pad.is_some_and(|i| open_hats[i]),
-                rack_drum: sampled_drum.or_else(|| pad.and_then(|i| classes[i])),
-                pitch: note.unwrap_or(n.pitch),
-                velocity: n.velocity,
-                start,
-                end: c.start_tick.saturating_add(y).min(we),
-            });
+            occurrences.push((start, c.start_tick.saturating_add(y).min(we), n));
         }
+    }
+    // The project can store clips and notes out of playback order.
+    let mut cycle = 0;
+    if let Some(key) = round_robin {
+        occurrences.sort_by_key(|&(start, _, _)| start);
+        cycle = previous_triggers(t, key, ws);
+        // Sustaining attacks before the window also appear in occurrences.
+        cycle = cycle.saturating_sub(
+            occurrences
+                .iter()
+                .filter(|(start, _, n)| *start < ws && n.pitch == key)
+                .count(),
+        );
+    }
+    for (start, end, n) in occurrences {
+        let pad = n
+            .pitch
+            .checked_sub(daw_plugins::RACK_BASE_KEY)
+            .map(usize::from)
+            .filter(|i| *i < mapped.len());
+        if pad.is_some_and(|i| muted[i]) {
+            continue;
+        }
+        let pad = pad.map(|i| {
+            variations.map_or(i, |v| {
+                v.select(i, f32::from(n.velocity) / 127., &mut cycle, |slot| {
+                    !muted[slot] && !empty[slot]
+                })
+            })
+        });
+        // The actual 16-pad Drum Rack never starts a voice for a
+        // different key or a pad without a source. Keep the written
+        // MIDI intact, but don't let these silent triggers masquerade
+        // as instrument attacks, drum lanes or pitched evidence.
+        if is_rack && (pad.is_none() || pad.is_some_and(|i| empty[i])) {
+            if start >= ws {
+                let hits = budget.unplayable_rack_hits.entry(t.id).or_default();
+                if pad.is_none() {
+                    hits.out_of_range += 1;
+                } else {
+                    hits.empty += 1;
+                }
+            }
+            continue;
+        }
+        let note = pad.and_then(|i| mapped[i]);
+        let dest = if note.is_some() {
+            &mut pitched
+        } else {
+            &mut events
+        };
+        dest.push(Ev {
+            attack: start >= ws,
+            choke: pad.map_or(0, |i| chokes[i]),
+            open_hat: pad.is_some_and(|i| open_hats[i]),
+            rack_drum: sampled_drum.or_else(|| pad.and_then(|i| classes[i])),
+            pitch: note.unwrap_or(n.pitch),
+            velocity: n.velocity,
+            start,
+            end,
+        });
     }
     let mut parts = Vec::with_capacity(2);
     if !pitched.is_empty() {

@@ -721,7 +721,7 @@ The desktop status includes `comparison.directions[].before_after`. Signed diffe
 | `vocal_space`, `harshness` | Same fields. Omit the trigger for internal detection. Default bands are 900–4000 and 3000–8000 Hz respectively. |
 | All four EQ workflows | `threshold_db` −80–0, `maximum_reduction_db` 0–24, `attack_ms` 0.1–200, `hold_ms` 0–500, `release_ms` 5–2000 and integer `lookahead_ms` 0 or 5. |
 | `transient` | `attack_db` and `sustain_db` −18–18, `sensitivity` 0–1, `output_db` −24–12. |
-| `bus_compression` | `threshold_db`, `attack_ms`, `release_ms` within the native compressor's controls. Starts at 2∶1. |
+| `bus_compression` | `threshold_db` −60 to 0, `attack_ms` 0.1–100 and `release_ms` 10–1000. Starts at 2∶1. |
 | `shared_room` | `trigger_track` must identify an existing return with enabled native reverb. `send` is a linear level from 0 to 1. |
 
 For example, `stage_mix({"workflow":"shared_room","target_track":50,"trigger_track":72,"send":0.1})` stages a send. Direct native aliases are `dynamic_eq`, `dynamic_eq_ahead` and `transient_shaper`. Inspect their parameters and automate them like other built-ins. The detector follows actual audio when the beat changes. A Drum Rack has a stereo track output. Use a dedicated kick track for exact isolation, or filter a kit with `key_hz` and check for false triggers.

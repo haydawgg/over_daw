@@ -1200,6 +1200,17 @@ fn extend_tools(tools: &mut Vec<Value>) {
             t["annotations"] = json!({"readOnlyHint":true});
         }
     }
+    // Dynamic EQ and the compressor expose different time and threshold ranges.
+    let mix = tools.iter_mut().find(|t| t["name"] == "stage_mix").unwrap();
+    mix["inputSchema"]["anyOf"] = json!([
+        {"additionalProperties":true,"properties":{
+            "workflow":{"const":"bus_compression"},
+            "threshold_db":{"minimum":-60,"maximum":0},
+            "attack_ms":{"minimum":0.1,"maximum":100},
+            "release_ms":{"minimum":10,"maximum":1000}
+        }},
+        {"additionalProperties":true,"properties":{"workflow":{"enum":["kick_bass","vocal_space","harshness","duck","shared_room","transient"]}}}
+    ]);
     let names = tools
         .iter()
         .filter(|t| crate::tools::supports_batch_action(t["name"].as_str().unwrap()))

@@ -38,8 +38,8 @@ pub use compressor::{Compressor, gain_reduction};
 pub use delay::Delay;
 pub use drum_rack::{
     DRUM_RACK_MAGIC, DRUM_RACK_VERSION, DrumPadMeta, DrumRack, MAX_PAD_FRAMES,
-    MAX_RACK_TOTAL_FRAMES, PAD_COUNT, RACK_BASE_KEY, clear_pad_in_state, decode_pad_peaks,
-    parse_pad_metas, update_pad_in_state,
+    MAX_RACK_TOTAL_FRAMES, PAD_COUNT, RACK_BASE_KEY, RackVariations, clear_pad_in_state,
+    decode_pad_peaks, parse_pad_metas, update_pad_in_state,
 };
 pub use drums::Drums;
 pub use eq::Eq;

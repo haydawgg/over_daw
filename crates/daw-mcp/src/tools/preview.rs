@@ -650,6 +650,7 @@ impl SessionMemory {
 
     /// Sync auto-followed Record Arm flags across retained pending alternatives.
     pub fn sync_followed_arming(&mut self, live: &Project) {
+        self.analysis.sync_followed_arming(live);
         for p in &mut self.others {
             p.sync_followed_arming(live);
         }

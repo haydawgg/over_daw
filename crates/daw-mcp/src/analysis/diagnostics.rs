@@ -160,7 +160,9 @@ pub(super) fn inspect(
             single(
                 "harsh_transient",
                 w,
-                Some(w.dominant()),
+                // A low fundamental can be the strongest single band even
+                // when the combined bright bands triggered this finding.
+                (12..N).max_by(|&a, &b| w.narrow[a].total_cmp(&w.narrow[b])),
                 json!({"crest_db":round1(w.crest()),"peak_dbfs":round1(amp_to_db(w.peak)),"above_2khz_pct":round1(100.*w.narrow[12..].iter().sum::<f32>())}),
                 "Does this bright attack stick out? Keep it if the grit is intentional.",
                 2,
@@ -308,6 +310,7 @@ pub(super) fn inspect(
     let results:Vec<_>=cues.into_iter().take(32).map(|c|{
         let a=c.first.start;let b=c.last.start+c.last.len;
         let (x,y)=(tick(a),tick(b));
+        let (begin,bars)=review::audition_window(&meter,bounds.0,x,y);
         let band=c.band.map(|i|[EDGES[i],EDGES[i+1]]);
         let mut suggestion=match c.kind{
             "mono_loss"=>json!({"action":"check_polarity_and_width","width_pct":[75,95]}),
@@ -319,7 +322,7 @@ pub(super) fn inspect(
             "positions":[meter.position(x).to_string(),meter.position(y).to_string()],"frequency_hz":band,"evidence":c.evidence,
             "severity":if c.priority==3{"moderate"}else{"listen"},"confidence":if c.priority==1{"low"}else{"medium"},
             "limitations":"Sampled isolated taps. Processing, intentional layering and the listener can change the interpretation. Roles may use track names.",
-            "listen_for":c.listen,"suggestion":suggestion,"audition":{"action":"prepare","matched":true,"start":format!("{}t",meter.bar_tick(meter.bar_index(x)).max(bounds.0)),"bars":(meter.bar_index(y).saturating_sub(meter.bar_index(x))+1).clamp(1,8)}})
+            "listen_for":c.listen,"suggestion":suggestion,"audition":{"action":"prepare","matched":true,"start":format!("{begin}t"),"bars":bars}})
     }).collect();
     contrast.sort_by(|a, b| b.0.total_cmp(&a.0));
     let pairs=contrast.iter().take(32).map(|&(similarity,a,b,count)|json!({
@@ -329,7 +332,7 @@ pub(super) fn inspect(
     let adjoining = map
         .values()
         .all(|w| w.windows(2).all(|w| w[0].start + w[0].len >= w[1].start));
-    json!({"sustained_overlaps_checked":adjoining,"layer_similarity":pairs,"findings":results,"total":total,"pairs_checked":comparisons,"profiles":profiles,"edges_hz":EDGES,"fft_frames":FFT_SIZE,
+    json!({"sustained_overlaps_checked":comparisons > 0 && adjoining,"layer_similarity":pairs,"findings":results,"total":total,"pairs_checked":comparisons,"profiles":profiles,"edges_hz":EDGES,"fft_frames":FFT_SIZE,
     "scope":"Up to 16384 aligned windows per tap. Center occupancy estimates 800 Hz to 6 kHz. Sustained cues require overlapping time windows and co-activity. No masking verdict."})
 }
 
@@ -369,6 +372,50 @@ mod tests {
             .collect::<Vec<_>>();
         measure_spectrum(48000, &l, &r, Some(4096), true).1
     }
+    #[test]
+    fn overlap_coverage_requires_a_pair_and_uses_exclusive_end_for_audition() {
+        let mut p = Project::demo_4bar();
+        p.transport.bpm = 120.;
+        let first = p.tracks[0].id;
+        let second = p.add_track("Second").unwrap();
+        let mut map = HashMap::new();
+        assert_eq!(
+            inspect(&p, (0, 3840), 48000, &map)["sustained_overlaps_checked"],
+            false
+        );
+        let tone: Vec<_> = (0..96000)
+            .map(|i| 0.2 * (i as f32 * std::f32::consts::TAU * 290. / 48000.).sin())
+            .collect();
+        let w = measure_spectrum(48000, &tone, &tone, Some(4096), true).1;
+        map.insert(first, w.clone());
+        assert_eq!(
+            inspect(&p, (0, 3840), 48000, &map)["sustained_overlaps_checked"],
+            false
+        );
+        map.insert(second, w);
+        let report = inspect(&p, (0, 3840), 48000, &map);
+        assert_eq!(report["sustained_overlaps_checked"], true);
+        let cue = &report["findings"][0];
+        assert_eq!(cue["range_ticks"], json!([0, 3840]));
+        assert_eq!(cue["audition"]["bars"], 1);
+    }
+
+    #[test]
+    fn bright_attack_targets_highs_even_with_a_strong_low_fundamental() {
+        let p = Project::demo_4bar();
+        let mut data: Vec<_> = (0..4096)
+            .map(|i| 0.0215 * (i as f32 * std::f32::consts::TAU * 290. / 48000.).sin())
+            .collect();
+        data[2048] += 0.8;
+        let w = measure_spectrum(48000, &data, &data, Some(4096), true).1;
+        assert_eq!(w[0].dominant(), 6);
+        let map = HashMap::from([(p.tracks[0].id, w)]);
+        let report = inspect(&p, (0, 3840), 48000, &map);
+        let cue = &report["findings"][0];
+        assert_eq!(cue["type"], "harsh_transient");
+        assert!(cue["frequency_hz"][0].as_u64().unwrap() >= 2000);
+    }
+
     #[test]
     fn shared_low_mid_evidence_does_not_depend_on_track_ids() {
         let mut p = Project::demo_4bar();
