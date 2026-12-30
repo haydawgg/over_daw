@@ -577,6 +577,21 @@ impl Project {
         self.transport.bpm = after_bpm;
         self.tempo_points = after_points;
         crate::normalize_signature_points(&mut self.signature_points);
+        // If the cut ends partway through a bar, the first surviving
+        // downbeat must move with the music, even in an unchanged meter.
+        if meter.floor(end_tick, GridDivision::Bar) != end_tick {
+            let next = meter.bar_tick(meter.bar_index(end_tick).saturating_add(1));
+            if next > end_tick && next != u64::MAX {
+                let tick = next - removed;
+                if self.signature_map().floor(tick, GridDivision::Bar) != tick {
+                    self.signature_points.push(crate::SignaturePoint {
+                        tick,
+                        signature: meter.at(next),
+                    });
+                    crate::normalize_signature_points(&mut self.signature_points);
+                }
+            }
+        }
         true
     }
 

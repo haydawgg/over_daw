@@ -243,6 +243,27 @@ impl Project {
             }
         }
 
+        // A note in the bar padding can depend on a bend, pedal or program
+        // inside the replaced performance. Restore the original state only
+        // on channels that actually resume, before their authored events.
+        let resume = recorded.1.max(start);
+        if resume < end {
+            let at = resume - start;
+            let channel = track.midi_output_channel;
+            let channels = kept_notes
+                .iter()
+                .filter(|n| n.start_tick >= at)
+                .map(|n| n.channel.unwrap_or(channel))
+                .collect();
+            for mut p in
+                control_time::punch_out_setup(track, clip_id, recorded.0, resume, &channels)
+            {
+                p.id = allocate();
+                p.tick = at;
+                kept_controls.push(p);
+            }
+        }
+
         let stack = match &covered[..] {
             [old] if old.start_tick == start && old.is_plain_take() => Some(old.clone()),
             _ => None,
