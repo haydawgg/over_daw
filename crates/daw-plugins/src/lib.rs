@@ -15,6 +15,11 @@ mod delay;
 mod drum_rack;
 mod drums;
 pub mod dsp;
+mod dynamics;
+pub use dynamics::{DynamicEq, TransientShaper};
+pub const DYNAMIC_EQ_ID: &str = "org.overdaw.dynamic-eq";
+pub const LOOKAHEAD_EQ_ID: &str = "org.overdaw.dynamic-eq-ahead";
+pub const TRANSIENT_ID: &str = "org.overdaw.transient-shaper";
 mod eq;
 mod framework;
 pub mod gm_player;
@@ -82,6 +87,9 @@ pub fn preset_state(plugin_id: &str, overrides: &[(u32, f64)]) -> Option<Vec<u8>
         FmKeys::INFO,
         Chorus::INFO,
         Compressor::INFO,
+        DynamicEq::<false>::INFO,
+        DynamicEq::<true>::INFO,
+        TransientShaper::INFO,
         Reverb::INFO,
         Delay::INFO,
         Eq::INFO,
@@ -192,6 +200,9 @@ impl OverDawFactory {
             Self::entry::<DrumRack>(),
             Self::entry::<Saturator>(),
             Self::entry::<GmPlayer>(),
+            Self::entry::<DynamicEq<false>>(),
+            Self::entry::<DynamicEq<true>>(),
+            Self::entry::<TransientShaper>(),
         ];
         #[cfg(feature = "test-plugins")]
         let plugins = {
@@ -306,6 +317,9 @@ mod tests {
             &FmKeys::INFO,
             &Chorus::INFO,
             &Compressor::INFO,
+            &DynamicEq::<false>::INFO,
+            &DynamicEq::<true>::INFO,
+            &TransientShaper::INFO,
             &Reverb::INFO,
             &Delay::INFO,
             &Eq::INFO,

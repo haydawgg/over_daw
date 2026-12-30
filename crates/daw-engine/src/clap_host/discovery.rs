@@ -505,7 +505,12 @@ pub(super) fn describe_entry(
                 .any(|feat| feat.eq_ignore_ascii_case("audio-effect"))
                 || !is_instrument;
 
-            let has_sidechain = id == "org.overdaw.compressor";
+            let has_sidechain = matches!(
+                id.as_str(),
+                daw_plugins::COMPRESSOR_ID
+                    | daw_plugins::DYNAMIC_EQ_ID
+                    | daw_plugins::LOOKAHEAD_EQ_ID
+            );
             discovered.push(DiscoveredClapPlugin {
                 path: bundle_path.to_path_buf(),
                 id,

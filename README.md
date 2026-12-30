@@ -325,12 +325,34 @@ manual edits, controllers and takes.
 
 ### Check the mix
 
-`analyze_mix` and `bounce_and_analyze` use the same separate worker.
-Track diagnostics include quiet parts and possible masking. A pair is flagged
-when both tracks have at least 40% of sampled energy in the same broad band
-and their RMS levels differ by at most 12 dB. The analysis samples up to 96
-windows per stem. Listen to verify overlap, since tracks may play at different
-times.
+In **Co-Producer → Production review**, choose **Check song** or **Check loop**.
+Follow coverage, cancel or resume a run, jump to a listening cue and stage a
+cut at an editable depth. Compare at matched loudness before deciding. An
+intentional blend can produce the same measurements as a conflict.
+
+For a full native review, send `analysis_job` with
+`{"action":"start","range":"song"}`. Poll `status` with the returned `job_id`
+and request `result` to verify the media and read the aggregate report. One
+job covers all source tracks, including pairs across the old page boundary.
+Use `start_tick` and `end_tick` to recheck a passage with DSP history.
+See the [tool examples and schemas](docs/mcp/co-producer-guide.md#background-production-review)
+and [validation report](docs/production-intelligence.md).
+
+- `stage_mix` proposes a selective cut, transient change, compressor or room send.
+  Dynamic EQ can follow the target itself or another track. The 5 ms lookahead
+  version reports its latency to the engine.
+- `sound_design` creates new samples and a recipe next to a saved project.
+  Map the results to the sampler or a Drum Rack variation group.
+- On desktop, compare a saved sibling project with `compare_reference`.
+  Choose separate start times and use blind A/B if desired. Save the report
+  explicitly to keep the measurements with the project.
+
+### Export a WAV with diagnostics
+
+`analyze_mix` and `bounce_and_analyze` retain the synchronous, paginated
+workflow and support supervised external plug-ins on desktop. They measure
+aligned activity in isolated stems. Set `musical_review:true` for detailed
+spectral profiles, timing, arrangement and listening suggestions.
 
 Supply a new `.wav` path or keep the unique temporary file returned in
 `wav_path`. Existing files cannot be
@@ -349,8 +371,10 @@ integrated loudness. Missing loudness stays null. Opening another song resets
 the comparison even if a previous render finishes later.
 
 `stem_coverage` counts eligible source tracks, measured tracks, failed attempts
-and skipped tracks. The worker attempts the first 16 sources in project order.
-Groups, returns and VCA faders are excluded. With `analyze_tracks` disabled,
+and skipped tracks. Each synchronous page measures at most 16 selected
+taps until its budget expires. Auto scope can choose top-level buses in large
+grouped sessions. Use `stem_scope:"tracks"` for sources or `"buses"` for
+groups and returns. VCA faders have no audio tap. With `analyze_tracks` disabled,
 all eligible tracks count as skipped. Only measured stems appear in `tracks`.
 Check `stem_failures` for render or decode errors. A track silence warning
 requires an unmuted track with an unmuted playback clip overlapping the

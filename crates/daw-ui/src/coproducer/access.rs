@@ -22,6 +22,18 @@ impl CoProducerState {
         if self.read_only && req.method == "tools/call" && req.params["name"] == "discard_preview" {
             return Err("Co-Producer is currently in Read-Only Lock mode. Only the musician can discard a proposal in OverDAW.".into());
         }
+        if (self.read_only || trial)
+            && req.method == "tools/call"
+            && req.params["name"] == "analysis_job"
+            && matches!(
+                req.params["arguments"]["action"].as_str(),
+                Some("start" | "resume")
+            )
+        {
+            return Err(
+                "Client rendering is locked during Read-Only Lock or a local comparison.".into(),
+            );
+        }
         if !(self.propose_only || trial) || req.method != "tools/call" {
             return Ok(());
         }
@@ -47,8 +59,11 @@ impl CoProducerState {
             | "inspect_midi_file"
             | "search_samples"
             | "get_preview_status"
+            | "analysis_job"
             | "get_last_bounce" => true,
-            "compare_reference" => !trial || args["action"] == "status",
+            "compare_reference" => {
+                args["action"] != "save_report" && (!trial || args["action"] == "status")
+            }
             "session_journal" => args["operation"] == "read",
             "audition_preview" if trial => args["action"] == "status",
             "audition_preview" => matches!(
@@ -66,7 +81,8 @@ impl CoProducerState {
             ),
             _ if trial => false,
             // These standalone tools are always staged with keep_previous.
-            "choose_clip_take"
+            "stage_mix"
+            | "choose_clip_take"
             | "edit_midi_expression"
             | "write_pitch_glide"
             | "load_sampler_instrument"
@@ -262,6 +278,11 @@ mod tests {
         let kept = pending(&app);
         assert_eq!(kept.1.len(), 2);
         for (tool, args) in [
+            ("analysis_job", json!({"action":"start"})),
+            (
+                "stage_mix",
+                json!({"workflow":"transient","target_track":1}),
+            ),
             ("discard_preview", json!({"preview_id":first})),
             ("discard_preview", json!({"preview_id":second})),
             ("apply_preview", json!({"preview_id":first})),

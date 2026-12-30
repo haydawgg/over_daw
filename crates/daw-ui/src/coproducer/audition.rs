@@ -248,6 +248,9 @@ fn render_comparison(
             }
         })
         .collect();
+    for v in &mut versions {
+        v.mix["texture"] = daw_mcp::analysis::comparison::texture(&v.raw);
+    }
     critique::review(&mut versions, &phrases, briefs.as_deref(), &projects, range);
     Ok(Comparison {
         render_stats: run.stats(start),
@@ -885,6 +888,7 @@ impl DawApp {
                                 "musical_changes":audio.versions[i+1].review.changes,
                                 "diversity":audio.versions[i+1].review.diversity(),
                                 "intent":audio.versions[i+1].review.intent,
+                                "before_after":daw_mcp::analysis::comparison::delta(&audio.versions[0].mix,&audio.versions[i+1].mix,[audio.versions[0].gain_db,audio.versions[i+1].gain_db]),
                                 "mix":audio.versions[i+1].mix,"gain_db":audio.versions[i+1].gain_db
                             })
                         })
@@ -1304,6 +1308,15 @@ impl DawApp {
                             ui.weak("Proposed");
                         }
                         show_peak(ui, &v.mix);
+                        if let (Some(lufs), Some(crest)) = (
+                            v.mix["integrated_lufs"].as_f64(),
+                            v.mix["crest_factor_db"].as_f64(),
+                        ) {
+                            ui.small(format!(
+                                "{lufs:.1} LUFS · {crest:.1} dB crest · monitor {:+.1} dB",
+                                v.gain_db
+                            ));
+                        }
                     });
                 }
             });

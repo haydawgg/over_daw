@@ -34,6 +34,7 @@ fn comparison(previous: &Value, current: &Value) -> Option<Value> {
     };
     Some(json!({
         "before": before, "after": after,
+        "production_delta":daw_mcp::analysis::comparison::delta(before,after,[0.,0.]),
         "delta": {
             "peak_dbfs": delta("peak_dbfs"),
             "true_peak_dbtp":delta("true_peak_dbtp"),

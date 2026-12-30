@@ -1,0 +1,550 @@
+//! Session-owned, bounded checkpoints. Never publish a job WAV or retain PCM.
+use super::*;
+use crate::tools::LiveHostBackend;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    io::Read,
+    sync::Mutex,
+    time::Instant,
+};
+
+#[derive(Clone)]
+pub(super) struct Measured {
+    pub row: TrackAnalysisDto,
+    pub review: Option<review::Stem>,
+    pub windows: Option<Vec<SpectrumWindow>>,
+}
+#[derive(Default)]
+struct State {
+    phase: &'static str,
+    planned: Vec<u64>,
+    active: Option<u64>,
+    digest: Option<[u8; 32]>,
+    master: Option<(ExportSummary, MixAnalysisDto, Value)>,
+    stems: BTreeMap<u64, Measured>,
+    report: Option<Arc<Value>>,
+    error: Option<String>,
+    cached: bool,
+    reused_master: bool,
+    elapsed: Option<f64>,
+}
+pub(super) struct Worker {
+    pub cancel: Arc<AtomicBool>,
+    state: Mutex<State>,
+}
+impl Worker {
+    fn lock(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    pub fn master(&self) -> Option<(ExportSummary, MixAnalysisDto, Value)> {
+        self.lock().master.clone()
+    }
+    pub fn save_master(&self, s: ExportSummary, m: MixAnalysisDto, sections: Value) {
+        self.lock().master = Some((s, m, sections));
+    }
+    pub fn plan(&self, ids: Vec<u64>) {
+        self.lock().planned = ids;
+    }
+    pub fn begin(&self, id: u64) {
+        self.lock().active = Some(id);
+    }
+    pub fn stem(&self, id: u64) -> Option<Measured> {
+        self.lock().stems.get(&id).cloned()
+    }
+    pub fn save_stem(&self, s: Measured) {
+        self.lock().stems.insert(s.row.track_id, s);
+    }
+}
+
+struct Job {
+    id: String,
+    snapshot: Project,
+    path: Option<PathBuf>,
+    revision: (u64, u64),
+    args: Map<String, Value>,
+    work: Arc<Worker>,
+    started: Instant,
+}
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.work.cancel.store(true, Ordering::Release);
+    }
+}
+
+#[derive(Default)]
+pub struct Jobs(VecDeque<Job>);
+
+impl Jobs {
+    /// Snapshot for the desktop review panel. Measurements remain explicitly
+    /// historical until result verifies the current media bytes.
+    pub fn latest(&self, revision: (u64, u64)) -> Option<(Value, Option<Arc<Value>>)> {
+        let job = self.0.front()?;
+        let mut status = job.status(false).ok()?;
+        if job.revision != revision || status["status"] == "stale" {
+            status["status"] = json!("stale");
+            return Some((status, None));
+        }
+        let report = job.work.lock().report.clone();
+        Some((status, report))
+    }
+}
+/// Hash actual bytes, including compact sampler, soundfont and pad references.
+/// Project equality separately covers automation, routing, plugin state and timing.
+fn digest(p: &Project, path: Option<&Path>, cancel: &AtomicBool) -> Result<[u8; 32], String> {
+    let samples = daw_engine::sample_refs::project_sample_paths(p);
+    let mut files = BTreeSet::new();
+    for name in p
+        .tracks
+        .iter()
+        .flat_map(|t| t.all_media_paths())
+        .chain(samples.iter().map(String::as_str))
+        .filter(|s| !s.is_empty())
+    {
+        files.insert(
+            path.and_then(Path::parent)
+                .unwrap_or(Path::new("."))
+                .join(name),
+        );
+    }
+    let mut hash = Sha256::new();
+    let mut buf = vec![0; 131072];
+    for file in files {
+        let metadata = match file.metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                hash.update([0]);
+                continue;
+            }
+            Err(e) => return Err(e.to_string()),
+            Ok(m) if m.is_file() => m,
+            _ => return Err("Expected regular audio media".into()),
+        };
+        hash.update([1]);
+        hash.update(metadata.len().to_le_bytes());
+        let mut f = std::fs::File::open(&file).map_err(|e| e.to_string())?;
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err("cancelled".into());
+            }
+            let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buf[..n]);
+        }
+        let end = file.metadata().map_err(|e| e.to_string())?;
+        if end.len() != metadata.len() || end.modified().ok() != metadata.modified().ok() {
+            return Err("Media changed while hashing".into());
+        }
+    }
+    Ok(hash.finalize().into())
+}
+
+pub(super) fn render_batch(
+    p: &Project,
+    scratch: &Path,
+    cfg: ExportConfig,
+    opts: ExportOptions<'_>,
+    tracks: &[&daw_core::Track],
+    worker: &Worker,
+) -> BTreeMap<u64, Result<ExportSummary, ExportError>> {
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = tracks
+            .iter()
+            .filter(|t| !worker.lock().stems.contains_key(&t.id))
+            .take(3)
+            .map(|t| {
+                let id = t.id;
+                let render = if t.is_group() || t.is_return() {
+                    daw_engine::export_diagnostic_tracks_to_wav
+                } else {
+                    export_tracks_to_wav
+                };
+                let out = scratch.join(format!("track-{id}.wav"));
+                (id, scope.spawn(move || render(p, &out, cfg, opts, &[id])))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|(id, h)| (id, h.join().expect("native stem worker panicked")))
+            .collect()
+    })
+}
+fn run(
+    w: &Worker,
+    mut p: Project,
+    path: Option<&Path>,
+    mut args: Map<String, Value>,
+    prior: Option<(Arc<Worker>, bool)>,
+) -> Result<Arc<Value>, String> {
+    let bytes = digest(&p, path, &w.cancel)?;
+    {
+        let mut s = w.lock();
+        if s.digest.is_some_and(|v| v != bytes) {
+            return Err("stale".into());
+        }
+        s.digest = Some(bytes);
+    }
+    if let Some((last, exact)) = prior {
+        let previous = last.lock();
+        if previous.digest == Some(bytes)
+            && previous.phase == "complete"
+            && let Some(report) = &previous.report
+        {
+            let mut state = w.lock();
+            state.master = previous.master.clone();
+            state.reused_master = state.master.is_some();
+            if exact {
+                state.cached = true;
+                state.planned = previous.planned.clone();
+                return Ok(report.clone());
+            }
+        }
+    }
+    let original = p.clone();
+    if let (Some(start), Some(end)) = (args.remove("start_tick"), args.remove("end_tick")) {
+        let region = &mut p.transport.loop_region;
+        region.enabled = true;
+        region.start_tick = start.as_u64().unwrap();
+        region.end_tick = end.as_u64().unwrap();
+        args.insert("range".into(), json!("loop"));
+    }
+    let report = bounce_with_stem_renderers(
+        &p,
+        path,
+        &args,
+        None,
+        Some(w),
+        export_tracks_to_wav,
+        daw_engine::export_diagnostic_tracks_to_wav,
+    )?;
+    if digest(&original, path, &w.cancel)? != bytes {
+        return Err("stale".into());
+    }
+    Ok(Arc::new(report))
+}
+impl Job {
+    fn launch(&mut self, prior: Option<(Arc<Worker>, bool)>) -> Result<(), String> {
+        let w = self.work.clone();
+        w.cancel.store(false, Ordering::Release);
+        {
+            let mut s = w.lock();
+            s.phase = "pending";
+            s.error = None;
+            s.elapsed = None;
+            s.active = None;
+        }
+        let p = self.snapshot.clone();
+        let path = self.path.clone();
+        let args = self.args.clone();
+        self.started = Instant::now();
+        let start = self.started;
+        std::thread::Builder::new()
+            .name("overdaw-analysis".into())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    run(&w, p, path.as_deref(), args, prior)
+                }))
+                .unwrap_or_else(|_| Err("Analysis worker stopped unexpectedly".into()));
+                let mut s = w.lock();
+                s.elapsed = Some(start.elapsed().as_secs_f64());
+                s.active = None;
+                if s.phase == "stale" {
+                    return;
+                }
+                if w.cancel.load(Ordering::Acquire) {
+                    s.phase = "cancelled";
+                    return;
+                }
+                match outcome {
+                    Err(e) if e == "stale" => s.phase = "stale",
+                    Err(e) => {
+                        s.error = Some(e);
+                        s.phase = "failed";
+                    }
+                    Ok(v) => {
+                        s.phase = if v["partial"] == true {
+                            "partial"
+                        } else if v["stem_coverage"]["failed"] != 0 {
+                            "failed"
+                        } else {
+                            "complete"
+                        };
+                        s.report = Some(v);
+                        if s.phase != "failed" {
+                            s.stems.clear();
+                        }
+                    }
+                }
+            })
+            .map_err(|e| {
+                self.work.lock().phase = "failed";
+                e.to_string()
+            })?;
+        Ok(())
+    }
+    fn status(&self, result: bool) -> Result<Value, String> {
+        let s = self.work.lock();
+        let measured = s
+            .report
+            .as_ref()
+            .and_then(|r| r["stem_coverage"]["measured_ids"].as_array())
+            .map(|v| v.iter().filter_map(Value::as_u64).collect::<Vec<_>>())
+            .unwrap_or_else(|| s.stems.keys().copied().collect());
+        let outstanding: Vec<_> = s
+            .planned
+            .iter()
+            .filter(|id| !measured.contains(id))
+            .collect();
+        let mut out = json!({"job_id":self.id,"status":s.phase,"elapsed_seconds":s.elapsed.unwrap_or_else(||self.started.elapsed().as_secs_f64()),
+            "cache_hit":s.cached,"master_cache_hit":s.reused_master,"error":s.error,"active_track":s.active,"master_done":s.master.is_some()||s.report.is_some(),
+            "measured_ids":measured,"outstanding_ids":outstanding,"eligible":s.planned.len(),
+            "cancel_requested":self.work.cancel.load(Ordering::Acquire)});
+        if result
+            && s.phase != "stale"
+            && let Some(report) = &s.report
+        {
+            if Some(digest(
+                &self.snapshot,
+                self.path.as_deref(),
+                &self.work.cancel,
+            )?) != s.digest
+            {
+                drop(s);
+                self.work.lock().phase = "stale";
+                out["status"] = json!("stale");
+            } else {
+                out["report"] = report.as_ref().clone();
+            }
+        }
+        Ok(out)
+    }
+}
+
+pub fn require_native(p: &Project) -> Result<(), String> {
+    if p.tracks
+        .iter()
+        .flat_map(|t| t.clap_instrument.iter().chain(&t.clap_effects))
+        .chain(&p.master_effects)
+        .any(|fx| !daw_engine::clap_host::is_builtin_bundle(Path::new(&fx.bundle_path)))
+    {
+        return Err("Background analysis supports native devices only. Use the supervised desktop bounce for external plugins.".into());
+    }
+    Ok(())
+}
+pub fn request(
+    host: &mut impl LiveHostBackend,
+    args: &Map<String, Value>,
+) -> Result<Value, String> {
+    let action = args["action"].as_str().ok_or("action required")?;
+    if matches!(action, "start" | "result" | "resume") {
+        host.prepare_analysis()?;
+    }
+    let revision = host.edit_revision();
+    let path = host.project_path().map(Path::to_owned);
+    let mut p = host.project().clone();
+    // Offline bounds never depend on the live cursor. Seeking a cue must
+    // not invalidate its own measurements. Loop, tempo and meter still count.
+    p.transport.playhead_tick = 0;
+    p.transport.playing = false;
+    let jobs = &mut host.memory().analysis.0;
+    if action == "start" {
+        if args.contains_key("job_id") {
+            return Err("start generates a job_id".into());
+        }
+        if jobs.iter().any(|j| j.work.lock().phase == "pending") {
+            return Err("An analysis is already running".into());
+        }
+        require_native(&p)?;
+        let mut settings = args.clone();
+        settings.remove("action");
+        let fresh = settings.remove("fresh") == Some(json!(true));
+        settings.entry("musical_review").or_insert(json!(true));
+        if settings.get("analyze_tracks") != Some(&json!(false))
+            && !settings.contains_key("stem_track_ids")
+        {
+            settings.entry("stem_scope").or_insert(json!("tracks"));
+        }
+        if settings.contains_key("start_tick") || settings.contains_key("end_tick") {
+            let tick = |k: &str| {
+                settings
+                    .get(k)
+                    .and_then(Value::as_u64)
+                    .ok_or("Supply both start_tick and end_tick")
+            };
+            let (a, b) = (tick("start_tick")?, tick("end_tick")?);
+            if settings.contains_key("range") || a >= b || p.tempo_map().tick_to_seconds(b) > 86400.
+            {
+                return Err("Use an increasing section within 24 hours without range".into());
+            }
+        }
+        // Even if the requested diagnostic subset or creative brief changes,
+        // an identical render can supply Master statistics and section energy.
+        let compatible = |j: &&Job| {
+            !fresh
+                && j.snapshot == p
+                && j.path == path
+                && j.work.lock().phase == "complete"
+                && [
+                    "range",
+                    "start_tick",
+                    "end_tick",
+                    "sample_rate",
+                    "tail_secs",
+                    "auto_plugin_tail",
+                    "format",
+                    "allow_missing_media",
+                    "musical_review",
+                ]
+                .iter()
+                .all(|k| j.args.get(*k) == settings.get(*k))
+        };
+        let previous = jobs
+            .iter()
+            .filter(compatible)
+            .max_by_key(|j| j.args == settings)
+            .map(|j| (j.work.clone(), j.args == settings));
+        let mut job = Job {
+            id: crate::generate_session_token().map_err(|e| e.to_string())?,
+            snapshot: p,
+            path,
+            revision,
+            args: settings,
+            work: Arc::new(Worker {
+                cancel: Arc::default(),
+                state: Mutex::default(),
+            }),
+            started: Instant::now(),
+        };
+        job.launch(previous)?;
+        jobs.push_front(job);
+        jobs.truncate(4);
+        return jobs[0].status(false);
+    }
+    if args.len() != 2 {
+        return Err("Only action and job_id apply here".into());
+    }
+    if action == "resume" && jobs.iter().any(|j| j.work.lock().phase == "pending") {
+        return Err("Another analysis is running".into());
+    }
+    let job = jobs
+        .iter_mut()
+        .find(|j| args.get("job_id").and_then(Value::as_str) == Some(&j.id))
+        .ok_or("Unknown or expired analysis job")?;
+    if job.revision != revision || job.snapshot != p || job.path != path {
+        job.work.lock().phase = "stale";
+        job.work.cancel.store(true, Ordering::Release);
+    }
+    match action {
+        "cancel" if job.work.lock().phase == "pending" => {
+            job.work.cancel.store(true, Ordering::Release)
+        }
+        "resume" if matches!(job.work.lock().phase, "cancelled" | "failed") => {
+            job.work.lock().report = None;
+            job.launch(None)?;
+        }
+        "resume" if job.work.lock().phase != "stale" => {
+            return Err("Resume a cancelled or failed job".into());
+        }
+        _ => (),
+    }
+    job.status(action == "result")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tools::{call_tool, tests::TestHost};
+    fn call(h: &mut TestHost, a: Value) -> Value {
+        call_tool(h, "analysis_job", &a).unwrap()
+    }
+    fn finish(h: &mut TestHost, id: &Value) -> Value {
+        for _ in 0..3000 {
+            let v = call(h, json!({"action":"status","job_id":id}));
+            if v["status"] != "pending" {
+                return call(h, json!({"action":"result","job_id":id}));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("timeout")
+    }
+    #[test]
+    fn all_pages_match_fresh_and_edits_expire() {
+        let mut h = TestHost::default();
+        for i in 0..17 {
+            h.project.add_track(format!("Layer {i}")).unwrap();
+        }
+        let args = json!({"action":"start","start_tick":120,"end_tick":360,"tail_secs":0,"stem_render_mode":"full_graph"});
+        let first = call(&mut h, args.clone());
+        let cold = finish(&mut h, &first["job_id"]);
+        assert_eq!(cold["status"], "complete", "{cold}");
+        assert!(cold["measured_ids"].as_array().unwrap().len() > 16);
+        assert_eq!(cold["report"]["partial"], false);
+        assert!(cold["report"].get("wav_path").is_none());
+        let second = call(&mut h, args.clone());
+        let warm = finish(&mut h, &second["job_id"]);
+        assert_eq!(warm["cache_hit"], true);
+        let subset = call(
+            &mut h,
+            json!({"action":"start","start_tick":120,"end_tick":360,"tail_secs":0,"stem_track_ids":[1]}),
+        );
+        let sub = finish(&mut h, &subset["job_id"]);
+        assert_eq!(sub["master_cache_hit"], true);
+        assert_eq!(sub["cache_hit"], false);
+        assert_eq!(sub["report"]["mix"], warm["report"]["mix"]);
+        let mut fresh = args;
+        fresh["fresh"] = json!(true);
+        let third = call(&mut h, fresh);
+        assert_eq!(warm["report"], finish(&mut h, &third["job_id"])["report"]);
+        h.project.master_volume = 0.321;
+        let stale = finish(&mut h, &second["job_id"]);
+        assert_eq!(stale["status"], "stale");
+        assert!(stale.get("report").is_none());
+    }
+    #[test]
+    fn same_size_replacement_expires_cached_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = dir.path().join("detector.wav");
+        let mut h = TestHost::default();
+        let audio = |v| DecodedAudio::from_channels(48000, vec![v; 6000], vec![v; 6000], vec![]);
+        daw_engine::write_audio_buffer_wav(&media, &audio(0.1)).unwrap();
+        let track = h.project.tracks[0].id;
+        call_tool(
+            &mut h,
+            "mount_plugin",
+            &json!({"track":track,"plugin":"drum_rack"}),
+        )
+        .unwrap();
+        call_tool(
+            &mut h,
+            "load_drum_rack_pad",
+            &json!({"track":track,"pad":0,"sample_path":media}),
+        )
+        .unwrap();
+        let job = call(
+            &mut h,
+            json!({"action":"start","start_tick":0,"end_tick":240,"tail_secs":0}),
+        );
+        let id = &job["job_id"];
+        assert_eq!(finish(&mut h, id)["status"], "complete");
+        let size = media.metadata().unwrap().len();
+        daw_engine::write_audio_buffer_wav(&media, &audio(0.2)).unwrap();
+        assert_eq!(size, media.metadata().unwrap().len());
+        let stale = finish(&mut h, id);
+        assert_eq!(stale["status"], "stale");
+        assert!(stale.get("report").is_none());
+    }
+    #[test]
+    fn cancel_resume_same_id() {
+        let mut h = TestHost::default();
+        let start = call(
+            &mut h,
+            json!({"action":"start","start_tick":0,"end_tick":480}),
+        );
+        let id = &start["job_id"];
+        call(&mut h, json!({"action":"cancel","job_id":id}));
+        assert_eq!(finish(&mut h, id)["status"], "cancelled");
+        call(&mut h, json!({"action":"resume","job_id":id}));
+        assert_eq!(finish(&mut h, id)["status"], "complete");
+    }
+}

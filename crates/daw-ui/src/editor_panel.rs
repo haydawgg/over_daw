@@ -1001,7 +1001,7 @@ impl DawApp {
                         if slot.is_effect()
                             && matches!(
                                 rec.config.plugin_id.as_str(),
-                                daw_plugins::COMPRESSOR_ID | daw_plugins::LIMITER_ID
+                                daw_plugins::COMPRESSOR_ID | daw_plugins::LIMITER_ID | daw_plugins::DYNAMIC_EQ_ID | daw_plugins::LOOKAHEAD_EQ_ID
                             )
                             && let Some(value) = self
                                 .clap

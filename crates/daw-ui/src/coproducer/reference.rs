@@ -13,6 +13,8 @@ struct Pair {
     report: Value,
 }
 pub(super) struct Reference {
+    blind: Option<bool>,
+    revealed: bool,
     revision: (u64, u64),
     range: [u64; 2],
     cancel: Arc<AtomicBool>,
@@ -20,6 +22,14 @@ pub(super) struct Reference {
     result: Option<Result<Pair, String>>,
 }
 impl Reference {
+    pub(super) fn is_blind(&self) -> bool {
+        self.blind.is_some()
+    }
+    pub(super) fn revealed_choice(&self) -> Option<&'static str> {
+        self.blind
+            .filter(|_| self.revealed)
+            .map(|swap| if swap { "reference" } else { "current mix" })
+    }
     pub(super) fn preparing(&self) -> bool {
         self.result.is_none()
     }
@@ -85,6 +95,81 @@ fn reference_window(
     }
     Ok((reference, at, count))
 }
+fn revision_path(origin: &Path, file: &str) -> Result<PathBuf, String> {
+    if !file.ends_with(".overdaw.json") || file.contains(['/', '\\', ':']) || file.trim() != file {
+        return Err("Use a sibling project filename ending in .overdaw.json".into());
+    }
+    let parent = origin
+        .parent()
+        .ok_or("Save this song first")?
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    let candidate = parent
+        .join(file)
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+    if candidate.parent() != Some(parent.as_path()) || !candidate.is_file() {
+        return Err("Choose a saved revision in this project's folder".into());
+    }
+    Ok(candidate)
+}
+
+fn revision_pair(
+    project: Project,
+    origin: Option<PathBuf>,
+    file: &str,
+    offset: Option<f64>,
+    range: [u64; 2],
+    cancel: &AtomicBool,
+) -> Result<Pair, String> {
+    let path = revision_path(origin.as_deref().ok_or("Save this project first")?, file)?;
+    let mut revision = Project::load_from_file(&path).map_err(|e| e.to_string())?;
+    daw_mcp::analysis::jobs::require_native(&revision)?;
+    daw_save::resolve_paths(&mut revision, &path);
+    let rate = 48000;
+    let tempo = project.tempo_map();
+    let length = tempo
+        .tick_to_sample(range[1], rate)
+        .saturating_sub(tempo.tick_to_sample(range[0], rate));
+    if length == 0 || length > 30 * u64::from(rate) {
+        return Err("Choose a window of up to 30 seconds".into());
+    }
+    let map = revision.tempo_map();
+    let from = offset.unwrap_or_else(|| tempo.tick_to_seconds(range[0]));
+    if from > 86400. {
+        return Err("Revision offset exceeds one day".into());
+    }
+    let start = map.sample_to_tick((from * rate as f64).round() as u64, rate);
+    let first = map.tick_to_sample(start, rate);
+    let end = map.sample_to_tick(first + length, rate).saturating_add(1);
+    if map.tick_to_sample(revision.sections_end_tick(), rate) < first + length {
+        return Err("Revision does not cover the selected time".into());
+    }
+    revision.transport.loop_region = daw_core::LoopRegion {
+        enabled: true,
+        start_tick: start,
+        end_tick: end,
+    };
+    let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+    let wav = dir.path().join("revision.wav");
+    let args = json!({"range":"loop","format":"float32","output_path":wav,"sample_rate":rate,"analyze_tracks":false,"musical_review":true,"tail_secs":0.});
+    let report = mcp_bounce_controlled(
+        McpBounce {
+            project: revision,
+            origin: Some(path),
+            args: args.as_object().unwrap().clone(),
+        },
+        Some(cancel),
+    )?;
+    if report["partial"] == true || report["latency_capped"] == true {
+        return Err("Incomplete revision render".into());
+    }
+    let mut pair = prepare(project, origin, wav, Some(0.), range, cancel)?;
+    pair.report["reference_start_seconds"] = json!(first as f64 / rate as f64);
+    pair.report["revision_file"] = json!(file);
+    pair.report["revision_score"] = report["musical_review"]["musicianship"].clone();
+    Ok(pair)
+}
 fn prepare(
     mut project: Project,
     origin: Option<PathBuf>,
@@ -103,7 +188,7 @@ fn prepare(
         start_tick: range[0],
         end_tick: range[1],
     };
-    let args = json!({"output_path":output,"format":"float32","range":"loop","sample_rate":rate,"tail_secs":0.0,"analyze_tracks":false});
+    let args = json!({"output_path":output,"format":"float32","range":"loop","sample_rate":rate,"tail_secs":0.0,"analyze_tracks":false,"musical_review":true});
     let report = mcp_bounce_controlled(
         McpBounce {
             project,
@@ -134,7 +219,9 @@ fn prepare(
         reference.right_slice()[..frames].to_vec(),
         vec![],
     ));
-    match_pair(current, reference, range, at)
+    let mut pair = match_pair(current, reference, range, at)?;
+    pair.report["current_score"] = report["musical_review"]["musicianship"].clone();
+    Ok(pair)
 }
 fn match_pair(
     left: Arc<DecodedAudio>,
@@ -153,7 +240,13 @@ fn match_pair(
     };
     let target = levels[0].min(levels[1]);
     let gains = levels.map(|x| (target - x).min(0.));
-    let report = json!({"status":"ready","range_ticks":range,"reference_start_seconds":at as f64/f64::from(left.sample_rate),"frames":left.frame_count(),"sample_rate":left.sample_rate,
+    let diff = daw_mcp::analysis::comparison::delta(
+        &json!(a),
+        &json!(b),
+        [gains[0] as f64, gains[1] as f64],
+    );
+    let report = json!({"status":"ready","range_ticks":range,"reference_minus_current":diff,
+        "current_texture":daw_mcp::analysis::comparison::texture(&left),"reference_texture":daw_mcp::analysis::comparison::texture(&right),"reference_start_seconds":at as f64/f64::from(left.sample_rate),"frames":left.frame_count(),"sample_rate":left.sample_rate,
         "match_metric":metric,"target_level":target,"current":{"original":a,"applied_gain_db":gains[0]},"reference":{"original":b,"applied_gain_db":gains[1]},
         "scope":"Snapshot of the selected listening window. Level matching only attenuates the monitor; no project or source is edited."});
     Ok(Pair {
@@ -192,7 +285,10 @@ impl DawApp {
             self.stop_reference();
             return Ok(json!({"status":"stopped"}));
         }
-        if matches!(action, "prepare" | "current" | "reference") {
+        if matches!(
+            action,
+            "prepare" | "current" | "reference" | "a" | "b" | "save_report"
+        ) {
             self.coproducer_mutation_guard()?;
         }
         let rev = (self.doc.generation, self.edits.history().revision());
@@ -203,11 +299,30 @@ impl DawApp {
             {
                 return Err("Pause playback and finish recording before comparing".into());
             }
-            let path = PathBuf::from(
-                self.coproducer
-                    .memory
-                    .timeline_sample_path(args.as_object().ok_or("Expected arguments")?)?,
-            );
+            let revision_file = args["revision_file"].as_str().map(str::to_owned);
+            if revision_file.is_some() == args.get("sample_path").is_some() {
+                return Err("Supply exactly one revision_file or sample_path".into());
+            }
+            let blind = if args["blind"] == true {
+                Some(
+                    daw_mcp::generate_session_token()
+                        .map_err(|e| e.to_string())?
+                        .as_bytes()[0]
+                        >= b'8',
+                )
+            } else {
+                None
+            };
+            let vocals = args["reference_has_vocals"] == true;
+            let path = if revision_file.is_some() {
+                PathBuf::new()
+            } else {
+                PathBuf::from(
+                    self.coproducer
+                        .memory
+                        .timeline_sample_path(args.as_object().ok_or("Expected arguments")?)?,
+                )
+            };
             let meter = self.project.signature_map();
             let from = args
                 .get("start")
@@ -240,11 +355,23 @@ impl DawApp {
             std::thread::Builder::new()
                 .name("coproducer-reference".into())
                 .spawn(move || {
-                    let _ = tx.send(prepare(project, origin, path, offset, range, &flag));
+                    let mut result=if let Some(file)=revision_file{
+                        revision_pair(project,origin,&file,offset,range,&flag)
+                    }else{prepare(project, origin, path, offset, range, &flag)};
+                    if let Ok(pair)=&mut result{
+                        pair.report["reference_has_vocals"]=json!(vocals);
+                        if pair.report.get("revision_file").is_none(){pair.report["reference_kind"]=json!("library_audio");}
+                    }
+                    if let Ok(pair)=&mut result&&vocals{
+                        pair.report["vocal_context"]=json!("Reference includes vocals. Midrange, level, transient density and stereo differences include that performance. No vocal subtraction or instrumental target is inferred.");
+                    }
+                    let _=tx.send(result);
                     wake.request_repaint();
                 })
                 .map_err(|e| e.to_string())?;
             self.coproducer.reference = Some(Reference {
+                blind,
+                revealed: false,
                 revision: rev,
                 range,
                 cancel,
@@ -275,16 +402,53 @@ impl DawApp {
         let Some(result) = &r.result else {
             return Ok(json!({"status":"preparing","range_ticks":r.range}));
         };
-        if action == "status" {
+        if action == "reveal" && r.blind.is_some() {
+            r.revealed = true;
+        }
+        if matches!(action, "status" | "reveal") {
             return Ok(match result {
-                Ok(p) => p.report.clone(),
+                Ok(_) if r.blind.is_some() && !r.revealed => {
+                    json!({"status":"ready","blind":true,"choices":["a","b"]})
+                }
+                Ok(p) => {
+                    let mut report = p.report.clone();
+                    if let Some(swap) = r.blind {
+                        report["a_is"] = json!(if swap { "reference" } else { "current" });
+                    }
+                    report
+                }
                 Err(e) => json!({"status":"failed","reason":e}),
             });
         }
         let p = result.as_ref().map_err(Clone::clone)?;
+        if action == "save_report" {
+            if r.blind.is_some() && !r.revealed {
+                return Err("Reveal the blind pair before saving measurements".into());
+            }
+            let origin = self.doc.path.as_deref().ok_or("Save this song first")?;
+            let mut report = p.report.clone();
+            report["current_file"] = json!(origin.file_name().and_then(|n| n.to_str()));
+            report["a_is"] = json!(r.revealed_choice());
+            report["scope"] = json!(
+                "Historical listening snapshot. The current side includes unsaved edits at preparation time. Recheck linked media before using this as a new baseline."
+            );
+            let name = format!(
+                "OverDAW-comparison-{}.json",
+                daw_mcp::generate_session_token().map_err(|e| e.to_string())?
+            );
+            let path = origin.with_file_name(name);
+            daw_core::file_io::write_atomically(
+                &path,
+                &serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?,
+                false,
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok(json!({"status":"saved","path":path}));
+        }
         let index = match action {
-            "current" => 0,
-            "reference" => 1,
+            "a" | "b" if r.blind.is_some() => usize::from((action == "b") ^ r.blind.unwrap()),
+            "current" if r.blind.is_none() || r.revealed => 0,
+            "reference" if r.blind.is_none() || r.revealed => 1,
             _ => return Err("Unknown reference action".into()),
         };
         let voice = Arc::clone(&p.voices[index]);
@@ -319,6 +483,8 @@ mod tests {
         app.coproducer.read_only = false;
         let (tx, rx) = mpsc::channel();
         app.coproducer.reference = Some(Reference {
+            blind: None,
+            revealed: false,
             revision: (0, 0),
             range: [0, 100],
             cancel: Arc::new(AtomicBool::new(false)),
@@ -375,6 +541,57 @@ mod tests {
             full.is_err(),
             "a whole-file decode refuses a reference this long"
         );
+    }
+    #[test]
+    fn revision_scope_and_blind_controls() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("v7.overdaw.json");
+        std::fs::write(&path, b"{}").unwrap();
+        assert!(revision_path(&path, "v7.overdaw.json").is_ok());
+        assert!(revision_path(&path, "../v7.overdaw.json").is_err());
+        let mut app = DawApp::new();
+        let (_tx, rx) = mpsc::channel();
+        let x = Arc::new(DecodedAudio::from_channels(
+            48000,
+            vec![0.1; 5000],
+            vec![0.1; 5000],
+            vec![],
+        ));
+        let pair = match_pair(x.clone(), x, [0, 100], 0).unwrap();
+        app.coproducer.reference = Some(Reference {
+            blind: Some(true),
+            revealed: false,
+            revision: (app.doc.generation, app.edits.history().revision()),
+            range: [0, 100],
+            cancel: Arc::default(),
+            rx,
+            result: Some(Ok(pair)),
+        });
+        let ctx = egui::Context::default();
+        let hidden = app
+            .compare_reference(&ctx, &json!({"action":"status"}))
+            .unwrap();
+        assert_eq!(hidden["blind"], true);
+        assert!(hidden.get("current").is_none());
+        app.doc.path = Some(path.clone());
+        app.coproducer.read_only = false;
+        assert!(
+            app.compare_reference(&ctx, &json!({"action":"save_report"}))
+                .is_err()
+        );
+        let shown = app
+            .compare_reference(&ctx, &json!({"action":"reveal"}))
+            .unwrap();
+        assert_eq!(shown["a_is"], "reference");
+        let saved = app
+            .compare_reference(&ctx, &json!({"action":"save_report"}))
+            .unwrap();
+        let historical: Value =
+            serde_json::from_slice(&std::fs::read(saved["path"].as_str().unwrap()).unwrap())
+                .unwrap();
+        assert_eq!(historical["a_is"], "reference");
+        assert_eq!(historical["current_file"], "v7.overdaw.json");
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
     }
     #[test]
     fn aligned_reference_levels_match_without_amplification_or_edits() {

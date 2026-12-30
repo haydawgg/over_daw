@@ -622,6 +622,8 @@ pub fn accept_reviewed_preview(
 
 #[derive(Default)]
 pub struct SessionMemory {
+    pub analysis: crate::analysis::jobs::Jobs,
+    pub(super) design: Option<super::sound_design::Task>,
     pub(super) midi_export: Option<super::interchange::Export>,
     pub(crate) journal_scope: Option<crate::journal::Scope>,
     pub(super) sample_paths: std::collections::VecDeque<String>,
@@ -635,6 +637,8 @@ impl SessionMemory {
     /// A Save As changes the saved file's scope even when the open document
     /// and history are unchanged. Tokens must not revive after A → B → A.
     pub fn invalidate_file_scope(&mut self, active: &mut Option<BatchPreview>) {
+        self.analysis = Default::default();
+        self.design = None;
         self.journal_scope = None;
         self.midi_export = None;
         self.context.clear();
@@ -654,6 +658,7 @@ impl SessionMemory {
     /// Drops the tokens and cursors a client was given. Proposals stay: they
     /// wait for the musician, not for the client that made them.
     pub fn forget_client(&mut self) {
+        self.design = None;
         self.journal_scope = None;
         self.midi_export = None;
         self.context.clear();

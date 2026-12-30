@@ -38,11 +38,16 @@ use crate::plugins::{
 };
 
 mod arrangement;
+mod mixing;
+mod sound_design;
 pub use arrangement::master_path;
 pub(crate) use arrangement::{
     fader_may_open_during, master_path_during, pre_fader_master_path_during,
 };
+pub(crate) use sound_design::schema as sound_design_schema;
 mod beat_report;
+pub(crate) use beat_report::review::review_events;
+#[cfg(test)]
 pub(crate) use beat_report::review::score_cues;
 pub(crate) use beat_report::{WARNING_CODES, for_bounce as beat_report_for_bounce};
 mod clip_placement;
@@ -216,6 +221,10 @@ pub trait LiveHostBackend {
     fn prepare_preview(&mut self) -> Result<(), String> {
         Ok(())
     }
+    /// Snapshot read-only analysis without granting edit permission.
+    fn prepare_analysis(&mut self) -> Result<(), String> {
+        self.prepare_preview()
+    }
     fn discovered_plugins(&self) -> &[DiscoveredClapPlugin];
     /// Whether installed plug-ins have been scanned. Hosts that are handed
     /// their plug-in list up front report `Done`.
@@ -335,6 +344,9 @@ pub fn call_tool(
         }
         "get_audio_clip_detail" => timeline_audio::inspect(host.project(), args_obj),
         "analyze_mix" | "bounce_and_analyze" => host.bounce_and_analyze(args_obj),
+        "sound_design" => sound_design::request(host,args_obj),
+        "stage_mix" => mixing::stage(host,args_obj),
+        "analysis_job" => crate::analysis::jobs::request(host,args_obj),
         "get_last_bounce" => host.last_bounce(),
         "transport" => handle_transport(host, args_obj),
         "undo" => host.undo(),
@@ -2007,6 +2019,7 @@ fn action_mount_plugin(
         if sidechain_capable(&cfg.plugin_id, discovered) == Some(false) {
             return Err(format!("{} has no sidechain input", cfg.plugin_name));
         }
+        mixing::check_route(project, track_id, sc_id)?;
         cfg.sidechain_track_id = Some(sc_id);
     }
 
@@ -2117,8 +2130,8 @@ fn action_set_plugin_params_in_project(
 /// built-in Compressor, or a scanned plug-in's declared ports), `None` for a
 /// plug-in that was never scanned in this session.
 fn sidechain_capable(plugin_id: &str, discovered: &[DiscoveredClapPlugin]) -> Option<bool> {
-    if crate::plugins::find_builtin_info(plugin_id).is_some() {
-        return Some(plugin_id == daw_plugins::COMPRESSOR_ID);
+    if let Some(info) = crate::plugins::find_builtin_info(plugin_id) {
+        return Some(info.has_sidechain);
     }
     discovered
         .iter()
@@ -2152,6 +2165,7 @@ fn action_set_sidechain(
             if sid == track_id {
                 return Err("sidechain source_track cannot be the same track".to_owned());
             }
+            mixing::check_route(project, track_id, sid)?;
             Some(sid)
         }
         _ => None,

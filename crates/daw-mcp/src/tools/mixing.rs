@@ -1,0 +1,175 @@
+//! Production shortcuts expand into ordinary, reviewable native edits.
+use super::*;
+
+pub(super) fn check_route(p: &Project, target: u64, source: u64) -> Result<(), String> {
+    // Include muted/bypassed edges. Enabling them later must remain safe.
+    let mut stack = vec![source];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(id) = stack.pop() {
+        if id == target {
+            return Err("This detector connection creates a routing cycle".into());
+        }
+        if !seen.insert(id) {
+            continue;
+        }
+        let t = p.track(id).ok_or("Unknown detector track")?;
+        if t.is_vca() {
+            return Err("A VCA has no audio detector output".into());
+        }
+        stack.extend(t.clap_effects.iter().filter_map(|fx| fx.sidechain_track_id));
+        for m in &t.modulators {
+            if let daw_core::ModSource::EnvFollower {
+                source_track_id: Some(s),
+                ..
+            } = &m.source
+            {
+                stack.push(*s);
+            }
+        }
+        stack.extend(
+            p.tracks
+                .iter()
+                .filter(|x| {
+                    x.output_bus == Some(id)
+                        || x.sends.iter().any(|s| s.return_id == id)
+                        || x.send_automation.iter().any(|s| s.return_id == id)
+                })
+                .map(|x| x.id),
+        );
+    }
+    Ok(())
+}
+pub(super) fn stage(
+    host: &mut impl LiveHostBackend,
+    a: &Map<String, Value>,
+) -> Result<Value, String> {
+    let id = a["target_track"].as_u64().ok_or("target_track required")?;
+    let track = host.project().track(id).ok_or("Unknown target")?;
+    if track.is_vca() || track.is_frozen() {
+        return Err("Select an unfrozen audio target".into());
+    }
+    let trigger = a.get("trigger_track").and_then(Value::as_u64);
+    let num = |s: &str, v: f64| a.get(s).and_then(Value::as_f64).unwrap_or(v);
+    let workflow = a["workflow"].as_str().ok_or("workflow required")?;
+    let allowed: &[&str] = match workflow {
+        "shared_room" => &["trigger_track", "send"],
+        "transient" => &["attack_db", "sustain_db", "sensitivity", "output_db"],
+        "bus_compression" => &["threshold_db", "attack_ms", "release_ms"],
+        _ => &[
+            "trigger_track",
+            "frequency_hz",
+            "key_hz",
+            "threshold_db",
+            "attack_ms",
+            "hold_ms",
+            "release_ms",
+            "maximum_reduction_db",
+            "lookahead_ms",
+        ],
+    };
+    if let Some(key) = a.keys().find(|s| {
+        !matches!(s.as_str(), "target_track" | "workflow") && !allowed.contains(&s.as_str())
+    }) {
+        return Err(format!("{key} does not apply to {workflow}"));
+    }
+    let mount = |plugin: &str, params: Value| json!({"tool":"mount_plugin","args":{"track":id,"slot":"effect","plugin":plugin,"params":params}});
+    let action = match workflow {
+        "shared_room" => {
+            let room = trigger
+                .and_then(|s| host.project().track(s))
+                .filter(|t| {
+                    t.is_return()
+                        && t.clap_effects
+                            .iter()
+                            .any(|fx| fx.plugin_id == daw_plugins::REVERB_ID && !fx.bypassed)
+                })
+                .ok_or("trigger_track must be an existing reverb return")?;
+            check_route(host.project(), room.id, id)?;
+            json!({"tool":"set_track_mix","args":{"track":id,"sends":[{"return_id":room.id,"level":num("send",0.12)}]}})
+        }
+        "bus_compression" => mount(
+            "compressor",
+            json!({"Threshold":num("threshold_db",-16.),"Ratio":2,"Attack":num("attack_ms",25.),"Release":num("release_ms",140.)}),
+        ),
+        "transient" => mount(
+            "transient_shaper",
+            json!({"Attack":num("attack_db",-2.),"Sustain":num("sustain_db",0.),"Sensitivity":num("sensitivity",0.5),"Output":num("output_db",0.)}),
+        ),
+        _ => {
+            if matches!(workflow, "duck" | "kick_bass") && trigger.is_none() {
+                return Err("Specify trigger_track".into());
+            }
+            let (mut lo, mut hi): (f64, f64) = match workflow {
+                "vocal_space" => (900., 4000.),
+                "harshness" => (3000., 8000.),
+                _ => (40., 115.),
+            };
+            if let Some(v) = a.get("frequency_hz") {
+                lo = v[0].as_f64().ok_or("Lower Hz required")?;
+                hi = v[1].as_f64().ok_or("Upper Hz required")?;
+            }
+            if hi <= lo {
+                return Err("Use increasing frequency bounds".into());
+            }
+            let center = (lo * hi).sqrt();
+            let q = center / (hi - lo);
+            if !(0.2..=16.).contains(&q) {
+                return Err("Choose bounds with Q between 0.2 and 16".into());
+            }
+            let plugin = if num("lookahead_ms", 0.) == 5. {
+                "dynamic_eq_ahead"
+            } else {
+                "dynamic_eq"
+            };
+            let mut action = mount(
+                plugin,
+                json!({"Frequency":center,"Q":q,"Threshold":num("threshold_db",-28.),"Max reduction":num("maximum_reduction_db",2.5),
+                "Attack":num("attack_ms",2.),"Hold":num("hold_ms",20.),"Release":num("release_ms",110.),"Key frequency":num("key_hz",0.)}),
+            );
+            if let Some(source) = trigger {
+                action["args"]["sidechain_source"] = json!(source);
+            }
+            action
+        }
+    };
+    let mut result=handle_batch(host,json!({"dry_run":true,"keep_previous":true,"label":format!("Mix · {workflow}"),"actions":[action]}).as_object().unwrap())?;
+    result["proposed_edit"] = action;
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn selective_duck_is_staged_reversible_and_acyclic() {
+        let mut h = tests_host();
+        let before = h.project.clone();
+        let (a, b) = (before.tracks[0].id, before.tracks[1].id);
+        let proposal=call_tool(&mut h,"stage_mix",&json!({"workflow":"kick_bass","trigger_track":a,"target_track":b,"frequency_hz":[45,120]})).unwrap();
+        assert_eq!(h.project, before);
+        call_tool(
+            &mut h,
+            "apply_preview",
+            &json!({"preview_id":proposal["preview_id"]}),
+        )
+        .unwrap();
+        let fx = &h.project.track(b).unwrap().clap_effects[0];
+        assert_eq!(fx.plugin_id, daw_plugins::DYNAMIC_EQ_ID);
+        assert_eq!(fx.sidechain_track_id, Some(a));
+        assert!(
+            call_tool(
+                &mut h,
+                "stage_mix",
+                &json!({"workflow":"duck","trigger_track":b,"target_track":a})
+            )
+            .is_err()
+        );
+        call_tool(&mut h, "undo", &json!({})).unwrap();
+        assert_eq!(h.project, before);
+    }
+    fn tests_host() -> super::super::tests::TestHost {
+        let mut h = super::super::tests::TestHost::default();
+        h.project.add_track("Bass").unwrap();
+        h
+    }
+}

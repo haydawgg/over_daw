@@ -41,6 +41,7 @@ impl Filter {
         y
     }
 }
+#[derive(Clone)]
 pub(super) struct Stem {
     id: u64,
     blocks: Vec<Power>,
@@ -238,8 +239,17 @@ pub(super) fn report(
     stems: &[Stem],
     eligible: usize,
     partial: bool,
+    args: &Map<String, Value>,
 ) -> Value {
-    let (mut cues, score_partial) = crate::tools::score_cues(p, bounds.0, bounds.1);
+    let mut details = Value::Null;
+    let (mut cues, score_partial) = crate::tools::review_events(
+        p,
+        bounds.0,
+        bounds.1,
+        args.get("intent").unwrap_or(&Value::Null),
+        args.get("groove_reference_track").and_then(Value::as_u64),
+        &mut details,
+    );
     cues.extend(listen_cues(p, bounds, stems));
     let meter = p.signature_map();
     for cue in &mut cues {
@@ -280,7 +290,7 @@ pub(super) fn report(
     }
     let duration =
         p.tempo_map().tick_to_seconds(bounds.1) - p.tempo_map().tick_to_seconds(bounds.0);
-    json!({"range_ticks":[bounds.0,bounds.1],"cues":cues,"event_coverage_limited":score_partial,
+    json!({"musicianship":details,"range_ticks":[bounds.0,bounds.1],"cues":cues,"event_coverage_limited":score_partial,
         "audio_coverage":{"eligible_source_tracks":eligible,"measured_stems":stems.len(),"seconds_limit":SECONDS,"truncated":duration>SECONDS as f64,"incomplete_mix":partial},
         "interpretation":"No audio was sent to a model. Event evidence describes the score; isolated dry-stem measurements are not the processed Master mix. The route filter limits cue windows when possible; downstream processing and bounded scans may require conservative evidence. Missing cues are not a pass.",
         "next":["Choose one cue or explicitly keep an intentional choice.","Stage one local edit with batch(dry_run:true); do not edit the source as a listening shortcut.","Prepare audition_preview for the cue, then switch original/proposed at matched level. Reject or discard if the difference is not preferable.","After approval apply_preview, bounce the same range again, and compare. Undo is one step."]})
@@ -365,7 +375,7 @@ mod tests {
     #[test]
     fn review_without_stems_is_not_a_clean_bill_of_health() {
         let p = Project::default();
-        let v = report(&p, (0, 2000), &[], 3, true);
+        let v = report(&p, (0, 2000), &[], 3, true, &Map::new());
         assert_eq!(v["audio_coverage"]["measured_stems"], 0);
         assert_eq!(v["audio_coverage"]["incomplete_mix"], true);
         assert!(
@@ -403,7 +413,7 @@ mod tests {
             Stem::measure(id, &audio, frames)
         };
         let stems = vec![make(t1, 60.0, 0.0), make(t2, 80.0, 8.761)];
-        let rep = report(&p, (0, end), &stems, 2, false);
+        let rep = report(&p, (0, end), &stems, 2, false, &Map::new());
         let cue = rep["cues"]
             .as_array()
             .unwrap()

@@ -663,3 +663,109 @@ including when used together in a dry-run batch for one review and Undo.
 2. Read `musical_review.cues`. A cue identifies tracks, absolute song times and ticks, a measured observation, and a question. Kick/bass alignment, actual rack choke groups and shared phrase onsets/pitches describe the **score**, not sound quality. Isolated dry stems can show simultaneous low-frequency energy, or level balance that changes under a mono 180 Hz–7 kHz monitor filter. With simple gain routes, cue windows must fit simultaneous possible Master paths; a block crossing a closed gain boundary is skipped. The raw stem peak/RMS still measures the isolated stem. Check `route_filter_mode`: active downstream bus/master processing or a dense route scan retains conservative whole-window evidence because effects may preserve signal over a gain boundary. Neither the filtered nor conservative cues prove masking, reconstruct the processed Master, or simulate a specific speaker. Check coverage: at most 16 diagnostic stems per page, first three minutes of listening-cue audio, bounded event/section scan; use explicit source pages for large mixes; no audio claim on an unmeasured stem. Nothing is uploaded or sent to an audio model.
 3. Preserve intentional pocket and familiar hooks. Pick **one** listening question; stage the smallest edit with `batch(dry_run:true)`. Take the cue's `audition` arguments, add that batch's `preview_id`, and call `audition_preview`. For a previously locked combination, omit start and bars to keep its protected range. The desktop offers the equivalent **Listening notes → Prepare A/B here** inside Co-Producer when a proposal is staged.
 4. Once status is ready, switch `original` / `proposed` at matched level in the same phrase. Ask the listener which works, including “no preference.” Discard an unconvincing idea. Only apply an approved, current preview; re-bounce the same settings to see what changed. Applying is one Undo step. A measurement is not a substitute for listening.
+
+### Background production review
+
+Use `analysis_job` in the desktop or headless host. A job takes a snapshot, measures the Master, continues through the selected stems and returns one combined report. The host removes scratch audio. To keep a WAV or render third-party plug-ins, use the existing supervised desktop bounce. In the desktop **Production review** panel, **Check song** and **Check loop** start the same jobs.
+
+Each line below is a separate tool call. Substitute actual track IDs, paths and returned tokens throughout this guide.
+
+```text
+analysis_job({"action":"start","range":"song","intent":{"genre":"experimental cloud rap","vocal_style":"singing and rapping","desired_density":"sparse","groove":"loose","texture":"nostalgic"},"groove_reference_track":44})
+analysis_job({"action":"status","job_id":"JOB"})
+analysis_job({"action":"cancel","job_id":"JOB"})
+analysis_job({"action":"resume","job_id":"JOB"})
+analysis_job({"action":"result","job_id":"JOB"})
+```
+
+Only cancel if you want to pause. Wait for `cancelled` before resuming. Poll with backoff while `pending`. Call `result` to check the current media contents and obtain `report`. A section check after an edit can use `analysis_job({"action":"start","start_tick":15360,"end_tick":23040,"stem_track_ids":[44,50]})`. Earlier DSP history still runs.
+
+| Input | Type and meaning |
+| --- | --- |
+| `action` | Required string. Use `start` with optional settings. For `status`, `result`, `cancel` or `resume` supply only the action and string `job_id`. |
+| Range | `range` can be `song`, `full` or `loop`. Omission uses the enabled loop or the song. Alternatively give both integer `start_tick` and exclusive `end_tick` within 24 hours. |
+| Coverage | `analyze_tracks` and `musical_review` default to true. `stem_scope` is `tracks` by default, also `buses` or `auto`. Alternatively use `stem_track_ids`, 1–128 distinct positive IDs. No manual offsets or output path. |
+| Rendering | Integer `sample_rate` from the rates in `tools/list` (default 48000), `format` of `float32` (default), `pcm24` or `pcm16`, `tail_secs` 0–30 (default 0.5), boolean `auto_plugin_tail`, `stem_render_mode` of `auto` or `full_graph`. |
+| Checks | Boolean `allow_missing_media` defaults to false. `true_peak_ceiling_dbtp` ranges from −24 to 0. Boolean `fresh` bypasses reuse. Combine with `stem_render_mode:"full_graph"` for verification. |
+| Musical context | Optional `intent` object with the five string fields above, plus a separate positive `groove_reference_track` ID. Synchronous musical reviews accept these too. Loose groove, sparse density and vocal intent focus the review. Genre and texture record context for listening. |
+
+The response gives `job_id`, `status`, `master_done`, `active_track`, `measured_ids`, `outstanding_ids`, `eligible`, `elapsed_seconds`, `cache_hit`, `master_cache_hit`, `cancel_requested` and `error`. Coverage fills in after the Master. One job runs at a time and the latest four IDs survive in the session. Resume a cancelled or failed job to reuse finished measurements. A stale job requires a new start. `partial` retains its Master media omission meaning. Failed stem attempts can coexist with a usable Master. Check `report.stem_failures` and `report.stem_coverage` before drawing conclusions.
+
+Read `report.musical_review.production.findings` for up to 32 prioritized questions. Each has `tracks`, absolute seconds, `range_ticks`, musical `positions`, a nullable frequency band, `evidence`, `severity`, `confidence`, `limitations`, `listen_for`, a `suggestion` with tuning ranges and an `audition` request. In a dynamic EQ suggestion the single center frequency describes the band. Pass the finding's **two band edges** to `stage_mix` and select one value for each setting. Bound the upper edge at 18 kHz. Listen before acting.
+
+- `production.profiles` shows sampled band shares, stereo and center occupancy, changes of dominant band and repeated attack peaks. `layer_similarity` compares the band distributions of co-active layers. Similar spectra can be deliberate.
+- `sections` compares rendered energy and tone. `musicianship` describes written timing, velocity, quiet attacks, repeated patterns, active parts, section entries and room for vocals. Output headroom cannot measure gain at a microphone input. The technical beat checklist remains separate.
+- A missing observation can mean sparse activity or limited measurement coverage. To inspect a return tail, request the return ID or buses explicitly and include the decay inside the musical range. Use shorter excerpts for long sessions.
+
+### Stage a mix change and compare it
+
+`stage_mix` retains previous proposals and returns an ordinary `preview_id` plus the expanded `proposed_edit`. It leaves the project unchanged until approval. Only target a dry vocal when the musician asks to process it. To open space around a singer, key a music layer from the voice.
+
+```text
+stage_mix({"workflow":"kick_bass","target_track":50,"trigger_track":44,"frequency_hz":[45,115],"key_hz":65,"maximum_reduction_db":2.5,"attack_ms":2,"hold_ms":20,"release_ms":110,"lookahead_ms":5})
+audition_preview({"action":"prepare","preview_id":"PREVIEW","start":"5.1.1","bars":2,"matched":true})
+audition_preview({"action":"status","preview_id":"PREVIEW"})
+audition_preview({"action":"original","preview_id":"PREVIEW"})
+audition_preview({"action":"proposed","preview_id":"PREVIEW"})
+```
+
+The desktop status includes `comparison.directions[].before_after`. Signed differences are proposed minus original. Read spectral percentage points, matched RMS, source true peak, LUFS, crest factor, correlation and mono loss. Missing values stay null. Only excursions above 0 dBTP receive an improved/regressed verdict. After listening, use **one** of `apply_preview({"preview_id":"PREVIEW"})` after approval or `discard_preview({"preview_id":"PREVIEW"})`. Applying makes one undo step. Respect verification and permission blockers. Repeat the section check to test the change.
+
+| Workflow | Additional inputs besides required string `workflow` and positive integer `target_track` |
+| --- | --- |
+| `kick_bass`, `duck` | Require positive `trigger_track`. Optional increasing `frequency_hz:[low,high]` in 20–18000 Hz with Q of 0.2–16. `key_hz` in 20–18000 selects a detector band. Omit to follow the cut. |
+| `vocal_space`, `harshness` | Same fields. Omit the trigger for internal detection. Default bands are 900–4000 and 3000–8000 Hz respectively. |
+| All four EQ workflows | `threshold_db` −80–0, `maximum_reduction_db` 0–24, `attack_ms` 0.1–200, `hold_ms` 0–500, `release_ms` 5–2000 and integer `lookahead_ms` 0 or 5. |
+| `transient` | `attack_db` and `sustain_db` −18–18, `sensitivity` 0–1, `output_db` −24–12. |
+| `bus_compression` | `threshold_db`, `attack_ms`, `release_ms` within the native compressor's controls. Starts at 2∶1. |
+| `shared_room` | `trigger_track` must identify an existing return with enabled native reverb. `send` is a linear level from 0 to 1. |
+
+For example, `stage_mix({"workflow":"shared_room","target_track":50,"trigger_track":72,"send":0.1})` stages a send. Direct native aliases are `dynamic_eq`, `dynamic_eq_ahead` and `transient_shaper`. Inspect their parameters and automate them like other built-ins. The detector follows actual audio when the beat changes. A Drum Rack has a stereo track output. Use a dedicated kick track for exact isolation, or filter a kit with `key_hz` and check for false triggers.
+
+
+### Make a sample from a recording or a bus
+
+`sound_design` requires a saved project and edit access. A start explicitly creates new files. It leaves existing media, tracks and plug-ins alone. Run one job at a time. Ask for status until it completes or returns an error. Use the exact returned `samples[].path` to map a result. The response also gives `frames`, `source_frames`, `sample_rate`, `transient_frames` and `recipe_path`.
+
+```text
+sound_design({"action":"start","sources":["<exact path from search_samples>"],"slice":true,"sensitivity":0.85,"max_slices":8,"fade_in_ms":1,"fade_out_ms":10})
+sound_design({"action":"status","job_id":"TAKE"})
+load_drum_rack_pad({"track":84,"pad":0,"sample_path":"<first returned path>"})
+sound_design({"action":"start","track_id":50,"start_tick":15360,"end_tick":19200,"stretch":3,"wow_cents":25,"grain_ms":80,"scatter_ms":70,"seed":22})
+sound_design({"action":"status","job_id":"SECOND_TAKE"})
+load_sampler_instrument({"track_id":85,"sample_path":"<new sample path>","root_note":"C4","play_mode":"gated"})
+```
+
+| Input | Type and bounds |
+| --- | --- |
+| `action` | `start` with settings, or `status` / `cancel` with just string `job_id`. Cancellation is cooperative. Poll for the outcome. |
+| Input choice | Either `sources`, an array of 1–8 authorized same-rate files mixed equally from frame zero, or positive integer `track_id` with integer `start_tick` and exclusive `end_tick`. A native track, group or return tap includes its history and omits Master processing. Each job allows 4 million input frames in total and 4 million output frames in total. |
+| Selection | `trim_start_ms` and exclusive `trim_end_ms` are positions in 0–120000. `slice` is boolean, `sensitivity` 0–1 and `max_slices` an integer 1–16. A limit keeps the earliest slices. `fade_in_ms` and `fade_out_ms` are 0–10000 per output. |
+| Time and pitch | Boolean `reverse`, `stretch` duration factor 0.125–8, `pitch_semitones` −24–24 and additional repitch ramp `pitch_end_semitones` −24–24. Repitch modulation can exhaust the source early. |
+| Movement | `drift_cents` and `wow_cents` 0–200, `flutter_cents` 0–100, `grain_ms` 5–500, `scatter_ms` 0–2000. Scatter defaults to half a grain when grain length is supplied. With only scatter, length defaults to 50 ms. Integer `seed` 0–4294967295 defaults to 1. |
+| Color | Integer `bits` 2–24 and `rate_divisor` 1–64 for sample and hold. Optional `lowpass_hz` 20–20000, `q` 0.2–12. |
+
+Each successful take has a unique `OverDAW-take-*` folder with WAVs and `recipe.json`. Track renders also keep `source.wav`. Keep the folder with the project. Recipes describe the settings and input locations. Copy external inputs separately to reproduce a recipe on another machine. To revise a take, start a new job with the updated settings.
+
+For a pitched mechanical sound, trim the recording, set `pitch_semitones:7`, `lowpass_hz:1700`, `q:6`, `fade_out_ms:90` and load the result into an existing sampler as above. For an alternate hook, resample its group for two bars with `reverse:true`, `grain_ms:120`, `scatter_ms:40`, `pitch_semitones:-5` and `seed:53`.
+
+On a **new** instrument track, `mount_plugin({"track":84,"plugin":"drum_rack","params":{"Variation pad":1,"Variation count":3,"Velocity selection":0}})` sets one consecutive variation group. Map different takes into zero-based slots 0, 1 and 2. Play the group's first pad for a round-robin cycle. Set **Velocity selection** to 1 for velocity layers. The group start is 1-based, count is capped at the remaining slots and defaults to one. Use ordinary batch review for rack edits and approve the sampler proposal separately.
+
+### Compare saved revisions or reference audio
+
+Use desktop `compare_reference` with a sibling project **filename** or the previously documented `sample_path` from a library search. Pause playback before preparing. The selected revision must use native devices. A review can line up two different parts without changing either timeline.
+
+```text
+compare_reference({"action":"prepare","revision_file":"Draft 3.overdaw.json","start":"9.1.1","bars":4,"reference_start_seconds":41.6,"blind":true,"reference_has_vocals":true})
+compare_reference({"action":"status"})
+compare_reference({"action":"a"})
+compare_reference({"action":"b"})
+compare_reference({"action":"reveal"})
+compare_reference({"action":"save_report"})
+compare_reference({"action":"stop"})
+```
+
+- `prepare` takes exactly one string `revision_file` or `sample_path`. Give a musical `start` and integer `bars` 1–8, up to 30 seconds. Optional nonnegative `reference_start_seconds` defaults to the same song time and rounds to a tick for projects. `blind` and `reference_has_vocals` are optional booleans.
+- Other calls take only `action`. Poll `status` until ready. Switch `current` / `reference` or blind `a` / `b`. Use `reveal` to see the blind assignment and measurements. `stop_playback` keeps the comparison. `stop` releases it.
+- Read `reference_minus_current` and the two `*_texture` fields for source level, matched RMS, dynamics, balance, stereo, transient density, median peak gap and eight equal energy slices. `current_score` and `revision_score` describe the written parts and timing for projects. No artistic grade is computed. Audio peaks can include the singer. Vocal context limits interpretation and does not isolate a backing track.
+- In Edit mode `save_report` creates a unique `OverDAW-comparison-*.json` beside the saved project and returns its path. Reveal a blind comparison first. This is a historical measurement snapshot, including any unsaved edits when prepared. Re-prepare to hear the pair again after closing it or changing linked files.

@@ -45,6 +45,9 @@ const PARAMS: &[ParamSpec] = &[
     ParamSpec::new(17, "Filter Cutoff", 40.0, 20000.0, 20000.0, Unit::Hertz),
     ParamSpec::new(18, "Filter Res", 0.0, 0.9, 0.0, Unit::Plain),
     ParamSpec::new(19, "Master Level", -24.0, 6.0, 0.0, Unit::Decibels),
+    ParamSpec::new(20, "Variation pad", 1., 16., 1., Unit::Plain),
+    ParamSpec::new(21, "Variation count", 1., 16., 1., Unit::Plain),
+    ParamSpec::new(22, "Velocity selection", 0., 1., 0., Unit::Percent),
 ];
 
 /// Pad configuration without PCM, for fast UI inspection.
@@ -668,6 +671,7 @@ impl PadSlot {
 struct RackVoice {
     active: bool,
     pad: usize,
+    trigger: usize,
     note_id: Option<u32>,
     pos: f64,
     vel: f32,
@@ -687,6 +691,7 @@ impl RackVoice {
         Self {
             active: false,
             pad: 0,
+            trigger: 0,
             note_id: None,
             pos: 0.0,
             vel: 0.0,
@@ -723,6 +728,8 @@ fn hermite(pcm: &[f32], frame: f64, channel: usize, start: usize, end: usize) ->
 }
 
 pub struct DrumRack {
+    variations: (usize, usize, bool),
+    cycle: usize,
     sample_rate: f32,
     pads: [PadSlot; PAD_COUNT],
     voices: [RackVoice; MAX_VOICES],
@@ -741,7 +748,13 @@ impl DrumRack {
 
     /// Starts one voice, choking the pad's group and stealing the quietest
     /// voice when all are busy.
-    fn start_voice(&mut self, pad_index: usize, velocity: f32, note_id: Option<u32>) {
+    fn start_voice(
+        &mut self,
+        trigger: usize,
+        pad_index: usize,
+        velocity: f32,
+        note_id: Option<u32>,
+    ) {
         let pad = &self.pads[pad_index];
         if pad.frames() == 0 {
             return;
@@ -776,6 +789,7 @@ impl DrumRack {
         let mut voice = RackVoice::idle();
         voice.active = true;
         voice.pad = pad_index;
+        voice.trigger = trigger;
         voice.note_id = note_id;
         voice.vel = velocity.clamp(0.0, 1.0);
         voice.env = 1.0;
@@ -800,6 +814,15 @@ impl DrumRack {
 }
 
 impl Kernel for DrumRack {
+    const LEGACY_PARAM_COUNT: Option<usize> = Some(20);
+    fn before_attack(&mut self, p: &[f32]) {
+        let base = p[20].round().clamp(1., 16.) as usize - 1;
+        self.variations = (
+            base,
+            (p[21].round() as usize).clamp(1, PAD_COUNT - base),
+            p[22] >= 0.5,
+        );
+    }
     const INFO: PluginInfo = PluginInfo {
         id: crate::DRUM_RACK_ID,
         name: "OverDAW Drum Rack",
@@ -813,6 +836,8 @@ impl Kernel for DrumRack {
     fn new(sample_rate: f32, _max_frames: usize) -> Self {
         Self {
             sample_rate,
+            variations: (0, 1, false),
+            cycle: 0,
             pads: std::array::from_fn(|_| PadSlot::default()),
             voices: [RackVoice::idle(); MAX_VOICES],
             filter_l: Svf::default(),
@@ -821,6 +846,7 @@ impl Kernel for DrumRack {
     }
 
     fn reset(&mut self) {
+        self.cycle = 0;
         for voice in &mut self.voices {
             *voice = RackVoice::idle();
         }
@@ -889,7 +915,24 @@ impl Kernel for DrumRack {
         if !self.pad_audible(&self.pads[pad_index], any_solo) {
             return;
         }
-        self.start_voice(pad_index, velocity, note_id);
+        let (base, count, by_velocity) = self.variations;
+        let mut chosen = pad_index;
+        if pad_index == base && count > 1 {
+            let offset = if by_velocity {
+                (velocity.clamp(0., 1.) * count as f32) as usize
+            } else {
+                let offset = self.cycle % count;
+                self.cycle = self.cycle.wrapping_add(1);
+                offset
+            };
+            let candidate = base + offset.min(count - 1);
+            if self.pads[candidate].frames() > 0
+                && self.pad_audible(&self.pads[candidate], any_solo)
+            {
+                chosen = candidate;
+            }
+        }
+        self.start_voice(pad_index, chosen, velocity, note_id);
     }
 
     fn note_off(&mut self, key: u8) {
@@ -901,12 +944,13 @@ impl Kernel for DrumRack {
             return;
         };
         let pad_index = usize::from(offset);
-        if pad_index >= PAD_COUNT || self.pads[pad_index].one_shot {
+        if pad_index >= PAD_COUNT {
             return;
         }
         for voice in &mut self.voices {
             if voice.active
-                && voice.pad == pad_index
+                && voice.trigger == pad_index
+                && !self.pads[voice.pad].one_shot
                 && note_id.is_none_or(|id| voice.note_id == Some(id))
             {
                 voice.release = true;
@@ -1170,6 +1214,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn variation_selection_restarts_and_follows_velocity() {
+        let state = update_pad_in_state(
+            &state_with_pad(100),
+            1,
+            &pad_meta(100, 48000),
+            Some((48000, &[0.1; 100], &[0.1; 100])),
+        );
+        let mut rack = DrumRack::new(48000., 512);
+        rack.load_extra(&state);
+        let mut p = [0.; 24];
+        p[20] = 1.;
+        p[21] = 2.;
+        rack.before_attack(&p);
+        assert_no_alloc(|| {
+            for vel in [0.5, 0.5, 0.5] {
+                rack.note_on(RACK_BASE_KEY, vel);
+            }
+            assert_eq!(
+                [rack.voices[0].pad, rack.voices[1].pad, rack.voices[2].pad],
+                [0, 1, 0]
+            );
+            rack.reset();
+            p[22] = 1.;
+            rack.before_attack(&p);
+            rack.note_on(RACK_BASE_KEY, 1.);
+            rack.note_on(RACK_BASE_KEY, 0.1);
+            assert_eq!([rack.voices[0].pad, rack.voices[1].pad], [1, 0]);
+        });
+    }
     #[test]
     fn drum_rack_render_is_allocation_free_and_audible() {
         let state = state_with_pad(4_800);

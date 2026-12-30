@@ -3,6 +3,8 @@
 
 mod cases;
 mod compare;
+#[cfg(test)]
+mod production;
 mod run;
 mod serve;
 
