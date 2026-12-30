@@ -614,15 +614,29 @@ impl DawApp {
 mod tests {
     use super::*;
 
+    // These tests check the result of real background work, not its speed.
+    // Wait on the worker's actual message, then hand it to the same
+    // nonblocking poll that the UI uses. The timeout is only a hang guard.
+    fn completed_clip_result(app: &DawApp) -> ClipResult {
+        app.clip_process
+            .as_ref()
+            .expect("clip job queued")
+            .result
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("clip worker must send a result")
+    }
+
+    fn deliver_clip_result(app: &mut DawApp, result: ClipResult) {
+        let (tx, rx) = mpsc::channel();
+        tx.send(result).unwrap();
+        app.clip_process.as_mut().expect("clip job queued").result = rx;
+        app.poll_clip_process(0.1);
+        assert!(app.clip_process.is_none(), "completed clip job consumed");
+    }
+
     fn finish_clip_job(app: &mut DawApp) {
-        for _ in 0..300 {
-            app.poll_clip_process(0.1);
-            if app.clip_process.is_none() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        panic!("clip edit did not finish");
+        let result = completed_clip_result(app);
+        deliver_clip_result(app, result);
     }
 
     #[test]
@@ -706,6 +720,13 @@ mod tests {
         assert!(app.clip_process.is_some());
         app.project.transport.bpm += 10.0;
         finish_clip_job(&mut app);
+        // A failed render would also leave the source untouched; require
+        // the stale-tempo rejection, not merely an unchanged file path.
+        assert!(
+            app.status_messages_for_test()
+                .iter()
+                .any(|s| s.contains("clips or tempo changed"))
+        );
         assert_eq!(
             app.project.audio_clip(track, id).unwrap().file_path,
             "take.wav"
@@ -839,14 +860,7 @@ mod tests {
         }
         app.request_clip_process(ClipProcess::Stretch(150), &[(track, id)], 0.0);
         assert!(app.clip_process.is_some(), "job queued");
-        for _ in 0..300 {
-            app.poll_clip_process(0.1);
-            if app.clip_process.is_none() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(app.clip_process.is_none(), "job completed");
+        finish_clip_job(&mut app);
         let clip = app.project.audio_clip(track, id).unwrap();
         assert_ne!(clip.file_path, "take.wav", "points at the rendered file");
         assert_eq!(clip.offset_secs, 0.0);
@@ -873,14 +887,7 @@ mod tests {
         app.request_clip_process(ClipProcess::Stretch(200), &[(track, id)], 0.0);
         assert!(app.clip_process.is_some());
         app.project.transport.bpm = 60.0;
-        for _ in 0..300 {
-            app.poll_clip_process(0.1);
-            if app.clip_process.is_none() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(app.clip_process.is_none());
+        finish_clip_job(&mut app);
         assert_eq!(app.project.audio_clip(track, id), Some(&original));
         assert_eq!(app.edits.undo_len(), undo);
         assert!(
@@ -915,14 +922,7 @@ mod tests {
         }
         app.request_clip_process(ClipProcess::Stretch(150), &[(track, id)], 0.0);
         assert!(app.clip_process.is_some(), "job queued");
-        for _ in 0..300 {
-            app.poll_clip_process(0.1);
-            if app.clip_process.is_none() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(app.clip_process.is_none(), "job completed");
+        finish_clip_job(&mut app);
         let clip = app.project.audio_clip(track, id).unwrap();
         assert_eq!(clip.length_ticks, 5_760, "3840 ticks at 150%");
         assert_eq!(
@@ -947,14 +947,7 @@ mod tests {
         // must be dropped as stale, never applied (or panicked on).
         let rendered = app.project.audio_clip(track, id).unwrap().clone();
         app.project.track_mut(track).unwrap().frozen = Some(rendered);
-        for _ in 0..300 {
-            app.poll_clip_process(0.1);
-            if app.clip_process.is_none() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(app.clip_process.is_none(), "job completed");
+        finish_clip_job(&mut app);
         let clip = app
             .project
             .track(track)
@@ -996,14 +989,7 @@ mod tests {
         }
         app.request_clip_process(ClipProcess::Normalize, &[(track, id)], 0.0);
         assert!(app.clip_process.is_some(), "job queued");
-        for _ in 0..300 {
-            app.poll_clip_process(0.1);
-            if app.clip_process.is_none() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(app.clip_process.is_none(), "job completed");
+        finish_clip_job(&mut app);
         let clip = app.project.audio_clip(track, id).unwrap();
         assert_eq!(clip.offset_secs, 0.0);
         assert_eq!(clip.source_window_secs, Some(1.0));
@@ -1023,63 +1009,36 @@ mod tests {
 
     #[test]
     fn frozen_stale_completion_deletes_rendered_file() {
-        // Another copy of this suite may be running against the same folder.
-        let name = format!("FrozenStale {}", std::process::id());
-        let prefix = format!("{name} Reverse ");
+        let dir = tempfile::tempdir().unwrap();
         let mut app = crate::DawApp::new();
+        app.doc.path = Some(dir.path().join("Song.overdaw"));
         let track = app.project.tracks[0].id;
         let id = app
             .project
-            .add_audio_clip(track, &name, "take.wav", 0, 960)
+            .add_audio_clip(track, "Frozen stale", "take.wav", 0, 960)
             .unwrap();
         app.audio_cache.insert("take.wav", source(2_000));
-        let dir = crate::recording::recordings_dir(None);
-        let wav_names = |dir: &std::path::Path| {
-            let mut names = std::collections::HashSet::new();
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let path = entry.path();
-                    // The recordings dir is shared with concurrently
-                    // running tests; only this test's uniquely named render counts.
-                    let ours = path
-                        .file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.starts_with(&prefix));
-                    if ours && path.extension().is_some_and(|ext| ext == "wav") {
-                        names.insert(path);
-                    }
-                }
-            }
-            names
-        };
-        let before = wav_names(&dir);
         app.request_clip_process(ClipProcess::Reverse, &[(track, id)], 0.0);
         assert!(app.clip_process.is_some(), "job queued");
-        // Wait for the worker's rendered file to appear.
-        let mut rendered_path = None;
-        for _ in 0..200 {
-            if let Some(path) = wav_names(&dir).difference(&before).next() {
-                rendered_path = Some(path.clone());
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        let rendered_path = rendered_path.expect("worker wrote its render file");
-        // Freeze while the result is in flight, then poll it in.
+
+        // Hold the real completed result before the UI can consume it: no
+        // directory polling, partial WAV observation or other test's render.
+        let result = completed_clip_result(&app);
+        let ClipResult::Processed(ClipProcess::Reverse, outputs) = &result else {
+            panic!("expected reverse result");
+        };
+        let [Ok(output)] = outputs.as_slice() else {
+            panic!("expected one successfully rendered clip");
+        };
+        let rendered_path = output.file.to_path_buf();
+        assert!(rendered_path.is_file(), "worker wrote its render file");
+
         let rendered_clip = app.project.audio_clip(track, id).unwrap().clone();
         app.project.track_mut(track).unwrap().frozen = Some(rendered_clip);
-        for _ in 0..300 {
-            app.poll_clip_process(0.1);
-            if app.clip_process.is_none() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
-        }
-        assert!(app.clip_process.is_none(), "job completed");
+        deliver_clip_result(&mut app, result);
         assert!(
             !rendered_path.exists(),
             "stale frozen completion must delete its render, not keep it: {rendered_path:?}"
         );
-        let _ = std::fs::remove_file(&rendered_path);
     }
 }
