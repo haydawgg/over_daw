@@ -324,17 +324,36 @@ impl Job {
     }
 }
 
+/// Background work hosts only OverDAW's own devices. Name a plug-in that
+/// stops it and a way round that the app offers.
 pub fn require_native(p: &Project) -> Result<(), String> {
-    if p.tracks
+    let mut others = p
+        .tracks
         .iter()
-        .flat_map(|t| t.clap_instrument.iter().chain(&t.clap_effects))
-        .chain(&p.master_effects)
-        .any(|fx| !daw_engine::clap_host::is_builtin_bundle(Path::new(&fx.bundle_path)))
-    {
-        return Err("Background analysis supports native devices only. Use the supervised desktop bounce for external plugins.".into());
-    }
-    Ok(())
+        .flat_map(|t| {
+            let chain = t.clap_instrument.iter().chain(&t.clap_effects);
+            chain.map(|fx| (t.name.as_str(), fx))
+        })
+        .chain(p.master_effects.iter().map(|fx| ("the master", fx)))
+        .filter(|(_, fx)| !daw_engine::clap_host::is_builtin_bundle(Path::new(&fx.bundle_path)));
+    let Some((place, fx)) = others.next() else {
+        return Ok(());
+    };
+    let name = match fx.plugin_name.as_str() {
+        "" => &fx.plugin_id,
+        name => name,
+    };
+    let more = match others.count() {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    Err(format!(
+        "This doesn't work with other companies' plug-ins yet, and the song has {name} on {place}{more}. \
+         Right-click a track and choose Bounce in Place to turn it into audio without its plug-ins, \
+         or remove the plug-in. Undo brings it back afterwards."
+    ))
 }
+
 /// The song with the saved value of every automated plug-in parameter blanked.
 /// Playback writes the lane's current value into the plug-in's saved state,
 /// so that value depends on where playback stopped. A render takes it from
@@ -689,5 +708,30 @@ mod tests {
         let mut p = song.clone();
         p.tracks[0].clap_effects[0].state_blob = state(0.7, 0.5);
         assert!(!same_song(&song, &p));
+    }
+    #[test]
+    fn other_companies_plugins_are_named_with_a_way_round() {
+        let mut h = TestHost::default();
+        let plugin = |name: &str| daw_core::ClapPluginConfig {
+            plugin_id: "com.vendor.device".into(),
+            plugin_name: name.into(),
+            bundle_path: "/plugins/Vendor.clap".into(),
+            ..Default::default()
+        };
+        h.project.tracks[0].name = "Kick".into();
+        h.project.tracks[0]
+            .clap_effects
+            .push(plugin("Vendor Reverb"));
+        let refusal = |h: &mut TestHost| {
+            call_tool(h, "analysis_job", &json!({"action":"start"})).unwrap_err()
+        };
+        let one = refusal(&mut h);
+        assert!(one.contains("has Vendor Reverb on Kick. "), "{one}");
+        assert!(one.contains("Bounce in Place"), "{one}");
+        h.project.master_effects.push(plugin("Vendor Limiter"));
+        assert!(refusal(&mut h).contains("on Kick and 1 more. "));
+        h.project.tracks[0].clap_effects.clear();
+        h.project.master_effects[0].plugin_name.clear();
+        assert!(refusal(&mut h).contains("com.vendor.device on the master. "));
     }
 }
