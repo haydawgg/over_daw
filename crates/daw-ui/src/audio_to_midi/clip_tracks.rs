@@ -441,15 +441,22 @@ mod tests {
     }
 
     fn finish(app: &mut DawApp) {
-        assert!(app.audio_to_midi.is_running());
-        for _ in 0..1000 {
-            app.poll_audio_to_midi(1.);
-            if !app.audio_to_midi.is_running() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        panic!("clip worker did not finish");
+        let job = app
+            .audio_to_midi
+            .clip_tracks
+            .as_mut()
+            .expect("clip worker queued");
+        // The real separator renders and writes six WAVs. Test the resulting
+        // edit, not whether all that work fits a five-second runner budget.
+        let result = job
+            .result
+            .recv_timeout(std::time::Duration::from_secs(120))
+            .expect("clip worker must deliver its result");
+        let (tx, ready) = mpsc::channel();
+        tx.send(result).unwrap();
+        job.result = ready;
+        app.poll_audio_to_midi(1.);
+        assert!(!app.audio_to_midi.is_running(), "clip result consumed");
     }
 
     #[test]
