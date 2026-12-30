@@ -1553,32 +1553,41 @@ mod tests {
 
     #[test]
     fn the_view_menu_reaches_all_four_workspaces() {
-        let mut header = Header::new(1440.);
-        for (label, workspace) in [
-            ("Patterns", Workspace::Patterns),
-            ("Mixer", Workspace::Mix),
-            ("Perform", Workspace::Perform),
-            ("Arrangement", Workspace::Arrange),
-        ] {
-            header.click("View");
-            // The header has tabs with the same names, all to the right.
-            let at = header
-                .nodes
-                .iter()
-                .filter(|(text, ..)| text == label || text.starts_with(&format!("{label} Ctrl")))
-                .min_by(|a, b| a.2.left().total_cmp(&b.2.left()))
-                .unwrap_or_else(|| panic!("no {label} in {:?}", header.labels()))
-                .2
-                .center();
-            for event in [
-                egui::Event::PointerMoved(at),
-                press_at(at, true),
-                press_at(at, false),
+        use egui::os::OperatingSystem::{Mac, Windows};
+        // Menu items end with their shortcut, which each system writes its own way.
+        for os in [Windows, Mac] {
+            let mut header = Header::new(1440.);
+            header.ctx.set_os(os);
+            for (label, command, workspace) in [
+                ("Patterns", None, Workspace::Patterns),
+                ("Mixer", Some(Id::Mixer), Workspace::Mix),
+                ("Perform", None, Workspace::Perform),
+                ("Arrangement", Some(Id::Arrangement), Workspace::Arrange),
             ] {
-                header.frame(vec![event]);
+                header.click("View");
+                let item = command.map_or_else(
+                    || label.to_owned(),
+                    |id| format!("{label} {}", id.shortcut(&header.ctx)),
+                );
+                // The header has tabs with the same names, all to the right.
+                let at = header
+                    .nodes
+                    .iter()
+                    .filter(|(text, ..)| *text == item)
+                    .min_by(|a, b| a.2.left().total_cmp(&b.2.left()))
+                    .unwrap_or_else(|| panic!("no {item} in {:?}", header.labels()))
+                    .2
+                    .center();
+                for event in [
+                    egui::Event::PointerMoved(at),
+                    press_at(at, true),
+                    press_at(at, false),
+                ] {
+                    header.frame(vec![event]);
+                }
+                header.frame(vec![]);
+                assert!(header.app.workspace() == workspace, "{os:?}: {label}");
             }
-            header.frame(vec![]);
-            assert!(header.app.workspace() == workspace, "{label}");
         }
     }
 
