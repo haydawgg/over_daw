@@ -148,6 +148,28 @@ pub(super) fn stage(
 mod tests {
     use super::*;
     #[test]
+    fn compressor_schema_respects_the_native_controls_without_limiting_eq() {
+        let valid = |args: Value| {
+            crate::validate::validate_tool_args("stage_mix", args.as_object().unwrap()).is_ok()
+        };
+        for (key, value) in [
+            ("attack_ms", 150),
+            ("threshold_db", -70),
+            ("release_ms", 1500),
+            ("release_ms", 5),
+        ] {
+            let mut args = json!({"workflow":"bus_compression","target_track":1});
+            args[key] = json!(value);
+            assert!(!valid(args.clone()));
+            args["workflow"] = json!("harshness");
+            assert!(valid(args));
+        }
+        assert!(valid(
+            json!({"workflow":"bus_compression","target_track":1,"attack_ms":100,"threshold_db":-60,"release_ms":1000})
+        ));
+    }
+
+    #[test]
     fn selective_duck_is_staged_reversible_and_acyclic() {
         let mut h = tests_host();
         let before = h.project.clone();
