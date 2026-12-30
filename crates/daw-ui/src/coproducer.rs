@@ -14,6 +14,7 @@ mod access;
 mod audition;
 mod bounce;
 mod presence;
+mod production_review;
 mod samples;
 mod search;
 
@@ -463,7 +464,8 @@ impl DawApp {
         let reviewing = matches!(
             env.request.params["name"].as_str(),
             Some(
-                "import_midi_clip"
+                "stage_mix"
+                    | "import_midi_clip"
                     | "choose_clip_take"
                     | "edit_midi_expression"
                     | "write_pitch_glide"
@@ -614,6 +616,7 @@ impl DawApp {
                     }
                     Review => {
                         self.draw_production_status(ui);
+                        self.draw_production_review(ui);
                         if self.latest_coproducer_bounce().is_none() {
                             ui.label(
                                 "Preview a suggestion in Ideas to compare it with the original.",
@@ -772,6 +775,10 @@ impl DawApp {
         if self.coproducer.read_only {
             return Err("Co-Producer is currently in Read-Only Lock mode".to_owned());
         }
+        self.coproducer_snapshot_guard()
+    }
+
+    fn coproducer_snapshot_guard(&self) -> Result<(), String> {
         if self.recording.timing_locked() {
             return Err("User is currently recording; retry after recording finishes".to_owned());
         }
@@ -882,6 +889,10 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
 
     fn prepare_preview(&mut self) -> Result<(), String> {
         self.app.coproducer_mutation_guard()?;
+        self.prepare_analysis()
+    }
+    fn prepare_analysis(&mut self) -> Result<(), String> {
+        self.app.coproducer_snapshot_guard()?;
         let failures = self.app.snapshot_all_clap_states_into_project();
         if let Some(message) = crate::clap_sync::snapshot_abort_message(&failures) {
             return Err(message);
