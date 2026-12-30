@@ -741,8 +741,57 @@ fn hermite(pcm: &[f32], frame: f64, channel: usize, start: usize, end: usize) ->
     ((c3 * frac + c2) * frac + c1) * frac + y1
 }
 
+/// Shared selection for playback and the score's Drum Rack analysis.
+/// The caller checks the trigger's mute/solo state before selecting.
+#[derive(Clone, Copy)]
+pub struct RackVariations {
+    base: usize,
+    count: usize,
+    by_velocity: bool,
+}
+
+impl RackVariations {
+    pub fn new(pad: f32, count: f32, velocity: f32) -> Self {
+        let base = (pad.round() as usize).clamp(1, PAD_COUNT) - 1;
+        Self {
+            base,
+            count: (count.round() as usize).clamp(1, PAD_COUNT - base),
+            by_velocity: velocity >= 0.5,
+        }
+    }
+
+    pub fn round_robin_key(self) -> Option<u8> {
+        (!self.by_velocity && self.count > 1).then_some(RACK_BASE_KEY + self.base as u8)
+    }
+
+    pub fn select(
+        self,
+        trigger: usize,
+        velocity: f32,
+        cycle: &mut usize,
+        available: impl FnOnce(usize) -> bool,
+    ) -> usize {
+        if trigger != self.base || self.count == 1 {
+            return trigger;
+        }
+        let offset = if self.by_velocity {
+            (velocity.clamp(0., 1.) * self.count as f32) as usize
+        } else {
+            let offset = *cycle % self.count;
+            *cycle = cycle.wrapping_add(1);
+            offset
+        };
+        let candidate = self.base + offset.min(self.count - 1);
+        if available(candidate) {
+            candidate
+        } else {
+            trigger
+        }
+    }
+}
+
 pub struct DrumRack {
-    variations: (usize, usize, bool),
+    variations: RackVariations,
     cycle: usize,
     sample_rate: f32,
     pads: [PadSlot; PAD_COUNT],
@@ -830,12 +879,7 @@ impl DrumRack {
 impl Kernel for DrumRack {
     const LEGACY_PARAM_COUNT: Option<usize> = Some(20);
     fn before_attack(&mut self, p: &[f32]) {
-        let base = p[20].round().clamp(1., 16.) as usize - 1;
-        self.variations = (
-            base,
-            (p[21].round() as usize).clamp(1, PAD_COUNT - base),
-            p[22] >= 0.5,
-        );
+        self.variations = RackVariations::new(p[20], p[21], p[22]);
     }
     const INFO: PluginInfo = PluginInfo {
         id: crate::DRUM_RACK_ID,
@@ -850,7 +894,7 @@ impl Kernel for DrumRack {
     fn new(sample_rate: f32, _max_frames: usize) -> Self {
         Self {
             sample_rate,
-            variations: (0, 1, false),
+            variations: RackVariations::new(1., 1., 0.),
             cycle: 0,
             pads: std::array::from_fn(|_| PadSlot::default()),
             voices: [RackVoice::idle(); MAX_VOICES],
@@ -929,23 +973,12 @@ impl Kernel for DrumRack {
         if !self.pad_audible(&self.pads[pad_index], any_solo) {
             return;
         }
-        let (base, count, by_velocity) = self.variations;
-        let mut chosen = pad_index;
-        if pad_index == base && count > 1 {
-            let offset = if by_velocity {
-                (velocity.clamp(0., 1.) * count as f32) as usize
-            } else {
-                let offset = self.cycle % count;
-                self.cycle = self.cycle.wrapping_add(1);
-                offset
-            };
-            let candidate = base + offset.min(count - 1);
-            if self.pads[candidate].frames() > 0
-                && self.pad_audible(&self.pads[candidate], any_solo)
-            {
-                chosen = candidate;
-            }
-        }
+        let chosen = self
+            .variations
+            .select(pad_index, velocity, &mut self.cycle, |candidate| {
+                let pad = &self.pads[candidate];
+                pad.frames() > 0 && !pad.muted && (!any_solo || pad.solo)
+            });
         self.start_voice(pad_index, chosen, velocity, note_id);
     }
 

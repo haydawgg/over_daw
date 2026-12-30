@@ -233,6 +233,24 @@ pub(super) fn listen_cues(p: &Project, bounds: (u64, u64), stems: &[Stem]) -> Ve
         .map(|(_, v)| v)
         .collect()
 }
+
+/// Cover a half-open finding without adding a bar for a release on a downbeat.
+pub(super) fn audition_window(
+    meter: &daw_core::SignatureMap,
+    lower_bound: u64,
+    a: u64,
+    b: u64,
+) -> (u64, u64) {
+    let first_bar = meter.bar_index(a);
+    let last_bar = meter.bar_index(b.saturating_sub(1).max(a));
+    let begin = meter.bar_tick(first_bar).max(lower_bound);
+    let mut bars = (last_bar.saturating_sub(first_bar) + 1).clamp(1, 8);
+    if meter.shift_bars(begin, bars as i64) < b && bars < 8 {
+        bars += 1;
+    }
+    (begin, bars)
+}
+
 pub(super) fn report(
     p: &Project,
     bounds: (u64, u64),
@@ -276,14 +294,7 @@ pub(super) fn report(
                 .max(bounds.0);
             (begin, 2u64)
         } else {
-            let first_bar = meter.bar_index(a);
-            let last_bar = meter.bar_index(b.saturating_sub(1).max(a));
-            let begin = meter.bar_tick(first_bar).max(bounds.0);
-            let mut bars = (last_bar.saturating_sub(first_bar) + 1).clamp(1, 8);
-            if meter.shift_bars(begin, bars as i64) < b && bars < 8 {
-                bars += 1;
-            }
-            (begin, bars)
+            audition_window(&meter, bounds.0, a, b)
         };
         cue["audition"] =
             json!({"action":"prepare","start":format!("{begin}t"),"bars":bars,"matched":true});

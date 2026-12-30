@@ -84,7 +84,11 @@ impl DawApp {
                 ui.weak("Last rendered snapshot · listen in context before changing a layer.");
                 let review = &report["musical_review"];
                 ui.push_id("job-mix", |ui| bounce::draw_report(ui, &report));
-                if review["production"]["sustained_overlaps_checked"] == false {
+                if review["production"]["sustained_overlaps_checked"] == false
+                    && review["production"]["pairs_checked"]
+                        .as_u64()
+                        .is_some_and(|n| n > 0)
+                {
                     ui.weak("Too long to check for overlapping sounds at once. Loop a section and choose Check loop.");
                 }
                 for (i, cue) in review["production"]["findings"]

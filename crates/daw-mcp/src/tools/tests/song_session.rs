@@ -479,3 +479,92 @@ fn repeated_glide_respects_a_bend_inherited_from_the_previous_cycle() {
         "authored reset at each cycle start"
     );
 }
+
+#[test]
+fn rack_reports_follow_velocity_and_round_robin_across_the_review_boundary() {
+    for velocity in [0, 1] {
+        let mut h = empty();
+        let t = h.project.add_track("Variation Rack").unwrap();
+        call(&mut h,"mount_plugin",json!({"track":t,"plugin":"drum_rack","params":{"Variation count":2,"Velocity selection":velocity}})).unwrap();
+        let cfg = h
+            .project
+            .track_mut(t)
+            .unwrap()
+            .clap_instrument
+            .as_mut()
+            .unwrap();
+        cfg.state_blob = daw_plugins::update_pad_in_state(
+            &cfg.state_blob,
+            1,
+            &daw_plugins::DrumPadMeta {
+                name: "Snare".into(),
+                ..Default::default()
+            },
+            Some((48000, &[0.2; 480], &[0.2; 480])),
+        )
+        .into();
+        let c = h.project.add_clip(t, "Vel", 0, 3840).unwrap();
+        // The low hit selects the empty base. The second selects the snare.
+        for (start, vel) in [(120, 30), (1100, 120)] {
+            h.project.add_note(t, c, 36, vel, start, 120).unwrap();
+        }
+        let rep = call(&mut h, "beat_report", json!({})).unwrap();
+        let inactive = rep["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["code"] == "inactive_rack_hits")
+            .unwrap();
+        assert_eq!(inactive["empty_pad_hits"], 1);
+        let mut details = Value::Null;
+        crate::tools::beat_report::review::review_events(
+            &h.project,
+            960,
+            1920,
+            &Value::Null,
+            None,
+            &mut details,
+        );
+        assert_eq!(details["groove"]["instruments"][0]["instrument"], "snare");
+        assert_eq!(details["groove"]["instruments"][0]["attacks"], 1);
+    }
+}
+
+#[test]
+fn return_tail_is_analyzed_even_when_the_source_clip_has_ended() {
+    let mut h = empty();
+    h.project.transport.bpm = 120.;
+    let t = h.project.add_track("Keys").unwrap();
+    let bus = h.project.add_return_track("Space").unwrap();
+    assert!(h.project.set_send_level(t, bus, 1.));
+    call(
+        &mut h,
+        "mount_plugin",
+        json!({"track":bus,"slot":"effect","plugin":"reverb","params":{"Size":0.95,"Mix":1.0}}),
+    )
+    .unwrap();
+    let c = h.project.add_clip(t, "Keys", 0, 960).unwrap();
+    for note in [48, 60, 64, 67] {
+        h.project.add_note(t, c, note, 120, 0, 920).unwrap();
+    }
+    h.project.transport.loop_region = daw_core::LoopRegion {
+        enabled: true,
+        start_tick: 960,
+        end_tick: 1920,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let args = json!({"range":"loop","tail_secs":0,"stem_track_ids":[bus],"musical_review":true,"output_path":dir.path().join("out.wav"),"format":"float32"});
+    let r =
+        crate::analysis::bounce_and_analyze_project(&h.project, None, args.as_object().unwrap())
+            .unwrap();
+    assert_eq!(r["buses"][0]["has_content_in_range"], false);
+    let production = &r["musical_review"]["production"];
+    assert_eq!(production["profiles"][0]["track_id"], bus);
+    assert!(
+        production["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["type"] == "reverb_buildup")
+    );
+}

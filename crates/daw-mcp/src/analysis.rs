@@ -712,8 +712,11 @@ fn bounce_with_stem_renderers(
             // local spectra only over aligned, musical-range FFT windows.
             // Reuse the existing spectrum pass for the normal no-tail case.
             let local_frames = (review_frames as usize).min(stem_audio.frame_count());
+            // A return or insert can still be sounding in a gap between
+            // clips. Inspect its rendered samples inside the musical range,
+            // excluding the optional export tail below.
             let compare =
-                (!is_bus || musical_review) && is_audible && has_content_in_range && !dry_silent;
+                is_audible && !dry_silent && (musical_review || (!is_bus && has_content_in_range));
             let count = if musical_review {
                 review_windows(local_frames)
             } else {

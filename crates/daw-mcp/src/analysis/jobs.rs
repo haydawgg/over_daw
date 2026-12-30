@@ -76,6 +76,20 @@ impl Drop for Job {
 pub struct Jobs(VecDeque<Job>);
 
 impl Jobs {
+    /// The desktop can follow selection without an edit. Only synchronize
+    /// those arm flags, never other changes in the live project.
+    pub(crate) fn sync_followed_arming(&mut self, live: &Project) {
+        for job in &mut self.0 {
+            for track in &mut job.snapshot.tracks {
+                if let Some(current) = live.track(track.id)
+                    && track.armed != current.armed
+                {
+                    track.armed = current.armed;
+                }
+            }
+        }
+    }
+
     /// Snapshot for the desktop review panel. Measurements remain explicitly
     /// historical until result verifies the current media bytes.
     pub fn latest(&self, revision: (u64, u64)) -> Option<(Value, Option<Arc<Value>>)> {
@@ -617,6 +631,23 @@ mod tests {
         assert_eq!(stale["status"], "stale");
         assert!(stale.get("report").is_none());
     }
+    #[test]
+    fn automatic_record_arm_follows_selection_without_expiring_analysis() {
+        let mut h = TestHost::default();
+        let start = call(
+            &mut h,
+            json!({"action":"start","start_tick":0,"end_tick":240,"analyze_tracks":false,"tail_secs":0}),
+        );
+        let id = &start["job_id"];
+        assert_eq!(finish(&mut h, id)["status"], "complete");
+        h.project.tracks[0].armed = !h.project.tracks[0].armed;
+        let live = h.project.clone();
+        h.memory().sync_followed_arming(&live);
+        assert_eq!(finish(&mut h, id)["status"], "complete");
+        h.project.tracks[0].muted = true;
+        assert_eq!(finish(&mut h, id)["status"], "stale");
+    }
+
     #[test]
     fn cancel_resume_same_id() {
         let mut h = TestHost::default();
