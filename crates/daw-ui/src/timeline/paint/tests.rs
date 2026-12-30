@@ -66,7 +66,7 @@ fn line_shapes(
                 .ctx()
                 .layer_painter(egui::LayerId::background())
                 .with_clip_rect(viewport);
-            draw_midi_preview(&painter, preview, clip, theme::palette::TEXT);
+            draw_midi_preview(&painter, preview, clip, theme::palette::text());
             paint_loop_dividers(
                 &painter,
                 preview,
@@ -175,7 +175,7 @@ fn offscreen_audio_loops_keep_the_same_visible_partial_waveform() {
                     .ctx()
                     .layer_painter(egui::LayerId::background())
                     .with_clip_rect(viewport);
-                let color = theme::palette::TEXT;
+                let color = theme::palette::text();
                 if viewport_culled {
                     draw_arranged_waveform(&painter, area, &audio, clip, &tempo, color);
                 } else {

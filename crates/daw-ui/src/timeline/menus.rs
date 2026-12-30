@@ -411,7 +411,7 @@ pub(super) fn clip_menu(
             ui.label(
                 egui::RichText::new("Color")
                     .size(12.0)
-                    .color(theme::palette::TEXT_MUTED),
+                    .color(theme::palette::text_muted()),
             );
             let current = match clip {
                 SelectedClip::Midi(id) => project.clip(track, id).and_then(|c| c.color),

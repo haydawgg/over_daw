@@ -5,6 +5,7 @@
 //! windows. `OVERDAW_CAPTURE_SCENARIO` picks the starting state (see [`Scenario`]).
 //! `OVERDAW_CAPTURE_SCALE` overrides pixels per UI point for display-scale checks, and
 //! `OVERDAW_CAPTURE_SIZE=1280x720` sizes the window instead of maximizing it.
+//! `OVERDAW_CAPTURE_THEME=ember` picks a color theme and `ember+rose` its accent too.
 
 mod sequence;
 
@@ -14,6 +15,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use eframe::egui;
 
+use crate::theme::themes::{Accent, Appearance, Theme};
 use crate::{BottomTab, DawApp, EditorFocus, ProjectAction, SelectedClip, clip_process, timeline};
 
 /// Starting state for a capture.
@@ -46,6 +48,8 @@ pub(crate) enum Scenario {
     Palette,
     /// Generated shortcut reference over the demo.
     Shortcuts,
+    /// View > Appearance over the demo.
+    Appearance,
     /// Help ▸ Quick Guide over the demo.
     Guide,
     /// Idea History with two played phrases over the demo.
@@ -133,6 +137,7 @@ impl Capture {
             Ok("pattern-desk") => Scenario::PatternDesk,
             Ok("bindings") => Scenario::Bindings,
             Ok("shortcuts") => Scenario::Shortcuts,
+            Ok("appearance") => Scenario::Appearance,
             Ok("guide") => Scenario::Guide,
             Ok("ideas") => Scenario::Ideas,
             Ok("range") => Scenario::Range,
@@ -193,6 +198,21 @@ impl Capture {
             .filter(|scale| (0.75..=3.0).contains(scale))
         {
             ctx.set_pixels_per_point(scale);
+        }
+    }
+
+    /// `OVERDAW_CAPTURE_THEME=ember`, or `ember+rose` to name the accent too.
+    pub(crate) fn appearance() -> Appearance {
+        let name = std::env::var("OVERDAW_CAPTURE_THEME").unwrap_or_default();
+        let (theme, accent) = name.split_once('+').unwrap_or((&name, ""));
+        Appearance {
+            theme: Theme::ALL
+                .into_iter()
+                .find(|t| t.name().eq_ignore_ascii_case(theme))
+                .unwrap_or_default(),
+            accent: Accent::ALL
+                .into_iter()
+                .find(|a| a.name().eq_ignore_ascii_case(accent)),
         }
     }
 
@@ -432,6 +452,7 @@ impl DawApp {
                 self.shortcuts.customize = true;
             }
             Scenario::Shortcuts => self.layout.show_shortcuts = true,
+            Scenario::Appearance => self.layout.show_appearance = true,
             Scenario::Guide => self.layout.show_guide = true,
             Scenario::Ideas => {
                 self.layout.show_keyboard_panel = true;

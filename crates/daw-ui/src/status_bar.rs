@@ -163,7 +163,7 @@ impl DawApp {
             .exact_size(24.0)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::palette::BG0)
+                    .fill(theme::palette::bg0())
                     .inner_margin(egui::Margin::symmetric(10, 0)),
             )
             .show(ui, |ui| {
@@ -189,11 +189,11 @@ impl DawApp {
                         let warning = ui.visuals().warn_fg_color;
                         egui::Frame::new()
                             .fill(if is_warning {
-                                palette::BG2
+                                palette::bg2()
                             } else if is_error {
                                 role::DANGER_CONTAINER
                             } else {
-                                palette::BG2
+                                palette::bg2()
                             })
                             .stroke(if is_warning {
                                 egui::Stroke::new(1.0, warning.gamma_multiply(0.5))
@@ -202,7 +202,7 @@ impl DawApp {
                             } else {
                                 egui::Stroke::NONE
                             })
-                            .corner_radius(egui::CornerRadius::same(9))
+                            .corner_radius(crate::theme::radius::MD)
                             .inner_margin(egui::Margin::symmetric(8, 1))
                             .show(ui, |ui| {
                                 ui.spacing_mut().button_padding = egui::vec2(6.0, 0.0);
@@ -238,7 +238,7 @@ impl DawApp {
                                     } else if is_error {
                                         role::DANGER
                                     } else {
-                                        role::ACCENT
+                                        role::accent()
                                     },
                                 );
                                 let text_width = (ui.available_width() - tail).max(0.0);
@@ -252,7 +252,7 @@ impl DawApp {
                                                 } else if is_error {
                                                     role::ON_DANGER_CONTAINER
                                                 } else {
-                                                    palette::TEXT_MUTED
+                                                    palette::text_muted()
                                                 },
                                             ),
                                         )
@@ -273,7 +273,7 @@ impl DawApp {
                         ui.label(
                             egui::RichText::new(hint)
                                 .size(12.0)
-                                .color(palette::TEXT_FAINT),
+                                .color(palette::text_faint()),
                         );
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -324,7 +324,7 @@ impl DawApp {
                                         done as f64 * 100.0 / total as f64
                                     ))
                                     .size(12.0)
-                                    .color(palette::TEXT_MUTED),
+                                    .color(palette::text_muted()),
                                 )
                                 .on_hover_text("Export in progress");
                             }
@@ -387,7 +387,7 @@ impl DawApp {
                             ui.label(
                                 egui::RichText::new(summary)
                                     .size(12.0)
-                                    .color(palette::TEXT_MUTED),
+                                    .color(palette::text_muted()),
                             );
                         }
                     });
@@ -465,7 +465,7 @@ impl DawApp {
             .layout_no_wrap(
                 detail.clone(),
                 egui::FontId::proportional(12.0),
-                palette::TEXT_FAINT,
+                palette::text_faint(),
             )
             .size()
             .x
@@ -479,7 +479,7 @@ impl DawApp {
             egui::Label::new(
                 egui::RichText::new(&detail)
                     .size(12.0)
-                    .color(palette::TEXT_FAINT),
+                    .color(palette::text_faint()),
             )
             .truncate(),
         )
@@ -557,13 +557,13 @@ fn input_meter(ui: &mut egui::Ui, peak: f32) {
         egui::Align2::LEFT_CENTER,
         "IN",
         egui::FontId::proportional(10.5),
-        palette::TEXT_FAINT,
+        palette::text_faint(),
     );
     let bar = egui::Rect::from_min_size(
         egui::pos2(rect.left() + 18.0, y - 3.0),
         egui::vec2(62.0, 6.0),
     );
-    painter.rect_filled(bar, 2.0, palette::BG3);
+    painter.rect_filled(bar, 2.0, palette::bg3());
     // The same dB taper as the mixer's faders and meters.
     let fill = crate::mixer::level_position(db);
     let color = if peak >= 0.99 {
@@ -590,7 +590,7 @@ fn dsp_meter(ui: &mut egui::Ui, load: f32, overloads: u64, flash: bool) -> egui:
     // Reserve a full three digits, keeping the control stationary as load varies.
     let width_of = |text: &str| {
         ui.painter()
-            .layout_no_wrap(text.to_owned(), font.clone(), palette::TEXT_MUTED)
+            .layout_no_wrap(text.to_owned(), font.clone(), palette::text_muted())
             .size()
             .x
     };
@@ -620,13 +620,13 @@ fn dsp_meter(ui: &mut egui::Ui, load: f32, overloads: u64, flash: bool) -> egui:
         egui::Align2::LEFT_CENTER,
         "DSP",
         egui::FontId::proportional(10.5),
-        palette::TEXT_FAINT,
+        palette::text_faint(),
     );
     let bar = egui::Rect::from_min_size(
         egui::pos2(rect.left() + 26.0, y - 3.0),
         egui::vec2(28.0, 6.0),
     );
-    painter.rect_filled(bar, 2.0, palette::BG3);
+    painter.rect_filled(bar, 2.0, palette::bg3());
     let color = if load >= 0.9 {
         role::DANGER
     } else if load >= 0.7 {
@@ -647,7 +647,7 @@ fn dsp_meter(ui: &mut egui::Ui, load: f32, overloads: u64, flash: bool) -> egui:
         egui::Align2::LEFT_CENTER,
         load_text,
         egui::FontId::monospace(10.5),
-        palette::TEXT_MUTED,
+        palette::text_muted(),
     );
     if overloads > 0 {
         let warn = if flash { role::DANGER } else { role::SOLO };

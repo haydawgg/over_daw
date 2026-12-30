@@ -184,7 +184,7 @@ impl TimelineView {
                 ui.label(
                     egui::RichText::new("Color")
                         .size(12.0)
-                        .color(theme::palette::TEXT_MUTED),
+                        .color(theme::palette::text_muted()),
                 );
                 if let Some(color) = crate::color_swatches(ui, project.tracks[idx].color) {
                     project.tracks[idx].color = Some(color);
@@ -207,9 +207,9 @@ impl TimelineView {
             });
 
             let bg = if is_selected {
-                theme::palette::SELECTED_ROW
+                theme::palette::selected_row()
             } else {
-                theme::palette::WELL_RAISED
+                theme::palette::well_raised()
             };
             ui.painter().rect_filled(row_rect, 2.0, bg);
             // Members of a group indent 10 px with the group's accent bar.
@@ -246,7 +246,7 @@ impl TimelineView {
                     if is_selected {
                         accent
                     } else {
-                        theme::palette::STRIP_BORDER
+                        theme::palette::strip_border()
                     },
                 ),
                 egui::StrokeKind::Inside,
@@ -307,13 +307,17 @@ impl TimelineView {
                         let collapsed = self.collapsed_groups.contains(&track_id);
                         if ui
                             .add(
-                                Button::new(if collapsed { "▸" } else { "▾" })
-                                    .small()
-                                    .tooltip(if collapsed {
-                                        "Expand group members"
-                                    } else {
-                                        "Collapse group members"
-                                    }),
+                                Button::icon(if collapsed {
+                                    Icon::ChevronRight
+                                } else {
+                                    Icon::ChevronDown
+                                })
+                                .small()
+                                .tooltip(if collapsed {
+                                    "Expand group members"
+                                } else {
+                                    "Collapse group members"
+                                }),
                             )
                             .clicked()
                         {
@@ -344,9 +348,9 @@ impl TimelineView {
                     ui.add(
                         egui::Label::new(egui::RichText::new(&track_name).strong().color(
                             if muted || solo_silenced {
-                                theme::palette::TEXT_FAINT
+                                theme::palette::text_faint()
                             } else {
-                                theme::palette::TEXT_BRIGHT
+                                theme::palette::text_bright()
                             },
                         ))
                         .selectable(false)
@@ -395,13 +399,13 @@ impl TimelineView {
                                                     (
                                                         "GROUP",
                                                         "Group bus: sums its member tracks",
-                                                        theme::role::ACCENT,
+                                                        theme::role::accent(),
                                                     )
                                                 } else {
                                                     (
                                                         "FROZEN",
                                                         "Frozen track: plays its rendered audio; unfreeze to edit",
-                                                        theme::palette::TEXT_MUTED,
+                                                        theme::palette::text_muted(),
                                                     )
                                                 };
                                                 ui.label(
@@ -509,7 +513,7 @@ impl TimelineView {
                         egui::Sense::hover(),
                     );
                     ui.painter()
-                        .rect_filled(rect, 2.0, theme::palette::LANE_HEADER);
+                        .rect_filled(rect, 2.0, theme::palette::lane_header());
                     ui.painter().rect_filled(
                         rect.with_max_x(rect.left() + 3.0),
                         2.0,
@@ -578,7 +582,7 @@ impl TimelineView {
                                                             .small()
                                                             .toggled(
                                                                 enabled,
-                                                                role::ACCENT,
+                                                                role::accent(),
                                                                 OnStyle::Tint,
                                                             ).accessible_label("Read automation")
                                                             .tooltip(
@@ -646,7 +650,7 @@ impl TimelineView {
                             egui::Sense::hover(),
                         );
                         ui.painter()
-                            .rect_filled(rect, 2.0, theme::palette::LANE_HEADER);
+                            .rect_filled(rect, 2.0, theme::palette::lane_header());
                         let mut lane_ui = ui.new_child(
                             egui::UiBuilder::new()
                                 .max_rect(rect)
@@ -655,12 +659,12 @@ impl TimelineView {
                         lane_ui.label(
                             egui::RichText::new(format!("Take {}", take_idx + 1))
                                 .small()
-                                .color(theme::palette::TEXT_MUTED),
+                                .color(theme::palette::text_muted()),
                         );
                         lane_ui.label(
                             egui::RichText::new("drag to comp")
                                 .small()
-                                .color(theme::palette::TEXT_FAINT),
+                                .color(theme::palette::text_faint()),
                         );
                     }
                 }
@@ -713,7 +717,7 @@ impl TimelineView {
                         ui.painter().hline(
                             rows_origin.x..=rows_origin.x + gutter_width,
                             starts[slot],
-                            egui::Stroke::new(2.0, role::ACCENT),
+                            egui::Stroke::new(2.0, role::accent()),
                         );
                     }
                     if !ui.input(|i| i.pointer.primary_down()) {
@@ -734,13 +738,13 @@ impl TimelineView {
             let (header_rect, _) =
                 ui.allocate_exact_size(egui::vec2(gutter_width, lane_height), egui::Sense::hover());
             ui.painter()
-                .rect_filled(header_rect, 0.0, theme::palette::HEADER);
+                .rect_filled(header_rect, 0.0, theme::palette::header());
             ui.painter().text(
                 header_rect.left_center() + egui::vec2(8.0, 0.0),
                 egui::Align2::LEFT_CENTER,
                 "MASTER",
                 egui::FontId::proportional(12.0),
-                theme::palette::TEXT,
+                theme::palette::text(),
             );
             let master_lanes = self.master_auto_lanes.clone();
             for (lane_pos, param) in master_lanes.iter().enumerate() {
@@ -750,7 +754,7 @@ impl TimelineView {
                     egui::Sense::hover(),
                 );
                 ui.painter()
-                    .rect_filled(rect, 2.0, theme::palette::MASTER_LANE_HEADER);
+                    .rect_filled(rect, 2.0, theme::palette::master_lane_header());
                 ui.painter()
                     .rect_filled(rect.with_max_x(rect.left() + 3.0), 2.0, param.color());
                 let mut lane_ui = ui.new_child(
@@ -798,7 +802,7 @@ impl TimelineView {
                         .add(
                             Button::new(if enabled { "Read" } else { "Off" })
                                 .small()
-                                .toggled(enabled, role::ACCENT, OnStyle::Tint)
+                                .toggled(enabled, role::accent(), OnStyle::Tint)
                                 .accessible_label("Read automation")
                                 .tooltip(
                                     "Read: the lane drives the master · Off: the fader / knob does",
@@ -836,32 +840,27 @@ impl TimelineView {
             let hovered = resp.hovered();
             let painter = ui.painter();
             if hovered {
-                painter.rect_filled(rect, 2.0, theme::palette::WELL_RAISED);
+                painter.rect_filled(rect, 5.0, theme::palette::bg3());
             }
             painter.rect_stroke(
                 rect,
-                2.0,
+                5.0,
                 egui::Stroke::new(
                     1.0,
                     if hovered {
-                        role::ACCENT.gamma_multiply(0.7)
+                        theme::palette::BORDER_STRONG
                     } else {
-                        theme::palette::LANE_DIVIDER
+                        theme::palette::BORDER
                     },
                 ),
                 egui::StrokeKind::Inside,
             );
-            painter.text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "+  Add Track",
-                egui::FontId::proportional(12.0),
-                if hovered {
-                    theme::palette::TEXT
-                } else {
-                    theme::palette::TEXT_MUTED
-                },
-            );
+            let ink = if hovered {
+                theme::palette::text()
+            } else {
+                theme::palette::text_muted()
+            };
+            theme::paint_add_label(painter, rect, "Add Track", ink);
             if resp.clicked() {
                 add_track(project, out, selected_track_id, selected_clip, editor_focus);
             }
@@ -978,7 +977,7 @@ impl TimelineView {
             ui.painter().hline(
                 handle.x_range(),
                 row_rect.bottom() - 1.0,
-                egui::Stroke::new(2.0, role::ACCENT),
+                egui::Stroke::new(2.0, role::accent()),
             );
         }
         if resp.double_clicked() {

@@ -214,30 +214,17 @@ pub struct MixerView {
 impl MixerView {
     /// Faders | Field: the precise strips, or the Sound Field beside them.
     fn view_toggle(&mut self, ui: &mut egui::Ui) {
-        for (field, label, tip) in [
-            (
-                false,
-                "Faders",
+        theme::segmented_with_tips(
+            ui,
+            "mixer_view",
+            &mut self.field_mode,
+            &[(false, "Faders"), (true, "Field")],
+            &[
                 "Channel strips: precise level, pan, sends and inserts",
-            ),
-            (
-                true,
-                "Field",
                 "Sound Field: place each track by ear. Left and right set pan, height sets level",
-            ),
-        ] {
-            if ui
-                .add(
-                    Button::new(label)
-                        .small()
-                        .toggled(self.field_mode == field, role::ACCENT, OnStyle::Tint)
-                        .tooltip(tip),
-                )
-                .clicked()
-            {
-                self.field_mode = field;
-            }
-        }
+            ],
+            theme::Size::Small,
+        );
         ui.add_space(6.0);
     }
 }
@@ -409,7 +396,7 @@ impl MixerView {
                     .add(
                         Button::new("Effects")
                             .small()
-                            .toggled(self.show_fx_in_compact, role::ACCENT, OnStyle::Tint)
+                            .toggled(self.show_fx_in_compact, role::accent(), OnStyle::Tint)
                             .tooltip("Show inserts, filter and trim on each strip (hidden to keep the faders tall)"),
                     )
                     .clicked()
@@ -703,16 +690,16 @@ impl MixerView {
                                     let meter = self.track_meters.entry(track.id).or_default();
 
                                     let strip = egui::Frame::new()
-                                        .fill(if selected { theme::mix(palette::CARD,accent,0.13) } else { palette::CARD })
+                                        .fill(if selected { theme::mix(palette::card(),accent,0.13) } else { palette::card() })
                                         .stroke(egui::Stroke::new(
                                             1.0,
                                             if selected {
                                                 accent
                                             } else {
-                                                theme::palette::STRIP_BORDER
+                                                theme::palette::strip_border()
                                             },
                                         ))
-                                        .corner_radius(4.0)
+                                        .corner_radius(crate::theme::radius::XS)
                                         .inner_margin(egui::Margin::symmetric(if dense { 5 } else { 8 }, 6))
                                         .show(ui, |ui| {
                                             ui.vertical(|ui| {
@@ -782,7 +769,7 @@ impl MixerView {
                                                             if track.is_return() {
                                                                 theme::badge(ui, "RET", role::MONITOR);
                                                             } else if track.is_group() {
-                                                                theme::badge(ui, "GRP", role::ACCENT);
+                                                                theme::badge(ui, "GRP", role::accent());
                                                             }
                                                             // Name reads from the left, like the Master
                                                             // strip and the track list; the badge stays right.
@@ -793,9 +780,9 @@ impl MixerView {
                                                                 .add(
                                                                     egui::Label::new(
                                                                         theme::heading(&track.name).color(if selected {
-                                                                            palette::TEXT
+                                                                            palette::text()
                                                                         } else {
-                                                                            palette::TEXT_MUTED
+                                                                            palette::text_muted()
                                                                         }),
                                                                     )
                                                                     .truncate()
@@ -953,7 +940,7 @@ impl MixerView {
                                                                     // runs, dim when bypassed.
                                                                     Button::new("")
                                                                         .leading_dot(if bypassed {
-                                                                            palette::TEXT_FAINT
+                                                                            palette::text_faint()
                                                                         } else {
                                                                             role::ONLINE
                                                                         })
@@ -1046,7 +1033,8 @@ impl MixerView {
                                                     {
                                                         let add_fx = ui
                                                             .add(
-                                                                Button::new("+ FX")
+                                                                Button::new("FX")
+                                                                    .with_icon(Icon::Plus)
                                                                     .small()
                                                                     .tooltip("Add an effect to this track")
                                                                     .accessible_label(format!("+ FX {}", track.name)),
@@ -1261,7 +1249,7 @@ impl MixerView {
                                                                     .inactive
                                                                     .fg_stroke
                                                                     .color =
-                                                                    palette::TEXT_FAINT;
+                                                                    palette::text_faint();
                                                             }
                                                             theme::value_box_sized(
                                                                 ui,
@@ -1370,7 +1358,8 @@ impl MixerView {
                                                 // Record arm / Monitor / Mute / Solo row, matching the
                                                 // arrangement's track headers.
                                                 let gap = if dense { 3. } else { 6. };
-                                                let btn_w = (strip_w - 3. * gap) * 0.25;
+                                                // 4 pt of the strip is its frame, as on the rows above.
+                                                let btn_w = (strip_w - 4. - 3. * gap) * 0.25;
                                                 ui.horizontal(|ui| {
                                                     ui.spacing_mut().item_spacing.x = gap;
                                                     // Returns have no input: keep M / S where they sit on other strips.
@@ -1380,7 +1369,7 @@ impl MixerView {
                                                     if ui
                                                         .add(
                                                             Button::icon(Icon::Record)
-                                                                .size(button_size).min_width(btn_w)
+                                                                .size(button_size).fixed_width(btn_w)
                                                                 .toggled(track.armed, role::RECORD, OnStyle::Solid)
                                                                 .tooltip("Arm this track to record its selected MIDI or audio input"),
                                                         )
@@ -1392,7 +1381,7 @@ impl MixerView {
                                                     if ui
                                                         .add(
                                                             Button::icon(Icon::Monitor)
-                                                                .size(button_size).min_width(btn_w)
+                                                                .size(button_size).fixed_width(btn_w)
                                                                 .toggled(track.monitor_input, role::MONITOR, OnStyle::Tint)
                                                                 .tooltip("Hear this armed track. For audio, enable Monitor input in Recording options."),
                                                         )
@@ -1404,7 +1393,7 @@ impl MixerView {
                                                     }
                                                     let mute_resp = ui.add(
                                                         Button::new("M")
-                                                            .size(button_size).min_width(btn_w)
+                                                            .size(button_size).fixed_width(btn_w)
                                                             .toggled(track.muted, role::MUTE, OnStyle::Solid)
                                                             .tooltip("Mute · Alt-click: unmute all"),
                                                     );
@@ -1428,7 +1417,7 @@ impl MixerView {
                                                     let solo_resp = (!track.is_return()).then(|| {
                                                         ui.add(
                                                             Button::new("S")
-                                                                .size(button_size).min_width(btn_w)
+                                                                .size(button_size).fixed_width(btn_w)
                                                                 .toggled(track.solo, role::SOLO, OnStyle::Solid)
                                                                 .tooltip("Solo · Alt-click: solo only this track"),
                                                         )
@@ -1587,7 +1576,7 @@ impl MixerView {
                                                         painter.rect_filled(
                                                             bar_rect,
                                                             1.0,
-                                                            palette::BG0,
+                                                            palette::bg0(),
                                                         );
                                                         let frac =
                                                             (gr_db / 24.0).clamp(0.0, 1.0);
@@ -1624,7 +1613,7 @@ impl MixerView {
                                                                 .widgets
                                                                 .inactive
                                                                 .fg_stroke
-                                                                .color = palette::TEXT_FAINT;
+                                                                .color = palette::text_faint();
                                                         }
                                                         theme::value_box_sized(
                                                             ui,
@@ -1742,8 +1731,8 @@ for (text, name, tip, on) in [
                                                                 .add(
                                                                     Button::new(text)
                                                                         .small()
-                                                                        .fixed_width((strip_w - 10.0) * 0.5)
-                                                                        .toggled(*on, role::ACCENT, OnStyle::Tint)
+                                                                        .fixed_width((strip_w - 4.0 - ui.spacing().item_spacing.x) * 0.5)
+                                                                        .toggled(*on, role::accent(), OnStyle::Tint)
                                                                         .accessible_label(name)
                                                                         .tooltip(tip),
                                                                 )
@@ -1780,7 +1769,7 @@ for (text, name, tip, on) in [
                                                             ui.label(
                                                                 egui::RichText::new("Trim")
                                                                     .size(10.5)
-                                                                    .color(theme::palette::TEXT_MUTED),
+                                                                    .color(theme::palette::text_muted()),
                                                             );
                                                             ui.spacing_mut().slider_width = 44.0;
                                                             let resp = ui
@@ -2164,7 +2153,7 @@ for (text, name, tip, on) in [
                                     painter.rect_filled(
                                         rect,
                                         8.0,
-                                        if hovered { palette::BG3 } else { palette::BG2 },
+                                        if hovered { palette::bg3() } else { palette::bg2() },
                                     );
                                     painter.rect_stroke(
                                         rect,
@@ -2172,16 +2161,16 @@ for (text, name, tip, on) in [
                                         egui::Stroke::new(
                                             1.0,
                                             if hovered {
-                                                role::ACCENT.gamma_multiply(0.7)
+                                                role::accent().gamma_multiply(0.7)
                                             } else {
                                                 // Solid slate outline so the rail stays
                                                 // discoverable against the dark strips.
-                                                theme::palette::STRIP_BORDER
+                                                theme::palette::strip_border()
                                             },
                                         ),
                                         egui::StrokeKind::Inside,
                                     );
-                                    let ink = if hovered { palette::TEXT } else { palette::TEXT_MUTED };
+                                    let ink = if hovered { palette::text() } else { palette::text_muted() };
                                     theme::paint_icon(
                                         painter,
                                         Icon::Plus,
@@ -2198,9 +2187,9 @@ for (text, name, tip, on) in [
                                                 egui::Button::new(
                                                     egui::RichText::new("New Track").color(
                                                         if can_track {
-                                                            palette::TEXT
+                                                            palette::text()
                                                         } else {
-                                                            palette::TEXT_FAINT
+                                                            palette::text_faint()
                                                         },
                                                     ),
                                                 ),
@@ -2220,9 +2209,9 @@ for (text, name, tip, on) in [
                                                 egui::Button::new(
                                                     egui::RichText::new("Reverb Return").color(
                                                         if can_add_return {
-                                                            palette::TEXT
+                                                            palette::text()
                                                         } else {
-                                                            palette::TEXT_FAINT
+                                                            palette::text_faint()
                                                         },
                                                     ),
                                                 ),
@@ -2239,9 +2228,9 @@ for (text, name, tip, on) in [
                                                 egui::Button::new(
                                                     egui::RichText::new("Delay Return").color(
                                                         if can_add_return {
-                                                            palette::TEXT
+                                                            palette::text()
                                                         } else {
-                                                            palette::TEXT_FAINT
+                                                            palette::text_faint()
                                                         },
                                                     ),
                                                 ),
@@ -2260,9 +2249,9 @@ for (text, name, tip, on) in [
                                                 egui::Button::new(
                                                     egui::RichText::new("Group Bus").color(
                                                         if can_group {
-                                                            palette::TEXT
+                                                            palette::text()
                                                         } else {
-                                                            palette::TEXT_FAINT
+                                                            palette::text_faint()
                                                         },
                                                     ),
                                                 ),
@@ -2323,12 +2312,12 @@ for (text, name, tip, on) in [
             ui.label(theme::micro_heading("Master"));
             ui.add_space(2.0);
             let master_frame = egui::Frame::new()
-                .fill(palette::BG2)
+                .fill(palette::bg2())
                 .stroke(egui::Stroke::new(
                     1.0,
-                    theme::palette::MASTER_EDGE,
+                    theme::palette::master_edge(),
                 ))
-                .corner_radius(4.0)
+                .corner_radius(crate::theme::radius::XS)
                 .inner_margin(egui::Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.vertical(|ui| {
@@ -2360,7 +2349,7 @@ for (text, name, tip, on) in [
                                                 .color(if self.master_meter.clipped {
                                                     theme::meter::HIGH
                                                 } else {
-                                                    theme::role::DISPLAY
+                                                    theme::role::display()
                                                 }),
                                         );
                                     });
@@ -2372,7 +2361,7 @@ for (text, name, tip, on) in [
                                         egui::RichText::new(&lufs_text)
                                             .small()
                                             .monospace()
-                                            .color(theme::role::DISPLAY),
+                                            .color(theme::role::display()),
                                     )
                                     .on_hover_text(&lufs_tip);
                                     ui.with_layout(
@@ -2381,7 +2370,7 @@ for (text, name, tip, on) in [
                                             ui.label(
                                                 egui::RichText::new("LOUDNESS")
                                                     .small()
-                                                    .color(theme::palette::TEXT_MUTED),
+                                                    .color(theme::palette::text_muted()),
                                             );
                                         },
                                     );
@@ -2579,7 +2568,7 @@ for (text, name, tip, on) in [
                                             crate::auto_write::automation_mode_label(mode)
                                         ))
                                         .size(10.5)
-                                        .color(theme::palette::TEXT_FAINT),
+                                        .color(theme::palette::text_faint()),
                                     )
                                     .on_hover_text(
                                         "Master automation mode overrides the toolbar \
@@ -2669,7 +2658,7 @@ for (text, name, tip, on) in [
                                                         .small()
                                                         .toggled(
                                                             !cfg.bypassed,
-                                                            role::ACCENT,
+                                                            role::accent(),
                                                             OnStyle::Tint,
                                                         )
                                                         .tooltip("Pass audio through without this plug-in"),
@@ -2681,7 +2670,7 @@ for (text, name, tip, on) in [
                                             ui.label(
                                                 egui::RichText::new(name)
                                                     .size(12.0)
-                                                    .color(palette::TEXT_MUTED),
+                                                    .color(palette::text_muted()),
                                             );
                                         });
                                         ui.horizontal(|ui| {
@@ -2693,7 +2682,7 @@ for (text, name, tip, on) in [
                                                     Button::new("Window")
                                                         .with_icon(Icon::Window)
                                                         .small()
-                                                        .toggled(window_open, role::ACCENT, OnStyle::Tint),
+                                                        .toggled(window_open, role::accent(), OnStyle::Tint),
                                                 )
                                                 .on_hover_text("Show or hide the plug-in's own editor window")
                                                 .on_disabled_hover_text("Native window unavailable. Use Parameters…")
@@ -2885,7 +2874,7 @@ where
             ui.painter().rect_stroke(
                 value_resp.rect,
                 2.0,
-                egui::Stroke::new(1.0, role::ACCENT),
+                egui::Stroke::new(1.0, role::accent()),
                 egui::StrokeKind::Outside,
             );
         }
@@ -2947,7 +2936,7 @@ fn compact_send_row(
                 resp.mark_changed();
             }
             let painter = ui.painter_at(rect);
-            painter.rect_filled(rect, 3.0, palette::BG0);
+            painter.rect_filled(rect, 3.0, palette::bg0());
             if *level > 0.001 {
                 let fill = egui::Rect::from_min_size(
                     rect.min,
@@ -2956,7 +2945,7 @@ fn compact_send_row(
                 let color = if pre_fader.as_deref().copied().unwrap_or(false) {
                     role::MONITOR.gamma_multiply(0.55)
                 } else {
-                    role::ACCENT.gamma_multiply(0.55)
+                    role::accent().gamma_multiply(0.55)
                 };
                 painter.rect_filled(fill, 3.0, color);
             }
@@ -2966,7 +2955,7 @@ fn compact_send_row(
                 egui::Stroke::new(
                     1.0,
                     if resp.hovered() || resp.dragged() {
-                        role::ACCENT
+                        role::accent()
                     } else {
                         palette::BORDER
                     },
@@ -2988,9 +2977,9 @@ fn compact_send_row(
                 label,
                 egui::FontId::proportional(10.5),
                 if *level > 0.001 {
-                    palette::TEXT
+                    palette::text()
                 } else {
-                    palette::TEXT_FAINT
+                    palette::text_faint()
                 },
             );
             if let Some(pre) = pre_fader {
@@ -3039,7 +3028,7 @@ fn paint_fader(
     if travel.max - y > 1.0 {
         let fill =
             egui::Rect::from_min_max(egui::pos2(x - 2.0, y), egui::pos2(x + 2.0, travel.max));
-        painter.rect_filled(fill, 2.0, role::ACCENT.gamma_multiply(0.75));
+        painter.rect_filled(fill, 2.0, role::accent().gamma_multiply(0.75));
     }
     // Scale: notches across the trough, labels clear of them on the right.
     // A free-standing stub beside a label read as a second minus ("- -6").
@@ -3050,7 +3039,7 @@ fn paint_fader(
         let ty = egui::lerp(travel, level_position(db));
         painter.line_segment(
             [egui::pos2(tick_x0, ty), egui::pos2(tick_x1, ty)],
-            egui::Stroke::new(1.0, palette::TEXT_FAINT),
+            egui::Stroke::new(1.0, palette::text_faint()),
         );
         if ty - last_label_y >= 13.0 {
             last_label_y = ty;
@@ -3059,16 +3048,16 @@ fn paint_fader(
                 egui::Align2::LEFT_CENTER,
                 format!("{}", db as i32),
                 egui::FontId::monospace(10.5),
-                palette::TEXT_MUTED,
+                palette::text_muted(),
             );
         }
     }
     // Raised cap with a bright value line, readable against a dark meter well.
     let cap = egui::Rect::from_center_size(egui::pos2(x, y), egui::vec2(24.0, 14.0));
     let cap_fill = if hovered {
-        theme::mix(palette::BG4, role::ACCENT, 0.45)
+        theme::mix(palette::bg4(), role::accent(), 0.45)
     } else {
-        theme::mix(palette::BG4, palette::TEXT, 0.18)
+        theme::mix(palette::bg4(), palette::text(), 0.18)
     };
     painter.rect_filled(cap, 3.0, cap_fill);
     painter.rect_stroke(
@@ -3090,7 +3079,7 @@ fn paint_fader(
             egui::pos2(cap.left() + 3.0, y),
             egui::pos2(cap.right() - 3.0, y),
         ],
-        egui::Stroke::new(1.5, palette::TEXT),
+        egui::Stroke::new(1.5, palette::text()),
     );
     // Live automation ghost: where the lane is driving the fader right now.
     if let Some(live) = live_position {
@@ -3122,7 +3111,7 @@ fn draw_vertical_stereo_meter(ui: &mut egui::Ui, meter: &mut StereoMeterState, s
     }
 
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 3.0, theme::palette::WELL);
+    painter.rect_filled(rect, 3.0, theme::palette::well());
 
     // The columns share the fader's travel (7 px insets, same dB taper), so a
     // meter reading lines up with the fader position and scale beside it. The
@@ -3141,7 +3130,7 @@ fn draw_vertical_stereo_meter(ui: &mut egui::Ui, meter: &mut StereoMeterState, s
         if !col_rect.is_positive() {
             continue;
         }
-        painter.rect_filled(col_rect, 1.5, theme::palette::WELL_RAISED);
+        painter.rect_filled(col_rect, 1.5, theme::palette::well_raised());
 
         paint_zoned_level(&painter, col_rect, amp, true);
 
@@ -3180,7 +3169,7 @@ fn draw_vertical_stereo_meter(ui: &mut egui::Ui, meter: &mut StereoMeterState, s
         if meter.clipped {
             theme::meter::CLIP
         } else {
-            theme::palette::WELL_RAISED
+            theme::palette::well_raised()
         },
     );
     if meter.clipped {
@@ -3318,7 +3307,7 @@ fn paint_meter_scale(ui: &egui::Ui, column: egui::Rect, meter_left: f32, x: f32)
             egui::Align2::LEFT_CENTER,
             format!("{}", db as i32),
             egui::FontId::monospace(10.5),
-            palette::TEXT_MUTED,
+            palette::text_muted(),
         );
     }
 }
@@ -3403,11 +3392,11 @@ fn plugin_slot(
         rect,
         3.0,
         if resp.hovered() {
-            palette::BG3
+            palette::bg3()
         } else {
-            palette::BG0
+            palette::bg0()
         },
-        egui::Stroke::new(1.0, theme::palette::STRIP_BORDER),
+        egui::Stroke::new(1.0, theme::palette::strip_border()),
         egui::StrokeKind::Inside,
     );
     painter.text(
@@ -3415,14 +3404,14 @@ fn plugin_slot(
         egui::Align2::LEFT_CENTER,
         caption,
         egui::FontId::proportional(10.5),
-        palette::TEXT_FAINT,
+        palette::text_faint(),
     );
     // Ellipsize before the status dot at the right edge instead of cutting a
     // letter in half.
     let color = if empty {
-        palette::TEXT_FAINT
+        palette::text_faint()
     } else {
-        palette::TEXT_MUTED
+        palette::text_muted()
     };
     let mut job = egui::text::LayoutJob::simple_singleline(
         strip_plugin_name(name).to_owned(),
@@ -3439,7 +3428,7 @@ fn plugin_slot(
     painter.circle_filled(
         egui::pos2(rect.right() - 8.0, rect.center().y),
         2.5,
-        if empty { palette::BG4 } else { role::ONLINE },
+        if empty { palette::bg4() } else { role::ONLINE },
     );
     resp
 }

@@ -155,13 +155,17 @@ impl Window {
         self.step(vec![press(false)]);
     }
 
-    fn choose_segment(&mut self, name: &str) {
-        let rect = self
-            .nodes
+    /// One choice of a segmented control.
+    fn segment(&self, name: &str) -> egui::Rect {
+        self.nodes
             .iter()
             .find(|(text, role, _)| *role == Role::RadioButton && text == name)
             .unwrap_or_else(|| panic!("missing {name}"))
-            .2;
+            .2
+    }
+
+    fn choose_segment(&mut self, name: &str) {
+        let rect = self.segment(name);
         assert!(self.screen.contains_rect(rect), "{name} {rect:?}");
         self.click_at(rect.center());
         self.settle();

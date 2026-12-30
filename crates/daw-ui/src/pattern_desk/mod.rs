@@ -10,7 +10,7 @@ mod tests;
 
 use super::*;
 use egui::{RichText, Ui};
-use theme::pattern_desk::{BRASS, CORAL, EDGE, INK, MINT, PAPER, SLATE, SOFT, STRIPE};
+use theme::pattern_desk::{BRASS, CORAL, edge, ink, mint, paper, slate, soft, stripe};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Board {
     Rack,
@@ -69,22 +69,30 @@ fn source_label(name: &str, at: daw_core::MusicalPosition) -> String {
     }
 }
 fn caption(ui: &mut Ui, text: impl Into<String>) {
-    ui.label(RichText::new(text).size(12.0).color(SOFT));
+    ui.label(RichText::new(text).size(12.0).color(soft()));
 }
 fn heading(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).size(20.0).strong().color(PAPER));
+    ui.label(RichText::new(text).size(20.0).strong().color(paper()));
 }
 fn chip(ui: &mut Ui, label: &str, selected: bool, hint: &str) -> egui::Response {
     ui.add(
         theme::Button::new(label)
-            .toggled(selected, theme::role::ACCENT, theme::OnStyle::Tint)
+            .toggled(selected, theme::role::accent(), theme::OnStyle::Tint)
             .tooltip(hint),
     )
 }
+/// Where the Pattern Desk's switcher can take you.
+#[derive(Clone, Copy, PartialEq)]
+enum DeskView {
+    Rack,
+    Playlist,
+    Clip,
+    Mixer,
+}
 fn region() -> egui::Frame {
     egui::Frame::new()
-        .fill(INK)
-        .corner_radius(7)
+        .fill(ink())
+        .corner_radius(theme::radius::SM)
         .inner_margin(9)
 }
 
@@ -195,7 +203,7 @@ impl DawApp {
         if ui
             .add_enabled(
                 self.can_make_variation(),
-                egui::Button::new("Make Variation"),
+                theme::Button::new("Make Variation"),
             )
             .on_hover_text(CommandId::MakeVariation.hint(
                 ui.ctx(),
@@ -209,7 +217,11 @@ impl DawApp {
         if ui
             .add_enabled(
                 self.can_loop_pattern(),
-                egui::Button::new("Loop Pattern").selected(active),
+                theme::Button::new("Loop Pattern").toggled(
+                    active,
+                    theme::role::LOOP,
+                    theme::OnStyle::Tint,
+                ),
             )
             .on_hover_text(if active {
                 "Disable looping and keep playing"
@@ -283,54 +295,48 @@ impl DawApp {
     pub(super) fn desk_nav(&mut self, ui: &mut Ui) {
         let bank_toggle = self.on_desk_board() && !Self::desk_wide(ui);
         egui::Frame::new()
-            .fill(INK)
+            .fill(ink())
             .inner_margin(7)
-            .corner_radius(6)
+            .corner_radius(theme::radius::SM)
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.;
                     ui.label(theme::micro_heading("Pattern Desk"));
                     ui.add_space(4.);
-                    if chip(
-                        ui,
-                        "Rack",
-                        self.on_desk_board() && self.desk.board == Some(Board::Rack),
-                        "Build a beat in the channel rack (Alt+1)",
-                    )
-                    .clicked()
-                    {
-                        self.desk_show_board(Board::Rack);
+                    let mut views = vec![
+                        (DeskView::Rack, "Rack"),
+                        (DeskView::Playlist, "Playlist"),
+                        (DeskView::Clip, "Clip Editor"),
+                    ];
+                    if ui.ctx().content_rect().width() < 1400. {
+                        views.push((DeskView::Mixer, "Mixer"));
                     }
-                    if chip(
+                    let mut view = match (self.on_desk_board(), self.bottom_tab) {
+                        (true, _) if self.desk.board == Some(Board::Rack) => DeskView::Rack,
+                        (true, _) => DeskView::Playlist,
+                        (false, BottomTab::Mixer) => DeskView::Mixer,
+                        (false, _) => DeskView::Clip,
+                    };
+                    if theme::segmented_with_tips(
                         ui,
-                        "Playlist",
-                        self.on_desk_board() && self.desk.board == Some(Board::Playlist),
-                        "Lay independent phrases out by bar (Alt+2)",
-                    )
-                    .clicked()
-                    {
-                        self.desk_show_board(Board::Playlist);
-                    }
-                    if chip(
-                        ui,
-                        "Clip editor",
-                        !self.on_desk_board() && self.bottom_tab == BottomTab::PianoRoll,
-                        "Open the selected clip's native piano roll, step editor, or audio editor (Alt+3)",
-                    )
-                    .clicked()
-                    {
-                        self.desk_native(BottomTab::PianoRoll);
-                    }
-                    if ui.ctx().content_rect().width() < 1400. && chip(
-                        ui,
-                        "Mixer",
-                        self.bottom_tab == BottomTab::Mixer,
-                        "Open the live mixer and routing (Alt+4)",
-                    )
-                    .clicked()
-                    {
-                        self.desk_native(BottomTab::Mixer);
+                        "desk_view",
+                        &mut view,
+                        &views,
+                        &[
+                            "Build a beat in the channel rack (Alt+1)",
+                            "Lay independent phrases out by bar (Alt+2)",
+                            "Open the selected clip's native piano roll, step editor, or audio editor (Alt+3)",
+                            "Open the live mixer and routing (Alt+4)",
+                        ],
+                        theme::Size::Medium,
+                    ) {
+                        match view {
+                            DeskView::Rack => self.desk_show_board(Board::Rack),
+                            DeskView::Playlist => self.desk_show_board(Board::Playlist),
+                            DeskView::Clip => self.desk_native(BottomTab::PianoRoll),
+                            DeskView::Mixer => self.desk_native(BottomTab::Mixer),
+                        }
                     }
                     if ui.ctx().content_rect().width() < 1400. && chip(
                         ui,
@@ -344,7 +350,7 @@ impl DawApp {
                     }
                     if chip(
                         ui,
-                        "● Record into timeline",
+                        "Record into Timeline",
                         false,
                         "Switch to the classic timeline with the record track armed and selected",
                     )
@@ -365,7 +371,7 @@ impl DawApp {
                     }
                     if ui.ctx().content_rect().width() < 1400. && chip(
                         ui,
-                        "Classic view",
+                        "Classic View",
                         false,
                         "Return to the standard workspace; your song stays open",
                     )

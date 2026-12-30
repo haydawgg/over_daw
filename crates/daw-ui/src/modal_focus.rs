@@ -94,6 +94,7 @@ pub(crate) enum Window {
     Plugin,
     Shortcuts,
     Guide,
+    Appearance,
     Ideas,
     Export,
     CoProducer,
@@ -111,6 +112,7 @@ impl Window {
             Self::Plugin => egui::Id::NULL.with("clap_plugin_editor_window"),
             Self::Shortcuts => egui::Id::unique("Keyboard Shortcuts"),
             Self::Guide => egui::Id::unique("Quick Guide"),
+            Self::Appearance => egui::Id::unique("Appearance"),
             Self::Ideas => egui::Id::unique("Idea History"),
             Self::Export => egui::Id::unique("Export Audio"),
             Self::MissingMedia => egui::Id::unique("Missing Media"),
@@ -134,7 +136,7 @@ pub(crate) enum Modal {
 /// but still allows transport shortcuts while auditioning a sound.
 struct ModalStack {
     foreground: Option<Modal>,
-    windows: [(Window, bool); 11],
+    windows: [(Window, bool); 12],
 }
 
 impl ModalStack {
@@ -173,6 +175,7 @@ impl ModalStack {
                 (Window::Plugin, app.clap.editor_slot.is_some()),
                 (Window::Shortcuts, app.layout.show_shortcuts),
                 (Window::Guide, app.layout.show_guide),
+                (Window::Appearance, app.layout.show_appearance),
                 (Window::Ideas, app.ideas.open),
                 (Window::CoProducer, app.coproducer.visible()),
                 (Window::Export, app.files.export.open),
@@ -186,13 +189,18 @@ impl ModalStack {
             || self
                 .windows
                 .iter()
-                // The inspector is a modeless panel at every zoom, and Idea
-                // History stays open while you play. Keep them in the stack
-                // for Escape, not as a transport lock.
+                // The inspector is a modeless panel at every zoom, Idea
+                // History stays open while you play, and themes are judged
+                // with the song moving. Keep them in the stack for Escape,
+                // not as a transport lock.
                 .any(|&(w, open)| {
                     open && !matches!(
                         w,
-                        Window::Plugin | Window::Inspector | Window::CoProducer | Window::Ideas
+                        Window::Plugin
+                            | Window::Inspector
+                            | Window::CoProducer
+                            | Window::Ideas
+                            | Window::Appearance
                     )
                 })
     }
@@ -345,6 +353,7 @@ impl DawApp {
             Some(Window::Shortcuts) => self.layout.show_shortcuts = false,
             Some(Window::CoProducer) => self.coproducer.toggle_panel(),
             Some(Window::Guide) => self.layout.show_guide = false,
+            Some(Window::Appearance) => self.layout.show_appearance = false,
             Some(Window::Ideas) => self.toggle_ideas(),
             Some(Window::Tempo) => self.timeline.tempo_lane.cancel_editor(),
             Some(Window::Plugin) => self.clap.editor_slot = None,

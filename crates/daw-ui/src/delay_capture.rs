@@ -187,12 +187,12 @@ impl eframe::App for DelayCapture {
         painter.circle_filled(
             self.pointer,
             if self.pressed { 6. } else { 4. },
-            theme::palette::TEXT_BRIGHT,
+            theme::palette::text_bright(),
         );
         painter.circle_stroke(
             self.pointer,
             if self.pressed { 7. } else { 5. },
-            (1.5, theme::palette::BG0),
+            (1.5, theme::palette::bg0()),
         );
         let elapsed = start.elapsed();
         // Desktop normally gets the sample rate used for state restores from

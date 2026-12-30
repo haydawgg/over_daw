@@ -25,7 +25,7 @@ fn sound_field_sits_in_the_mixer_and_cue_desk_by_the_sections() {
         // Sound Field: the Mixer header's Faders | Field toggle.
         w.view(true);
         w.settle();
-        let field = w.find("Field");
+        let field = w.segment("Field");
         w.click_at(field.center());
         w.settle();
         assert!(w.app.mixer.field_mode);
@@ -36,7 +36,7 @@ fn sound_field_sits_in_the_mixer_and_cue_desk_by_the_sections() {
                 .any(|(label, _, _)| label.starts_with("Stereo field")),
             "the field replaces the strips"
         );
-        let faders = w.find("Faders");
+        let faders = w.segment("Faders");
         w.click_at(faders.center());
         w.settle();
         assert!(!w.app.mixer.field_mode);
@@ -180,7 +180,7 @@ fn release_regression_record_into_timeline_from_mixer_reveals_destination() {
     w.app.selected_track_id = Some(edited);
     w.app.set_desk_open(true);
     w.settle();
-    w.click_at(w.find("● Record into timeline").center());
+    w.click_at(w.find("Record into Timeline").center());
     w.settle();
     assert!(!w.app.desk.open);
     assert_eq!(w.app.selected_track_id, Some(armed));
@@ -233,7 +233,7 @@ fn field_two_axis_touch_drag_returns_pan_and_gain_to_the_audible_mix() {
     let mut w = Window::new(1280., 800.);
     w.view(true);
     w.settle();
-    w.click_at(w.find("Field").center());
+    w.click_at(w.segment("Field").center());
     w.settle();
     let id = w.app.project.tracks[0].id;
     w.app.selected_track_id = Some(id);

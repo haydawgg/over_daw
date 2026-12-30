@@ -14,7 +14,7 @@ fn graph(ui: &mut egui::Ui, flow: &mut Flow) {
         flow.selected = index(pos.x);
     }
     let painter = ui.painter();
-    painter.rect_filled(rect, 8., theme::palette::CARD);
+    painter.rect_filled(rect, 8., theme::palette::card());
     for i in 0..4 {
         let y = plot.bottom() - i as f32 * plot.height() / 4.;
         painter.hline(plot.x_range(), y, (1., ui.visuals().faint_bg_color));
@@ -34,7 +34,7 @@ fn graph(ui: &mut egui::Ui, flow: &mut Flow) {
         } else if drop {
             theme::role::SOLO
         } else {
-            theme::role::ACCENT
+            theme::role::accent()
         };
         let height =
             plot.height() * (chunk.iter().map(|p| p.score).fold(0., f64::max) / peak) as f32;
@@ -93,15 +93,19 @@ pub(super) fn panel(
     ui.horizontal(|ui| {
         let last = flow.points.len() - 1;
         if ui
-            .add_enabled(flow.selected > 0, egui::Button::new("‹"))
-            .on_hover_text("Previous bar")
+            .add_enabled(
+                flow.selected > 0,
+                theme::Button::icon(theme::Icon::ChevronLeft).tooltip("Previous bar"),
+            )
             .clicked()
         {
             flow.selected -= 1;
         }
         if ui
-            .add_enabled(flow.selected < last, egui::Button::new("›"))
-            .on_hover_text("Next bar")
+            .add_enabled(
+                flow.selected < last,
+                theme::Button::icon(theme::Icon::ChevronRight).tooltip("Next bar"),
+            )
             .clicked()
         {
             flow.selected += 1;
@@ -117,8 +121,8 @@ pub(super) fn panel(
     let i = flow.selected;
     let mut compare = false;
     egui::Frame::new()
-        .fill(theme::palette::CARD)
-        .corner_radius(9)
+        .fill(theme::palette::card())
+        .corner_radius(crate::theme::radius::MD)
         .inner_margin(12)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());

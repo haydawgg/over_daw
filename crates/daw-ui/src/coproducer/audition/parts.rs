@@ -294,7 +294,7 @@ impl Parts {
 
 fn color(role: MidiVoice) -> egui::Color32 {
     match role {
-        MidiVoice::Melody => theme::role::ACCENT,
+        MidiVoice::Melody => theme::role::accent(),
         MidiVoice::Bass => theme::role::ONLINE,
         MidiVoice::Chords => theme::role::SOLO,
     }

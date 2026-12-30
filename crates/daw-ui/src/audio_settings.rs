@@ -1,5 +1,6 @@
 //! Device choices are private to the settings window until Apply succeeds.
 //! Live tests have a separate lifetime and never start a recording.
+use crate::theme::PickerExt as _;
 use crate::{
     DawApp,
     app_settings::AppSettings,
@@ -215,7 +216,7 @@ impl Draft {
         } else if changed {
             ("Pending changes".to_owned(), role::SOLO)
         } else if !offline {
-            ("Using applied settings".to_owned(), palette::TEXT_MUTED)
+            ("Using applied settings".to_owned(), palette::text_muted())
         } else {
             return;
         };
@@ -751,8 +752,14 @@ impl DawApp {
                     });
                 let overflow = ui.available_width() < 460.;
                 ui.horizontal_wrapped(|ui| {
-                    ui.selectable_value(&mut d.midi_tab, false, "Audio");
-                    if ui.selectable_value(&mut d.midi_tab, true, "MIDI").changed() {
+                    if theme::segmented(
+                        ui,
+                        "settings_tabs",
+                        &mut d.midi_tab,
+                        &[(false, "Audio"), (true, "MIDI")],
+                        theme::Size::Medium,
+                    ) && d.midi_tab
+                    {
                         d.stop_tests(self);
                     }
                     ui.separator();
@@ -919,10 +926,9 @@ impl DawApp {
                     let label = |pair: u8| format!("Out {}/{}", pair * 2 + 1, pair * 2 + 2);
                     d.pair_choice = d.pair_choice.min(pairs as u8 - 1);
                     egui::ComboBox::from_id_salt("output_pair_test_choice")
-                        .icon(crate::theme::combo_icon)
                         .selected_text(label(d.pair_choice))
                         .width(90.)
-                        .show_ui(ui, |ui| {
+                        .show_picker(ui, |ui| {
                             for pair in 0..pairs as u8 {
                                 if ui
                                     .selectable_label(d.pair_choice == pair, label(pair))
@@ -1255,20 +1261,20 @@ impl DawApp {
                         ));
                         let mut min = mapping.min;
                         let mut max = mapping.max;
-                        let min_resp = ui.add(
+                        let min_resp = ui.add(crate::theme::boxed(
                             egui::DragValue::new(&mut min)
                                 .range(0.0..=1.0)
                                 .update_while_editing(false)
                                 .speed(0.01)
                                 .prefix("Min "),
-                        );
-                        let max_resp = ui.add(
+                        ));
+                        let max_resp = ui.add(crate::theme::boxed(
                             egui::DragValue::new(&mut max)
                                 .range(0.0..=1.0)
                                 .update_while_editing(false)
                                 .speed(0.01)
                                 .prefix("Max "),
-                        );
+                        ));
                         if min_resp.changed() || max_resp.changed() {
                             self.begin_param_gesture(
                                 crate::edit::ParamGestureKey::MidiMappingRange,
@@ -1358,9 +1364,9 @@ fn reveal_focused_setting(ui: &egui::Ui) {
 
 fn card(ui: &mut egui::Ui, contents: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
-        .fill(palette::BG1)
+        .fill(palette::bg1())
         .inner_margin(12)
-        .corner_radius(8.)
+        .corner_radius(crate::theme::radius::MD)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             contents(ui);
@@ -1426,7 +1432,7 @@ fn choose<T: PartialEq>(
     ui.horizontal(|ui| {
         ui.add_sized(
             [72., 22.],
-            egui::Label::new(egui::RichText::new(label).color(palette::TEXT_MUTED))
+            egui::Label::new(egui::RichText::new(label).color(palette::text_muted()))
                 .halign(egui::Align::LEFT),
         );
         theme::Dropdown::new(label, selected)

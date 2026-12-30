@@ -1018,13 +1018,20 @@ impl DawApp {
         ui.push_id(("compare", active.id()), |ui| {
             ui.horizontal_wrapped(|ui| {
                 for (label, name, slot) in [
-                    ("▶ Original", "original", 0),
-                    ("▶ Proposed", "proposed", index + 1),
+                    ("Original", "original", 0),
+                    ("Proposed", "proposed", index + 1),
                 ] {
                     if ui
                         .add_enabled(
                             enabled,
-                            egui::Button::new(label).selected(playing == Some(slot)),
+                            theme::Button::new(label)
+                                .with_icon(theme::Icon::Play)
+                                .toggled(
+                                    playing == Some(slot),
+                                    theme::role::PLAY,
+                                    theme::OnStyle::Tint,
+                                )
+                                .acts(),
                         )
                         .clicked()
                     {
@@ -1032,7 +1039,10 @@ impl DawApp {
                     }
                 }
                 if ui
-                    .add_enabled(playing.is_some(), egui::Button::new("Stop"))
+                    .add_enabled(
+                        playing.is_some(),
+                        theme::Button::new("Stop").with_icon(theme::Icon::Stop),
+                    )
                     .clicked()
                 {
                     action = Some("stop_playback");
@@ -1113,7 +1123,7 @@ impl DawApp {
                         fmt(default_window[0]),
                         fmt(default_window[1])
                     ));
-                    if ui.small_button("Choose bars…").clicked() {
+                    if ui.add(theme::Button::new("Choose bars…").small()).clicked() {
                         custom = Some((bar, bars));
                     }
                 });
@@ -1121,12 +1131,14 @@ impl DawApp {
                 let initial = (bar, bars);
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Listen from");
-                    ui.add(
+                    ui.add(crate::theme::boxed(
                         egui::DragValue::new(&mut bar)
                             .prefix("bar ")
                             .range(1..=1_000_000),
-                    );
-                    ui.add(egui::DragValue::new(&mut bars).suffix(" bars").range(1..=8));
+                    ));
+                    ui.add(crate::theme::boxed(
+                        egui::DragValue::new(&mut bars).suffix(" bars").range(1..=8),
+                    ));
                     if let Some(tick) = first_edit {
                         let cue = meter.bar_index(tick).saturating_add(1);
                         if ui
@@ -1155,7 +1167,11 @@ impl DawApp {
                 };
                 ui.horizontal_wrapped(|ui| {
                     ui.small(format!("{source} · bars {bar}–{}", bar + bars - 1));
-                    if lr.enabled && ui.small_button("Use active loop").clicked() {
+                    if lr.enabled
+                        && ui
+                            .add(theme::Button::new("Use active loop").small())
+                            .clicked()
+                    {
                         custom = None;
                     }
                 });
@@ -1305,8 +1321,14 @@ impl DawApp {
                             && ui
                                 .add_enabled(
                                     enabled && current,
-                                    egui::Button::new(format!("▶ {letter}"))
-                                        .selected(playing == Some(index + 1)),
+                                    theme::Button::new(letter)
+                                        .with_icon(theme::Icon::Play)
+                                        .toggled(
+                                            playing == Some(index + 1),
+                                            theme::role::PLAY,
+                                            theme::OnStyle::Tint,
+                                        )
+                                        .acts(),
                                 )
                                 .clicked()
                         {

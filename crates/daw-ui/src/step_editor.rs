@@ -2,6 +2,7 @@
 //! MIDI take it produces are committed together through the normal frame undo.
 use super::*;
 use crate::app_state::Panes;
+use crate::theme::PickerExt as _;
 use crate::theme::{palette, role};
 #[cfg(test)]
 use daw_core::steps::MAX_NUDGE;
@@ -11,7 +12,7 @@ use egui::{Key, Rect, Sense, pos2, vec2};
 /// The hit colour for a drum lane, shared by this editor and Pattern Desk's
 /// rack so one pattern looks the same in both.
 pub(crate) fn lane_tint(lane: usize) -> egui::Color32 {
-    [role::ACCENT, role::AUTO_PARAM, role::PLAY, role::SOLO][lane % 4]
+    [role::accent(), role::AUTO_PARAM, role::PLAY, role::SOLO][lane % 4]
 }
 
 const BANKS: [(u8, &str); 4] = [(0, "A"), (1, "B"), (2, "C"), (3, "D")];
@@ -621,7 +622,7 @@ impl StepEditor {
                 if ui
                     .add_enabled(
                         p.chain.len() < MAX_CHAIN,
-                        egui::Button::new(format!("+ {name}")),
+                        crate::theme::Button::new(name).with_icon(crate::theme::Icon::Plus),
                     )
                     .clicked()
                 {
@@ -837,22 +838,22 @@ impl StepEditor {
                         labels[self.lane as usize],
                         self.step + 1
                     ))
-                    .color(role::ACCENT),
+                    .color(role::accent()),
                 )
                 .truncate(),
             );
             let hit = p.hit(self.bank, self.lane, self.step);
             if hit.is_some() {
-                theme::badge(ui, "Hit", role::ACCENT);
+                theme::badge(ui, "Hit", role::accent());
             } else {
-                theme::badge(ui, "Rest", palette::TEXT_FAINT);
+                theme::badge(ui, "Rest", palette::text_faint());
             }
             let mut h = hit.unwrap_or_default();
             let mut ruler = None;
             let mut control =
                 |ui: &mut egui::Ui, label: &str, value: &mut u8, range, suffix: &str| {
                     ui.weak(label);
-                    let r = ui.add(egui::DragValue::new(value).range(range).suffix(suffix));
+                    let r = ui.add(crate::theme::boxed(egui::DragValue::new(value).range(range).suffix(suffix)));
                     track_slider_undo(&r, &mut edits.gesture, &mut edits.discrete);
                 };
             if hit.is_some() {
@@ -876,10 +877,10 @@ impl StepEditor {
             let mut grid = p.grid(self.lane);
             let mut regridded = false;
             ui.weak("Grid");
-            egui::ComboBox::from_id_salt(("lane grid", self.clip, self.lane)).icon(crate::theme::combo_icon)
+            egui::ComboBox::from_id_salt(("lane grid", self.clip, self.lane))
                 .width(64.)
                 .selected_text(grid.label())
-                .show_ui(ui, |ui| {
+                .show_picker(ui, |ui| {
                     for g in StepGrid::ALL {
                         ui.selectable_value(&mut grid, g, g.label());
                     }
@@ -901,7 +902,7 @@ impl StepEditor {
             ui.weak("Lane length");
             let r = ui
                 .add(
-                    egui::DragValue::new(&mut steps)
+                    crate::theme::boxed(egui::DragValue::new(&mut steps)
                         .range(1..=all)
                         .custom_formatter(move |n, _| {
                             if n as u8 >= all { "Full".into() } else { format!("{n:.0}") }
@@ -912,7 +913,7 @@ impl StepEditor {
                             } else {
                                 s.trim().parse().ok()
                             }
-                        }),
+                        })),
                 )
                 .on_hover_text(
                     "Steps before this lane starts over. Set 3, 5 or 7 against a full kick lane for a polyrhythm.",
@@ -1149,9 +1150,9 @@ impl StepEditor {
             heading,
             4.,
             if focused {
-                role::PRIMARY_CONTAINER
+                role::primary_container()
             } else {
-                palette::BG2
+                palette::bg2()
             },
         );
         painter.text(
@@ -1160,9 +1161,9 @@ impl StepEditor {
             caption,
             egui::FontId::proportional(12.0),
             if focused {
-                role::ON_PRIMARY_CONTAINER
+                role::on_primary_container()
             } else {
-                palette::TEXT_MUTED
+                palette::text_muted()
             },
         );
         for col in 0..16u8 {
@@ -1175,7 +1176,7 @@ impl StepEditor {
                         vec2(dx - 4., 20.),
                     ),
                     4.,
-                    role::FOCUS,
+                    role::focus(),
                 );
             }
             let color = if selected {
@@ -1183,9 +1184,9 @@ impl StepEditor {
             } else if current == Some(step) {
                 role::PLAYHEAD
             } else if col % 4 == 0 {
-                palette::TEXT
+                palette::text()
             } else {
-                palette::TEXT_FAINT
+                palette::text_faint()
             };
             painter.text(
                 pos2(origin.x + (col as f32 + 0.5) * dx, origin.y - 11.),
@@ -1227,7 +1228,7 @@ impl StepEditor {
                     if self.lane == lane {
                         tint
                     } else {
-                        palette::TEXT
+                        palette::text()
                     },
                 );
             let per = per_page(p, lane);
@@ -1241,7 +1242,7 @@ impl StepEditor {
                     egui::Align2::RIGHT_CENTER,
                     format!("↻{cycle}"),
                     egui::FontId::monospace(10.5),
-                    palette::TEXT_MUTED,
+                    palette::text_muted(),
                 );
             }
             // The playhead's 1/16 step, as a step on this lane's grid. A
@@ -1255,9 +1256,9 @@ impl StepEditor {
                 let gap = if ldx < 14. { 1. } else { 2. };
                 let pad = Rect::from_min_size(pos2(x, y), vec2(ldx, dy)).shrink2(vec2(gap, 3.));
                 let base = if (col / beat).is_multiple_of(2) {
-                    palette::BG3
+                    palette::bg3()
                 } else {
-                    palette::BG2
+                    palette::bg2()
                 };
                 if step >= cycle {
                     // What the lane plays again here, first time round.
@@ -1271,7 +1272,7 @@ impl StepEditor {
                     continue;
                 }
                 let base = if focused && self.step == step {
-                    theme::mix(base, role::FOCUS, 0.16)
+                    theme::mix(base, role::focus(), 0.16)
                 } else {
                     base
                 };
@@ -1280,7 +1281,7 @@ impl StepEditor {
                     painter.rect_stroke(
                         pad.shrink(1.),
                         4.,
-                        (1.5, palette::TEXT_MUTED.gamma_multiply(0.7)),
+                        (1.5, palette::text_muted().gamma_multiply(0.7)),
                         egui::StrokeKind::Inside,
                     );
                 }
@@ -1330,7 +1331,7 @@ impl StepEditor {
                                     vec2(w * (100 - h.chance) as f32 / 100., 4.),
                                 ),
                                 1.,
-                                palette::BG0,
+                                palette::bg0(),
                             );
                         }
                     }
@@ -1374,13 +1375,13 @@ impl StepEditor {
                     painter.rect_stroke(
                         pad.expand(1.5),
                         5.,
-                        egui::Stroke::new(1.5, role::FOCUS),
+                        egui::Stroke::new(1.5, role::focus()),
                         egui::StrokeKind::Outside,
                     );
                     painter.rect_stroke(
                         pad,
                         4.,
-                        egui::Stroke::new(1.5, palette::BG0),
+                        egui::Stroke::new(1.5, palette::bg0()),
                         egui::StrokeKind::Outside,
                     );
                 }
@@ -1396,7 +1397,7 @@ impl StepEditor {
                             if current == Some(step) {
                                 role::PLAYHEAD
                             } else {
-                                palette::TEXT
+                                palette::text()
                             },
                         ),
                         egui::StrokeKind::Inside,
@@ -1499,16 +1500,16 @@ impl StepEditor {
             egui::Align2::LEFT_TOP,
             "Velocity",
             egui::FontId::proportional(12.0),
-            palette::TEXT_FAINT,
+            palette::text_faint(),
         );
-        painter.rect_filled(plot, 4., palette::BG1);
+        painter.rect_filled(plot, 4., palette::bg1());
         let level = |velocity: f32| plot.bottom() - plot.height() * (velocity - 1.) / 126.;
         painter.line_segment(
             [
                 pos2(plot.left(), level(64.)),
                 pos2(plot.right(), level(64.)),
             ],
-            egui::Stroke::new(1., palette::BG3),
+            egui::Stroke::new(1., palette::bg3()),
         );
         let gap = if dx < 14. { 1. } else { 2. };
         for col in 0..per {
@@ -1519,7 +1520,7 @@ impl StepEditor {
                 pos2(left + dx - gap, plot.bottom() - 1.),
             );
             if col / (per / 4) % 2 == 1 {
-                painter.rect_filled(column, 2., palette::BG2.gamma_multiply(0.6));
+                painter.rect_filled(column, 2., palette::bg2().gamma_multiply(0.6));
             }
             if step >= cycle {
                 if let Some(h) = p.hit(self.bank, self.lane, step % cycle) {
@@ -1558,21 +1559,21 @@ impl StepEditor {
                         },
                         h.velocity.to_string(),
                         egui::FontId::monospace(10.5),
-                        palette::TEXT_MUTED,
+                        palette::text_muted(),
                     );
                 }
             } else {
                 painter.circle_stroke(
                     pos2(column.center().x, column.bottom() - 4.),
                     2.,
-                    egui::Stroke::new(1., palette::TEXT_FAINT.gamma_multiply(0.6)),
+                    egui::Stroke::new(1., palette::text_faint().gamma_multiply(0.6)),
                 );
             }
             if step == self.step {
                 painter.rect_stroke(
                     column,
                     2.,
-                    egui::Stroke::new(1., palette::TEXT_MUTED),
+                    egui::Stroke::new(1., palette::text_muted()),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -1581,14 +1582,14 @@ impl StepEditor {
             let y = level(f32::from(velocity_at(plot, pos.y)));
             painter.line_segment(
                 [pos2(plot.left(), y), pos2(plot.right(), y)],
-                egui::Stroke::new(1., palette::TEXT_FAINT.gamma_multiply(0.5)),
+                egui::Stroke::new(1., palette::text_faint().gamma_multiply(0.5)),
             );
             painter.text(
                 pos2(plot.right() - 4., plot.top() + 2.),
                 egui::Align2::RIGHT_TOP,
                 format!("vel {}", velocity_at(plot, pos.y)),
                 egui::FontId::monospace(10.5),
-                palette::TEXT,
+                palette::text(),
             );
         }
         r.widget_info(|| {
@@ -1636,30 +1637,30 @@ fn timing_ruler(
     if ui.is_rect_visible(rect) {
         let enabled = ui.is_enabled();
         let painter = ui.painter();
-        painter.rect_filled(rect, 3., palette::BG2);
+        painter.rect_filled(rect, 3., palette::bg2());
         let (cx, cy) = (rect.center().x, rect.center().y);
         painter.line_segment(
             [pos2(cx - half, cy), pos2(cx + half, cy)],
-            egui::Stroke::new(1., palette::BG4),
+            egui::Stroke::new(1., palette::bg4()),
         );
         for k in [-1., -0.5, 0.5, 1.] {
             let x = cx + half * k;
             painter.line_segment(
                 [pos2(x, cy - 3.), pos2(x, cy + 3.)],
-                egui::Stroke::new(1., palette::BG4),
+                egui::Stroke::new(1., palette::bg4()),
             );
         }
         painter.line_segment(
             [pos2(cx, rect.top() + 2.), pos2(cx, rect.bottom() - 2.)],
-            egui::Stroke::new(1., palette::TEXT_FAINT),
+            egui::Stroke::new(1., palette::text_faint()),
         );
         let x = cx + half * f32::from(*nudge) / max_nudge;
         let ink = if !enabled {
-            palette::TEXT_FAINT
+            palette::text_faint()
         } else if *nudge < 0 {
             role::AUTO_PARAM
         } else {
-            role::ACCENT
+            role::accent()
         };
         painter.line_segment([pos2(cx, cy), pos2(x, cy)], egui::Stroke::new(3., ink));
         painter.circle_filled(pos2(x, cy), 4., ink);
@@ -1667,7 +1668,7 @@ fn timing_ruler(
             painter.rect_stroke(
                 rect,
                 3.,
-                egui::Stroke::new(1., palette::TEXT_MUTED),
+                egui::Stroke::new(1., palette::text_muted()),
                 egui::StrokeKind::Inside,
             );
         }

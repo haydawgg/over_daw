@@ -417,12 +417,12 @@ impl DawApp {
                     ),
                 ] {
                     ui.label(label);
-                    ui.add(
+                    ui.add(crate::theme::boxed(
                         egui::DragValue::new(value)
                             .range(lo..=hi)
                             .speed(1.0)
                             .suffix(" ms"),
-                    )
+                    ))
                     .on_hover_text(tip);
                 }
             });
@@ -430,7 +430,10 @@ impl DawApp {
                 let (text, color) = match (&open.analysis, &plan) {
                     (Analysis::Running(_), _) => {
                         ui.spinner();
-                        ("Measuring the clip…".to_owned(), theme::palette::TEXT_MUTED)
+                        (
+                            "Measuring the clip…".to_owned(),
+                            theme::palette::text_muted(),
+                        )
                     }
                     (Analysis::Failed(error), _) => {
                         (error.clone(), theme::role::ON_DANGER_CONTAINER)
@@ -443,19 +446,19 @@ impl DawApp {
                             plan.removed_secs,
                             plan.clip_secs,
                         ),
-                        theme::role::DISPLAY,
+                        theme::role::display(),
                     ),
                     (_, Some(Err(reason))) => (
                         reason.message().to_owned(),
                         theme::role::ON_DANGER_CONTAINER,
                     ),
-                    (_, None) => (String::new(), theme::palette::TEXT_MUTED),
+                    (_, None) => (String::new(), theme::palette::text_muted()),
                 };
                 ui.add(egui::Label::new(egui::RichText::new(text).color(color)).truncate());
                 if let Some(peak) = peak.filter(|p| p.is_finite()) {
                     ui.label(
                         egui::RichText::new(format!("Clip peak {peak:.1} dBFS"))
-                            .color(theme::palette::TEXT_MUTED),
+                            .color(theme::palette::text_muted()),
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

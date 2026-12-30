@@ -123,7 +123,7 @@ impl DawApp {
                     10,
                     if height < 100. { 5 } else { 8 },
                 ))
-                .corner_radius(7.)
+                .corner_radius(crate::theme::radius::SM)
                 .fill(theme::palette::CUE_SURFACE)
                 .show(ui, |ui| {
                     ui.set_width(150.);
@@ -179,7 +179,7 @@ impl DawApp {
             ui.label(
                 RichText::new("NEXT  /  none queued")
                     .size(12.0)
-                    .color(MUTED),
+                    .color(muted()),
             );
         }
     }
@@ -264,7 +264,7 @@ impl DawApp {
                 } else {
                     "Pick a section, then press Space"
                 };
-                (format!("{action} · {hint}"), MUTED)
+                (format!("{action} · {hint}"), muted())
             };
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
@@ -543,7 +543,7 @@ impl DawApp {
                         if shortcut {
                             let center = pad.rect.left_center() + vec2(17., 0.);
                             let keycap = egui::Rect::from_center_size(center, vec2(16., 19.));
-                            let ink = if locked || !in_loop { MUTED } else { DESK };
+                            let ink = if locked || !in_loop { muted() } else { DESK };
                             ui.painter().rect(
                                 keycap,
                                 3.,
@@ -605,7 +605,7 @@ fn cue_hint(ui: &egui::Ui, text: &str, shorter: &str) -> String {
     let width = ui.available_width();
     let fits = |s: &str| {
         ui.painter()
-            .layout_no_wrap(s.to_owned(), FontId::proportional(12.), MUTED)
+            .layout_no_wrap(s.to_owned(), FontId::proportional(12.), muted())
             .size()
             .x
             <= width
@@ -672,7 +672,7 @@ fn bar_clock(
         label,
         format!("BAR {:02}", bar + 1),
         FontId::monospace(20.0),
-        theme::palette::TEXT_BRIGHT,
+        theme::palette::text_bright(),
     );
     let beat = (tick.saturating_sub(start) / len) + 1;
     p.text(
@@ -680,14 +680,14 @@ fn bar_clock(
         label,
         format!("BEAT {beat}  ·  {}/{}", sig.numerator, sig.denominator),
         FontId::monospace(12.0),
-        MUTED,
+        muted(),
     );
     if let Some(s) = current {
         let progress = tick.saturating_sub(s.start_tick) as f32 / s.length_ticks().max(1) as f32;
         let y = rect.bottom() - 1.;
         p.line_segment(
             [pos2(rect.left(), y), pos2(rect.right(), y)],
-            (2., MUTED.gamma_multiply(0.25)),
+            (2., muted().gamma_multiply(0.25)),
         );
         p.line_segment(
             [

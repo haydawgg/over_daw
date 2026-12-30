@@ -175,10 +175,10 @@ impl AudioClipEditor {
             let mut pitch = i32::from(snapshot.pitch_semitones);
             let pitch_resp = ui
                 .add(
-                    egui::DragValue::new(&mut pitch)
+                    crate::theme::boxed(egui::DragValue::new(&mut pitch)
                         .range(-24..=24)
                         .speed(0.1)
-                        .suffix(" st"),
+                        .suffix(" st")),
                 )
                 .on_hover_text("Non-destructive transpose (double-click to reset)");
             if pitch_resp.double_clicked() {
@@ -298,10 +298,10 @@ impl AudioClipEditor {
             let mut detune = snapshot.detune_cents;
             let detune_resp = ui
                 .add(
-                    egui::DragValue::new(&mut detune)
+                    crate::theme::boxed(egui::DragValue::new(&mut detune)
                         .range(-100.0..=100.0)
                         .speed(0.2)
-                        .suffix(" ct"),
+                        .suffix(" ct")),
                 )
                 .on_hover_text("Fine tuning in cents (double-click to reset)");
             if detune_resp.double_clicked() {
@@ -563,7 +563,7 @@ impl AudioClipEditor {
             self.canvas_rect = Some(wave_rect);
         }
         let wp = ui.painter_at(wave_rect);
-        wp.rect_filled(wave_rect, 4.0, theme::role::WAVE_WELL);
+        wp.rect_filled(wave_rect, 4.0, theme::role::wave_well());
         wp.rect_stroke(
             wave_rect,
             4.0,
@@ -648,7 +648,7 @@ impl AudioClipEditor {
                 egui::Align2::CENTER_CENTER,
                 "Audio unavailable",
                 egui::FontId::proportional(12.0),
-                theme::palette::TEXT_DIM,
+                theme::palette::text_dim(),
             );
         }
 

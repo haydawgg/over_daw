@@ -145,7 +145,7 @@ fn mix() -> Window {
 #[test]
 fn field_selection_reveals_the_level_and_fader() {
     let mut w = mix();
-    tap(&mut w, "Field");
+    w.choose_segment("Field");
     let last = w.app.project.tracks[23].id;
     w.app.selected_track_id = Some(last);
     w.settle();
@@ -176,7 +176,7 @@ fn field_selection_reveals_the_level_and_fader() {
             .iter()
             .any(|n| n.0 == "24  Channel 24" && n.2.top() > 165. && n.2.bottom() < 290.)
     );
-    tap(&mut w, "Faders");
+    w.choose_segment("Faders");
     assert!(
         w.app
             .mixer
@@ -233,7 +233,7 @@ fn send_mix_keeps_the_width_picker_visible_but_disabled() {
         w.app.current_settings().mixer_strip_size,
         crate::mixer::StripSize::Expanded
     );
-    tap(&mut w, "Field");
+    w.choose_segment("Field");
     assert!(!w.nodes.iter().any(|n| n.0 == "Expanded"));
 }
 
@@ -309,7 +309,7 @@ fn rack_identifies_the_voice_next_to_the_shift_controls() {
             .find(|n| n.0 == format!("Shift {name}"))
             .unwrap()
             .2;
-        assert!((target.center().y - w.find("Shift left").center().y).abs() < 8.);
+        assert!((target.center().y - w.find("Shift Left").center().y).abs() < 8.);
     }
 }
 
@@ -377,7 +377,7 @@ fn mixed_track_and_clip_review_never_promises_clip_only_approval() {
     ).unwrap();
     assert!(receipt["preview_id"].is_string());
     w.settle();
-    tap(&mut w, "Review •");
+    w.choose_segment("Review •");
     assert!(
         w.nodes
             .iter()

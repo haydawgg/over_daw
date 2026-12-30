@@ -355,7 +355,7 @@ fn field_overlaps_cycle_at_true_coordinates_and_drag_the_selected_source() {
     let source = |id, pan| super::field::Source {
         id,
         name: String::new(),
-        color: crate::theme::role::ACCENT,
+        color: crate::theme::role::accent(),
         pan,
         gain: 0.8,
         fixed: false,

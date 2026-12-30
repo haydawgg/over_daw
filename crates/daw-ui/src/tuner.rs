@@ -216,7 +216,7 @@ pub(crate) fn readout(ui: &mut eframe::egui::Ui, reading: Option<TunerReading>) 
                 reading.note_name(),
                 if reading.in_tune() { in_tune } else { off },
             ),
-            None => ("—".to_owned(), theme::palette::TEXT_MUTED),
+            None => ("—".to_owned(), theme::palette::text_muted()),
         };
         ui.add_sized(
             [44.0, 28.0],
@@ -246,7 +246,7 @@ pub(crate) fn readout(ui: &mut eframe::egui::Ui, reading: Option<TunerReading>) 
             painter.vline(
                 x,
                 (rect.center().y - tick)..=(rect.center().y + tick),
-                egui::Stroke::new(1.0, theme::palette::TEXT_MUTED),
+                egui::Stroke::new(1.0, theme::palette::text_muted()),
             );
         }
         if let Some(reading) = reading {
@@ -260,13 +260,13 @@ pub(crate) fn readout(ui: &mut eframe::egui::Ui, reading: Option<TunerReading>) 
                 egui::RichText::new(format!("{:+.0}¢  {:.1} Hz", reading.cents, reading.freq_hz))
                     .monospace()
                     .size(12.0)
-                    .color(theme::palette::TEXT_MUTED),
+                    .color(theme::palette::text_muted()),
             );
         } else {
             ui.label(
                 egui::RichText::new("Play a note")
                     .size(12.0)
-                    .color(theme::palette::TEXT_MUTED),
+                    .color(theme::palette::text_muted()),
             );
         }
     });

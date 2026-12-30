@@ -52,7 +52,7 @@ struct Cue {
     token: u64,
 }
 
-use theme::palette::{CUE_ACCENT as DESK, FIELD_ACCENT as FIELD, TEXT_MUTED as MUTED};
+use theme::palette::{CUE_ACCENT as DESK, FIELD_ACCENT as FIELD, text_muted as muted};
 
 fn eyebrow(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
     ui.label(
@@ -181,9 +181,9 @@ impl DawApp {
             || ui.rect_contains_pointer(ui.max_rect()))
             && crate::modal_focus::shortcuts_allowed(ui.ctx());
         egui::Frame::new()
-            .fill(theme::palette::BG1)
-            .stroke(egui::Stroke::new(1.0, theme::palette::STRIP_BORDER))
-            .corner_radius(6.0)
+            .fill(theme::palette::bg1())
+            .stroke(egui::Stroke::new(1.0, theme::palette::strip_border()))
+            .corner_radius(crate::theme::radius::SM)
             .inner_margin(egui::Margin::symmetric(8, 6))
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());

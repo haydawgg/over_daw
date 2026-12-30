@@ -269,8 +269,8 @@ impl DawApp {
                     .map(|loaded| (loaded.has_editor(), loaded.editor_open()));
                 let mut replacement = None;
                 egui::Frame::new()
-                    .fill(theme::palette::BG0)
-                    .corner_radius(egui::CornerRadius::same(8))
+                    .fill(theme::palette::bg0())
+                    .corner_radius(crate::theme::radius::MD)
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -297,7 +297,7 @@ impl DawApp {
                                     egui::RichText::new(plugin_name)
                                         .family(theme::semibold())
                                         .size(13.0)
-                                        .color(theme::palette::TEXT),
+                                        .color(theme::palette::text()),
                                 )
                                 .truncate(),
                             );
@@ -417,9 +417,9 @@ impl DawApp {
                                             egui::Button::new(
                                                 egui::RichText::new("Move Earlier").color(
                                                     if index > 0 {
-                                                        theme::palette::TEXT
+                                                        theme::palette::text()
                                                     } else {
-                                                        theme::palette::TEXT_FAINT
+                                                        theme::palette::text_faint()
                                                     },
                                                 ),
                                             ),
@@ -435,9 +435,9 @@ impl DawApp {
                                             egui::Button::new(
                                                 egui::RichText::new("Move Later").color(
                                                     if index + 1 < effect_count {
-                                                        theme::palette::TEXT
+                                                        theme::palette::text()
                                                     } else {
-                                                        theme::palette::TEXT_FAINT
+                                                        theme::palette::text_faint()
                                                     },
                                                 ),
                                             ),
@@ -470,7 +470,7 @@ impl DawApp {
                                     Button::new("Window")
                                         .with_icon(Icon::Window)
                                         .small()
-                                        .toggled(window_open, theme::role::ACCENT, OnStyle::Tint),
+                                        .toggled(window_open, theme::role::accent(), OnStyle::Tint),
                                 )
                                 .on_hover_text("Show or hide the plug-in's own editor window")
                                 .on_disabled_hover_text(if mounted {
@@ -1036,7 +1036,7 @@ impl DawApp {
                         }
                         if total > 0 {
                             if ui
-                                .add(theme::Button::new("<").small().tooltip("Previous preset"))
+                                .add(theme::Button::icon(theme::Icon::ChevronLeft).small().tooltip("Previous preset"))
                                 .clicked()
                             {
                                 let next = match self.clap.preset_index {
@@ -1047,7 +1047,7 @@ impl DawApp {
                                 preset_apply_index = Some(next);
                             }
                             if ui
-                                .add(theme::Button::new(">").small().tooltip("Next preset"))
+                                .add(theme::Button::icon(theme::Icon::ChevronRight).small().tooltip("Next preset"))
                                 .clicked()
                             {
                                 let next = match self.clap.preset_index {

@@ -90,7 +90,7 @@ impl PianoRollView {
                     egui::RichText::new(
                         "Select or double-click a clip in the Arrangement view to edit MIDI notes.",
                     )
-                    .color(theme::palette::TEXT_DIM),
+                    .color(theme::palette::text_dim()),
                 );
             });
             return out;
@@ -186,7 +186,7 @@ impl PianoRollView {
                     &chord_pitches,
                     self.scale.is_some_and(|(_, k)| scale_uses_flats(k)),
                 ) {
-                    theme::badge(ui, &chord, role::ACCENT);
+                    theme::badge(ui, &chord, role::accent());
                     ui.add_space(6.0);
                 }
             }
@@ -271,7 +271,7 @@ impl PianoRollView {
                     .add(Button::icon(Icon::Fit)
                         .small()
                         .kind(Kind::Ghost)
-                        .toggled(self.fit_time, theme::role::ACCENT, theme::OnStyle::Tint)
+                        .toggled(self.fit_time, theme::role::accent(), theme::OnStyle::Tint)
                         .tooltip("Fit clip to width · click again to reset zoom"))
                     .clicked()
                 {
@@ -280,9 +280,19 @@ impl PianoRollView {
                     self.pixels_per_beat = 88.0;
                 }
                 group_gap(ui);
-                ui.toggle_value(&mut self.link_seeks, "Link").on_hover_text(
-                    "Reveal the playhead in this clip when seeking in the arrangement or Cue Desk",
-                );
+                if ui
+                    .add(
+                        Button::new("Link")
+                            .small()
+                            .toggled(self.link_seeks, role::accent(), OnStyle::Tint)
+                            .tooltip(
+                                "Reveal the playhead in this clip when seeking in the arrangement or Cue Desk",
+                            ),
+                    )
+                    .clicked()
+                {
+                    self.link_seeks = !self.link_seeks;
+                }
                 let scale_text = self.scale.map_or_else(
                     || "Scale: Off".to_owned(),
                     |(root, kind)| format!("{} {}", KEY_NAMES[usize::from(root % 12)], kind.label()),
@@ -329,7 +339,7 @@ impl PianoRollView {
                     .add(
                         Button::new("Lock")
                             .small()
-                            .toggled(self.scale_lock && self.scale.is_some(), role::ACCENT, OnStyle::Tint)
+                            .toggled(self.scale_lock && self.scale.is_some(), role::accent(), OnStyle::Tint)
                             .tooltip("Scale Lock: snap new, moved, and nudged notes into the highlighted scale"),
                     )
                     .clicked()
@@ -423,7 +433,7 @@ impl PianoRollView {
                     .add(
                         Button::new("Steps")
                             .small()
-                            .toggled(self.drum_step_mode, role::ACCENT, OnStyle::Tint)
+                            .toggled(self.drum_step_mode, role::accent(), OnStyle::Tint)
                             .tooltip("Drum step mode: click toggles a hit, drag vertically for velocity"),
                     )
                     .clicked()
@@ -435,7 +445,7 @@ impl PianoRollView {
                     Button::icon(Icon::MoreVert)
                         .small()
                         .kind(Kind::Ghost)
-                        .toggled(self.show_ghosts || self.show_note_editor, role::ACCENT, OnStyle::Tint)
+                        .toggled(self.show_ghosts || self.show_note_editor, role::accent(), OnStyle::Tint)
                         .accessible_label("Piano roll view options")
                         .tooltip("View options: ghost notes and the numeric note editor"),
                 );
@@ -455,7 +465,7 @@ impl PianoRollView {
                         has_notes,
                         Button::new("Shape")
                             .small()
-                            .toggled(self.show_shape, role::ACCENT, OnStyle::Tint)
+                            .toggled(self.show_shape, role::accent(), OnStyle::Tint)
                             .tooltip("Voice, strum, flam and loosen notes. Play the song to hear it as you drag"),
                     )
                     .clicked()
@@ -664,7 +674,7 @@ impl PianoRollView {
                                 egui::Align2::CENTER_CENTER,
                                 cue,
                                 egui::FontId::proportional(12.0),
-                                theme::palette::TEXT,
+                                theme::palette::text(),
                             );
                         }
                     }
@@ -773,7 +783,7 @@ impl PianoRollView {
                 egui::vec2(gutter_width, velocity_height),
             );
             let lp = ui.painter_at(label_rect);
-            lp.rect_filled(label_rect, 0.0, theme::palette::SUNKEN);
+            lp.rect_filled(label_rect, 0.0, theme::palette::sunken());
             ui.allocate_ui_with_layout(
                 egui::vec2(gutter_width, velocity_height),
                 egui::Layout::left_to_right(egui::Align::Center),

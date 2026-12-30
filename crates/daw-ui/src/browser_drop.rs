@@ -128,23 +128,23 @@ impl DawApp {
         painter.rect_stroke(
             rect.shrink(1.0),
             4.0,
-            egui::Stroke::new(2.0, theme::role::ACCENT),
+            egui::Stroke::new(2.0, theme::role::accent()),
             egui::StrokeKind::Inside,
         );
         let galley = painter.layout_no_wrap(
             label.clone(),
             theme::typography::label(),
-            theme::palette::TEXT,
+            theme::palette::text(),
         );
         let chip = egui::Rect::from_min_size(
             egui::pos2(rect.left() + 6.0, rect.bottom() - galley.size().y - 10.0),
             galley.size() + egui::vec2(10.0, 6.0),
         );
-        painter.rect_filled(chip, 4.0, theme::palette::BG3);
+        painter.rect_filled(chip, 4.0, theme::palette::bg3());
         painter.galley(
             chip.min + egui::vec2(5.0, 3.0),
             galley,
-            theme::palette::TEXT,
+            theme::palette::text(),
         );
 
         if !ctx.input(|i| i.pointer.any_released()) {

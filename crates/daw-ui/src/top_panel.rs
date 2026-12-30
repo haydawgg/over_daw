@@ -179,7 +179,7 @@ impl DawApp {
                         ui.label(
                             egui::RichText::new(format!("Interface size: {:.0}%", zoom * 100.0))
                                 .size(12.0)
-                                .color(theme::palette::TEXT_FAINT),
+                                .color(theme::palette::text_faint()),
                         );
                         for id in [Id::ZoomIn, Id::ZoomOut, Id::ActualSize] {
                             self.command_item(ui, id, ui_time);
@@ -213,14 +213,13 @@ impl DawApp {
                         self.command_toggle(ui, Id::DevicesUnderEditor, self.layout.devices_under, ui_time);
                         self.command_toggle(ui, Id::Tips, !self.layout.tips_dismissed, ui_time);
                         self.command_toggle(ui, Id::ReduceMotion, self.layout.reduce_motion, ui_time);
+                        self.command_item(ui, Id::Appearance, ui_time);
                         ui.separator();
                         self.folders_menu(ui);
-                        ui.separator();
                         if ui.selectable_label(self.desk.open, "Pattern Desk").clicked() {
                             self.set_desk_open(!self.desk.open);
                             ui.close();
                         }
-                        ui.separator();
                         // A submenu, so the menu still fits a laptop screen.
                         ui.menu_button("Layouts", |ui| {
                             ui.set_min_width(200.0);
@@ -452,7 +451,6 @@ impl DawApp {
                             .add(
                                 theme::Button::new(title)
                                     .kind(theme::Kind::Ghost)
-                                    .pill()
                                     .tooltip(format!(
                                         "{} · {save_state} · click to rename",
                                         self.project.name
@@ -596,9 +594,8 @@ impl DawApp {
                         if ui
                             .add(
                                 Button::new(audio_label)
-                                    .pill()
                                     .leading_dot(if online { role::ONLINE } else { role::DANGER })
-                                    .toggled(self.layout.show_audio_settings, role::ACCENT, OnStyle::Tint)
+                                    .toggled(self.layout.show_audio_settings, role::accent(), OnStyle::Tint)
                                     .tooltip("Audio output and MIDI input settings"),
                             )
                             .clicked()
@@ -610,7 +607,6 @@ impl DawApp {
                         if quick_learn && self.midi_learn.mode && ui
                             .add(
                                 Button::new(if narrow { "Learn" } else { "MIDI Learn" })
-                                    .pill()
                                     .toggled(self.midi_learn.mode, role::AUTO_PARAM, OnStyle::Tint)
                                     .tooltip(Id::MidiLearn.hint(&ctx, "MIDI Learn: click a highlighted control, then move a hardware knob or key")),
                             )
@@ -621,9 +617,8 @@ impl DawApp {
                         if quick_ai && ui
                             .add(
                                 Button::new(if full_ai { "Co-Producer" } else { "AI" })
-                                    .pill()
                                     .leading_dot(self.coproducer.activity_color(ui_time, self.doc.generation))
-                                    .toggled(self.coproducer.visible(), role::ACCENT, OnStyle::Tint)
+                                    .toggled(self.coproducer.visible(), role::accent(), OnStyle::Tint)
                                     .tooltip("Co-Producer · Try local ideas, review edits or connect an AI client"),
                             )
                             .clicked()
@@ -633,8 +628,8 @@ impl DawApp {
                         if quick_export && ui
                             .add(
                                 Button::new("Export")
-                                    .pill()
-                                    .toggled(self.files.export.open, role::ACCENT, OnStyle::Tint)
+                                    .toggled(self.files.export.open, role::accent(), OnStyle::Tint)
+                                    .acts()
                                     .tooltip("Render the song to an audio file"),
                             )
                             .clicked()
@@ -649,7 +644,7 @@ impl DawApp {
                                 .add(
                                     Button::icon(Icon::Piano)
                                         .kind(Kind::Ghost)
-                                        .toggled(self.layout.show_keyboard_panel, role::ACCENT, OnStyle::Tint)
+                                        .toggled(self.layout.show_keyboard_panel, role::accent(), OnStyle::Tint)
                                         .accessible_label("Keyboard Panel")
                                         .tooltip(Id::KeyboardPanel.hint(&ctx, "Show or hide the on-screen keyboard")),
                                 )
@@ -665,7 +660,7 @@ impl DawApp {
                                         Button::icon(Icon::Music)
                                     }
                                         .kind(Kind::Ghost)
-                                        .toggled(self.samples.open, role::ACCENT, OnStyle::Tint)
+                                        .toggled(self.samples.open, role::accent(), OnStyle::Tint)
                                         .accessible_label("Sample Browser")
                                         .tooltip(Id::SampleBrowser.hint(&ctx, "Show or hide the sample browser")),
                                 )
@@ -678,7 +673,7 @@ impl DawApp {
                                 .add(
                                     Button::icon(Icon::Sliders)
                                         .kind(Kind::Ghost)
-                                        .toggled(inspector, role::ACCENT, OnStyle::Tint)
+                                        .toggled(inspector, role::accent(), OnStyle::Tint)
                                         .accessible_label("Track Inspector")
                                         .tooltip(Id::Inspector.hint(&ctx, "Show or hide the Track Inspector")),
                                 )
@@ -1082,7 +1077,7 @@ mod tests {
         assert_eq!(count(&header), 1, "{:?}", header.labels());
         header.click("Restore dismissed ideas");
         assert_eq!(count(&header), 2);
-        header.click("×");
+        header.click("Close Co-Producer");
         assert!(!header.app.coproducer.ideas_open);
         assert!(!header.app.coproducer.enabled);
     }
@@ -1147,9 +1142,9 @@ mod tests {
             "{:?}",
             header.labels()
         );
-        header.click("›");
+        header.click("Next bar");
         assert!(header.labels().contains(&"Bar 4 · Rush"));
-        header.click("‹");
+        header.click("Previous bar");
         assert!(header.labels().contains(&"Bar 3 · Fold"));
         assert_eq!(header.app.project, song);
         assert_eq!(header.app.edits.undo_len(), 0);
@@ -1255,17 +1250,12 @@ mod tests {
             header.screen.max = egui::pos2(width as f32, width as f32 * 9.0 / 16.0);
             header.frame(vec![]);
             header.frame(vec![]);
-            let tempo = if width < 834 {
-                "Drag or click to set the tempo"
-            } else {
-                "BPM"
-            };
             let controls = [
                 "Play",
                 "Stop",
                 "Record armed tracks",
                 "Recording options:",
-                tempo,
+                "Drag or click to set the tempo",
                 "Master level meter",
             ];
             let rects = controls.map(|label| header.bounds(label));

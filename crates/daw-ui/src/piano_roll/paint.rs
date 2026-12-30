@@ -79,12 +79,12 @@ impl PianoRollView {
                 .scale
                 .map(|(root, kind)| scale_degree(pitch, root, kind))
             {
-                Some(Some(true)) => theme::grid::ROW_ROOT,
-                Some(Some(false)) => theme::grid::ROW_IN_SCALE,
-                Some(None) => theme::grid::ROW_OFF_SCALE,
-                None if is_black => theme::grid::ROW_BLACK,
-                None if pitch % 12 == 0 => theme::grid::ROW_C,
-                None => theme::grid::ROW,
+                Some(Some(true)) => theme::grid::row_root(),
+                Some(Some(false)) => theme::grid::row_in_scale(),
+                Some(None) => theme::grid::row_off_scale(),
+                None if is_black => theme::grid::row_black(),
+                None if pitch % 12 == 0 => theme::grid::row_c(),
+                None => theme::grid::row(),
             };
             painter.rect_filled(row_rect, 0.0, row_color);
             painter.line_segment(
@@ -95,9 +95,9 @@ impl PianoRollView {
                 egui::Stroke::new(
                     0.5,
                     if pitch % 12 == 0 {
-                        theme::grid::MAJOR_LINE
+                        theme::grid::major_line()
                     } else {
-                        theme::grid::MINOR_LINE
+                        theme::grid::minor_line()
                     },
                 ),
             );
@@ -134,18 +134,18 @@ impl PianoRollView {
                     ),
                     0.0,
                     if bar_idx.is_multiple_of(2) {
-                        theme::palette::CANVAS.gamma_multiply(0.45)
+                        theme::palette::canvas().gamma_multiply(0.45)
                     } else {
-                        theme::palette::CANVAS_ALT.gamma_multiply(0.45)
+                        theme::palette::canvas_alt().gamma_multiply(0.45)
                     },
                 );
             }
             let (width, color) = if is_bar {
-                (1.0, theme::grid::BAR_LINE)
+                (1.0, theme::grid::bar_line())
             } else if meter.position(tick).tick == 0 {
-                (1.0, theme::grid::BEAT_LINE)
+                (1.0, theme::grid::beat_line())
             } else {
-                (0.7, theme::grid::SUB_LINE)
+                (0.7, theme::grid::sub_line())
             };
             painter.line_segment(
                 [egui::pos2(x, vis.top()), egui::pos2(x, vis.bottom())],
@@ -234,7 +234,7 @@ impl PianoRollView {
         // Paint visible MIDI notes, tinted with the track's color.
         let note_accent = project
             .track(track_id)
-            .map_or(theme::role::ACCENT_HOVER, crate::track_accent_color);
+            .map_or(theme::role::accent_hover(), crate::track_accent_color);
         if let Some(clip) = project.clip(track_id, clip_id) {
             // Pitch-bend ribbon source points (Feature 2), sorted once.
             let mut bend_points: Vec<&daw_core::MidiControlPoint> = clip
@@ -302,7 +302,7 @@ impl PianoRollView {
 
                 let vel_t = (f32::from(note.velocity) / 127.0).clamp(0.15, 1.0);
                 let fill = if out_of_bounds {
-                    theme::palette::DISABLED
+                    theme::palette::disabled()
                 } else if selected {
                     note_accent.lerp_to_gamma(theme::palette::HIGHLIGHT, 0.55)
                 } else {
@@ -487,10 +487,10 @@ impl PianoRollView {
                             };
                             let cross = egui::Rect::from_center_size(center, egui::Vec2::splat(9.));
                             painter
-                                .line_segment([cross.min, cross.max], (2., theme::palette::TEXT));
+                                .line_segment([cross.min, cross.max], (2., theme::palette::text()));
                             painter.line_segment(
                                 [cross.left_bottom(), cross.right_top()],
-                                (2., theme::palette::TEXT),
+                                (2., theme::palette::text()),
                             );
                         }
                         Mark::Changed if drum => {
@@ -500,14 +500,14 @@ impl PianoRollView {
                             }
                             painter.add(egui::Shape::closed_line(
                                 outline,
-                                (1., theme::palette::TEXT),
+                                (1., theme::palette::text()),
                             ));
                         }
                         Mark::Changed => {
                             painter.rect_stroke(
                                 rect.expand(1.),
                                 2.,
-                                (1., theme::palette::TEXT),
+                                (1., theme::palette::text()),
                                 egui::StrokeKind::Outside,
                             );
                         }
@@ -635,7 +635,7 @@ pub(super) fn paint_piano_ruler(
         egui::pos2(viewport.right(), ruler.bottom()),
     );
     let painter = ui.painter_at(ruler);
-    painter.rect_filled(ruler, 3.0, theme::grid::RULER);
+    painter.rect_filled(ruler, 3.0, theme::grid::ruler());
     if let Some((start, end)) = loop_band {
         let x0 = ruler.left() + start * px_per_tick - scroll_x;
         let x1 = ruler.left() + end * px_per_tick - scroll_x;
@@ -667,12 +667,12 @@ pub(super) fn paint_piano_ruler(
             egui::Align2::LEFT_CENTER,
             (bar + 1).to_string(),
             egui::FontId::monospace(12.0),
-            theme::grid::RULER_TEXT,
+            theme::grid::ruler_text(),
         );
         painter.vline(
             x,
             ruler.y_range(),
-            egui::Stroke::new(1.0, theme::grid::RULER_BAR),
+            egui::Stroke::new(1.0, theme::grid::ruler_bar()),
         );
         // Jump directly to the first bar with room for another label.
         bar = meter.bar_index(tick.saturating_add(label_ticks - 1)) + 1;

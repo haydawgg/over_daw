@@ -70,14 +70,14 @@ impl DawApp {
                 }
                 None => track,
             };
-            target_chip(ui, "EDITING", &text, role::ACCENT, false, None);
+            target_chip(ui, "EDITING", &text, role::accent(), false, None);
         }
         if let Some(track) = self.recording_target() {
             let active = self.is_recording();
             let (caption, color) = if active {
                 ("RECORDING TO", role::RECORD)
             } else {
-                ("ARMED", theme::palette::TEXT_MUTED)
+                ("ARMED", theme::palette::text_muted())
             };
             let names = self.destination_names().collect::<Vec<_>>();
             target_chip(
@@ -93,7 +93,7 @@ impl DawApp {
                 ui,
                 "REC",
                 "Nothing armed",
-                theme::palette::TEXT_MUTED,
+                theme::palette::text_muted(),
                 false,
                 None,
             );
@@ -118,12 +118,13 @@ impl DawApp {
                     meter.position(region.end_tick)
                 )
             };
-            target_chip(ui, "LOOP", &range, role::ACCENT, false, None);
+            target_chip(ui, "LOOP", &range, role::accent(), false, None);
         }
     }
 }
 
-/// A small pill: a caption and a name, outlined in `color` (filled when `solid`).
+/// A caption and a name on a quiet fill: it tells, it is not pressed. Solid `color`
+/// while recording.
 fn target_chip(
     ui: &mut egui::Ui,
     caption: &str,
@@ -135,9 +136,9 @@ fn target_chip(
     let caption_font = theme::typography::micro();
     let name_font = theme::typography::label();
     let (caption_color, name_color) = if solid {
-        (role::ON_DANGER_CONTAINER, role::READOUT)
+        (role::ON_DANGER_CONTAINER, role::readout())
     } else {
-        (color, theme::palette::TEXT)
+        (color, theme::palette::text())
     };
     let caption_galley =
         ui.painter()
@@ -189,12 +190,6 @@ fn target_chip(
         painter.rect_filled(rect, 4.0, color);
     } else {
         painter.rect_filled(rect, 4.0, color.gamma_multiply(0.12));
-        painter.rect_stroke(
-            rect.shrink(0.5),
-            4.0,
-            egui::Stroke::new(1.0, color.gamma_multiply(0.8)),
-            egui::StrokeKind::Inside,
-        );
     }
     let mut x = rect.left() + 7.0;
     painter.galley(

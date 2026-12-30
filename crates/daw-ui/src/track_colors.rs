@@ -48,7 +48,7 @@ pub(crate) fn color_swatches(ui: &mut egui::Ui, current: Option<u8>) -> Option<u
                 painter.rect_stroke(
                     rect.expand(1.5),
                     5.0,
-                    egui::Stroke::new(2.0, theme::palette::TEXT),
+                    egui::Stroke::new(2.0, theme::palette::text()),
                     egui::StrokeKind::Outside,
                 );
             }

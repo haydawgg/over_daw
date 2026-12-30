@@ -27,11 +27,11 @@ fn pattern_desk_full_window_keys_selection_pads_and_copy() {
             .hit(0, 0, 1)
             .is_some()
     );
-    let next = w.find("Playlist").center();
+    let next = w.segment("Playlist").center();
     w.click_at(next);
     w.settle();
     assert_eq!(w.app.desk.board, Some(Board::Playlist));
-    let at = w.find("Place copy").center();
+    let at = w.find("Place Copy").center();
     assert!(w.screen.contains(at));
     w.click_at(at);
     let (_, copy) = w.app.pattern_target().expect("copy selected");
@@ -48,9 +48,10 @@ fn zoomed_pattern_desk_keeps_navigation_and_all_step_pages_reachable() {
     w.app.set_desk_open(true);
     w.app.new_drum_track();
     w.settle();
-    for target in ["Rack", "Playlist", "Clip editor", "Mixer", "Classic view"] {
-        assert!(w.screen.contains(w.find(target).center()), "{target}");
+    for target in ["Rack", "Playlist", "Clip Editor", "Mixer"] {
+        assert!(w.screen.contains(w.segment(target).center()), "{target}");
     }
+    assert!(w.screen.contains(w.find("Classic View").center()));
     // At this width, the grid pages instead of cropping the last voice/step.
     let last_page = w.find("9–16").center();
     assert!(w.screen.contains(last_page));
@@ -83,7 +84,7 @@ fn pattern_desk_channel_switches_keep_the_bar_five_variation() {
     // Choose bar five in the Playlist, even if the source is one bar long.
     w.click_at(w.find("05").center());
     w.settle();
-    w.click_at(w.find("Place copy").center());
+    w.click_at(w.find("Place Copy").center());
     w.settle();
     let (_, copy) = w.app.pattern_target().unwrap();
     assert_ne!(copy, original);
@@ -116,7 +117,7 @@ fn pattern_desk_channel_switches_keep_the_bar_five_variation() {
     assert_eq!(w.app.pattern_target(), Some((track, copy)));
 
     // The Bank is the leftmost match. Switch to Rack and try that path too.
-    w.click_at(w.find("Rack").center());
+    w.click_at(w.segment("Rack").center());
     w.settle();
     w.click_at(w.find("Other channel").center());
     w.settle();
@@ -168,7 +169,7 @@ fn pattern_desk_paint_cancel_drag_and_erase_with_real_pointer() {
     let count = |w: &Window| w.app.project.track(tid).unwrap().clips.len();
     let first = count(&w);
     let target = |w: &Window, bar| w.find(&format!("Set target to bar {bar} ·")).center();
-    w.click_at(w.find("Paint").center());
+    w.click_at(w.segment("Paint").center());
     w.settle();
     let from = target(&w, 2);
     let to = target(&w, 4);
@@ -180,14 +181,14 @@ fn pattern_desk_paint_cancel_drag_and_erase_with_real_pointer() {
     assert_eq!(count(&w), first);
     drag(&mut w, from, to);
     assert_eq!(count(&w), first + 3);
-    w.click_at(w.find("Erase").center());
+    w.click_at(w.segment("Erase").center());
     w.settle();
     drag(&mut w, from, to);
     assert_eq!(count(&w), first);
     let select = w
         .nodes
         .iter()
-        .find(|(text, role, _)| text == "Select" && *role == Role::Button)
+        .find(|(text, role, _)| text == "Select" && *role == Role::RadioButton)
         .unwrap()
         .2;
     w.click_at(select.center());
@@ -240,7 +241,7 @@ fn a_rack_shift_wraps_the_selected_voice_and_undo_restores_the_pattern() {
     let before = w.app.project.clip(t, c).unwrap().clone();
     let source = before.pattern.as_ref().unwrap();
     let count = w.app.edits.undo_len();
-    w.click_at(w.find("Shift left").center());
+    w.click_at(w.find("Shift Left").center());
     w.settle();
     let after = w.app.project.clip(t, c).unwrap().pattern.as_ref().unwrap();
     assert!(after.hit(0, 0, 0).is_none());

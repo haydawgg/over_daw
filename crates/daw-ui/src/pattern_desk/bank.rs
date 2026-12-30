@@ -11,7 +11,10 @@ impl DawApp {
             let can_add =
                 self.desk_edit_lock().is_none() && self.project.tracks.len() < daw_core::MAX_TRACKS;
             if ui
-                .add_enabled(can_add, egui::Button::new("+ Drum channel"))
+                .add_enabled(
+                    can_add,
+                    theme::Button::new("Drum Channel").with_icon(theme::Icon::Plus),
+                )
                 .on_hover_text("Add built-in Drums and a playable step pattern on a new channel")
                 .clicked()
             {
@@ -46,7 +49,7 @@ impl DawApp {
                                     RichText::new(format!("{:02}", i + 1))
                                         .monospace()
                                         .size(12.0)
-                                        .color(SOFT),
+                                        .color(soft()),
                                 );
                                 let name = if track.is_frozen() {
                                     format!("{} · frozen", track.name)

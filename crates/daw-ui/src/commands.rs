@@ -165,6 +165,7 @@ commands! {
     ClockTime, General, "Show Time as Minutes:Seconds";
     Tips, General, "Tips Strip";
     ReduceMotion, General, "Reduce Motion";
+    Appearance, General, "Appearance…";
     Rename, Arrangement, "Rename Clip or Track", plain(Key::F2);
     EditClip, Arrangement, "Edit Clip", plain(Key::Enter);
     RepeatToLoopEnd, Arrangement, "Repeat Clips to Loop End";
@@ -258,6 +259,7 @@ impl CommandId {
             Self::ShowDevices => &["effects", "fx"],
             Self::Reliability => &["takes", "gaps", "plug-in cpu", "dropouts"],
             Self::AddVca => &["vca", "fader group", "dca"],
+            Self::Appearance => &["theme", "color", "accent", "dark mode"],
             Self::Mixer => &["snapshot", "mix a/b"],
             Self::DevicesUnderEditor => &["device strip", "split devices", "instrument"],
             _ => &[],
@@ -941,6 +943,7 @@ impl DawApp {
             AudioSettings => self.layout.show_audio_settings = true,
             Shortcuts => self.layout.show_shortcuts = !self.layout.show_shortcuts,
             Guide => self.layout.show_guide = !self.layout.show_guide,
+            Appearance => self.layout.show_appearance = !self.layout.show_appearance,
             SampleBrowser => {
                 let open = !self.samples.open;
                 self.set_sample_browser_open(open);

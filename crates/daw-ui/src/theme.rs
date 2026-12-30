@@ -4,10 +4,18 @@
 //! Rules of thumb:
 //! - Prefer tonal surface stepping (`BG0` -> `BG1` -> `CARD` -> `BG3`) over heavy borders.
 //! - One **Primary** button per view (the action the view exists for).
-//! - **Secondary** for ordinary actions, **Ghost** inside toolbars, **Danger** for
-//!   destructive actions (red appears on hover / focus, not at rest).
-//! - Each on-state color has exactly one meaning (see [`role`]).
-//! - Heights come from [`Size`] (20 / 24 / 32 pt); radii from [`radius`] (4 / 8 / 12 / 16 pt).
+//! - What a control does shows in its shape at rest. A **filled** button acts or opens a
+//!   menu (**Secondary**, or **Ghost** inside toolbars). A **well** ([`Kind::Field`],
+//!   [`Dropdown`], value boxes) holds a value to change. An **outline** is a switch that is
+//!   off, and **color** means it is on.
+//! - **Danger** for destructive actions (red appears on hover / focus, not at rest).
+//! - Each on-state color has exactly one meaning (see [`role`]). Solid fills are for play,
+//!   record, mute and solo; every other switch lights up as a tint.
+//! - Heights come from [`Size`] (20 / 24 / 32 pt); radii from [`radius`] (4 / 5 / 9 / 12 pt).
+//! - Colors come from the theme the user picked (see [`themes`]), so read them while
+//!   drawing and never keep one across frames.
+
+pub(crate) mod themes;
 
 use std::sync::Arc;
 
@@ -16,7 +24,7 @@ use eframe::egui::{
     Shadow, Stroke, StrokeKind, Ui, Vec2, Widget, pos2, vec2,
 };
 
-/// 4-step Material 3 Pro Studio corner radius ramp.
+/// The 4-step corner radius ramp.
 pub mod radius {
     /// Notes, value boxes, keycaps, meter wells, progress tracks.
     pub const XS: u8 = 4;
@@ -32,15 +40,29 @@ pub mod radius {
 pub mod pattern_desk {
     use super::{palette, role};
     use eframe::egui::Color32;
-    pub const INK: Color32 = palette::BG1;
-    pub const SLATE: Color32 = palette::BG3;
-    pub const EDGE: Color32 = palette::LINE_SOFT;
-    pub const PAPER: Color32 = palette::TEXT;
-    pub const SOFT: Color32 = palette::TEXT_MUTED;
-    pub const MINT: Color32 = role::ACCENT;
+    pub fn ink() -> Color32 {
+        palette::bg1()
+    }
+    pub fn slate() -> Color32 {
+        palette::bg3()
+    }
+    pub fn edge() -> Color32 {
+        palette::line_soft()
+    }
+    pub fn paper() -> Color32 {
+        palette::text()
+    }
+    pub fn soft() -> Color32 {
+        palette::text_muted()
+    }
+    pub fn mint() -> Color32 {
+        role::accent()
+    }
     pub const BRASS: Color32 = role::LOOP;
     pub const CORAL: Color32 = role::DANGER;
-    pub const STRIPE: Color32 = palette::BG4;
+    pub fn stripe() -> Color32 {
+        palette::bg4()
+    }
 }
 
 /// Surface and text colors (Material 3 Dark cool slate-navy tonal ramp).
@@ -48,31 +70,53 @@ pub mod palette {
     use eframe::egui::Color32;
 
     /// Deepest window/recessed background behind panels and readouts (`surface_dim`).
-    pub const BG0: Color32 = Color32::from_rgb(14, 17, 23);
+    pub fn bg0() -> Color32 {
+        super::themes::colors().surfaces.bg0
+    }
     /// Recessed workspace canvas (timeline lanes, piano grid).
-    pub const CANVAS: Color32 = Color32::from_rgb(13, 16, 23);
+    pub fn canvas() -> Color32 {
+        super::themes::colors().surfaces.canvas
+    }
     /// Alternate bar shading on the canvas (zebra bars).
-    pub const CANVAS_ALT: Color32 = Color32::from_rgb(17, 21, 30);
+    pub fn canvas_alt() -> Color32 {
+        super::themes::colors().surfaces.canvas_alt
+    }
     /// Primary panels (`surface`).
-    pub const BG1: Color32 = Color32::from_rgb(21, 24, 30);
+    pub fn bg1() -> Color32 {
+        super::themes::colors().surfaces.bg1
+    }
     /// Tonal cards sitting on `BG1` (`surface_container`).
-    pub const CARD: Color32 = Color32::from_rgb(27, 32, 44);
+    pub fn card() -> Color32 {
+        super::themes::colors().surfaces.card
+    }
     /// Raised surfaces: dialogs, menus, popovers, snackbars (`surface_container_high`).
-    pub const BG2: Color32 = Color32::from_rgb(33, 38, 48);
+    pub fn bg2() -> Color32 {
+        super::themes::colors().surfaces.bg2
+    }
     /// Controls at rest (`surface_container_highest`).
-    pub const BG3: Color32 = Color32::from_rgb(43, 49, 61);
+    pub fn bg3() -> Color32 {
+        super::themes::colors().surfaces.bg3
+    }
     /// Controls on hover.
-    pub const BG4: Color32 = Color32::from_rgb(51, 61, 79);
+    pub fn bg4() -> Color32 {
+        super::themes::colors().surfaces.bg4
+    }
     /// Subtle structural hairline between sections (`outline_variant`, ~7% white).
     pub const DIVIDER: Color32 = Color32::from_rgba_premultiplied(18, 18, 18, 18);
+    /// Edge of a filled button, which its fill already sets apart (~10% white).
+    pub const BORDER_SOFT: Color32 = Color32::from_rgba_premultiplied(26, 26, 26, 26);
     /// Control borders and text inputs (`outline`, ~16% white).
     pub const BORDER: Color32 = Color32::from_rgba_premultiplied(41, 41, 41, 41);
     /// Borders on hover / emphasis (~28% white).
     pub const BORDER_STRONG: Color32 = Color32::from_rgba_premultiplied(72, 72, 72, 72);
     /// Primary text.
-    pub const TEXT: Color32 = Color32::from_rgb(228, 233, 241);
+    pub fn text() -> Color32 {
+        super::themes::colors().surfaces.text
+    }
     /// Secondary text and labels (≥ 7:1 on BG1).
-    pub const TEXT_MUTED: Color32 = Color32::from_rgb(177, 187, 202);
+    pub fn text_muted() -> Color32 {
+        super::themes::colors().surfaces.text_muted
+    }
     // Live performance views: a mint stereo field and an amber section deck.
     pub const FIELD_ACCENT: Color32 = Color32::from_rgb(141, 236, 182);
     pub const FIELD_SURFACE: Color32 = Color32::from_rgb(14, 31, 30);
@@ -82,19 +126,31 @@ pub mod palette {
     pub const CUE_RING: Color32 = Color32::from_rgb(76, 62, 65);
     pub const CUE_HUB: Color32 = Color32::from_rgb(117, 85, 74);
     /// Recessed display wells: device graphs, meter bodies, velocity lanes.
-    pub const WELL: Color32 = Color32::from_rgb(18, 22, 28);
+    pub fn well() -> Color32 {
+        super::themes::colors().surfaces.well
+    }
     /// Unlit meter columns and lane headers, one step above a well.
-    pub const WELL_RAISED: Color32 = Color32::from_rgb(28, 33, 42);
+    pub fn well_raised() -> Color32 {
+        super::themes::colors().surfaces.well_raised
+    }
     /// Hairline around mixer strips and track headers when not selected.
-    pub const STRIP_BORDER: Color32 = Color32::from_rgb(44, 50, 62);
+    pub fn strip_border() -> Color32 {
+        super::themes::colors().surfaces.strip_border
+    }
     /// Hints and disabled text (≥ 4.5:1 on BG0 through BG3).
-    pub const TEXT_FAINT: Color32 = Color32::from_rgb(146, 156, 176);
+    pub fn text_faint() -> Color32 {
+        super::themes::colors().surfaces.text_faint
+    }
     /// Text on light fills (amber, gold, teal).
     pub const TEXT_ON_LIGHT: Color32 = Color32::from_rgb(16, 19, 25);
     /// Brightest text: track names and active key labels.
-    pub const TEXT_BRIGHT: Color32 = Color32::from_rgb(224, 232, 242);
+    pub fn text_bright() -> Color32 {
+        super::themes::colors().surfaces.text_bright
+    }
     /// Placeholder text inside editors ("Audio unavailable").
-    pub const TEXT_DIM: Color32 = Color32::from_rgb(155, 168, 185);
+    pub fn text_dim() -> Color32 {
+        super::themes::colors().surfaces.text_dim
+    }
     /// Pure white for selected handles, text on colored clips and light tints.
     /// Use [`super::alpha`] for the translucent hairlines and glints.
     pub const HIGHLIGHT: Color32 = Color32::WHITE;
@@ -103,29 +159,53 @@ pub mod palette {
     /// Near-black wash for out-of-range areas, fade masks and tick shadows.
     pub const SCRIM: Color32 = Color32::from_rgb(8, 10, 14);
     /// Outline of editor wells, velocity lanes and device meters.
-    pub const LINE: Color32 = Color32::from_rgb(42, 48, 60);
+    pub fn line() -> Color32 {
+        super::themes::colors().surfaces.line
+    }
     /// Center and guide lines inside device displays and lanes.
-    pub const LINE_SOFT: Color32 = Color32::from_rgb(64, 72, 86);
+    pub fn line_soft() -> Color32 {
+        super::themes::colors().surfaces.line_soft
+    }
     /// Line between arrangement lanes, and idle grips.
-    pub const LANE_DIVIDER: Color32 = Color32::from_rgb(40, 46, 58);
+    pub fn lane_divider() -> Color32 {
+        super::themes::colors().surfaces.lane_divider
+    }
     /// Sunken strips: rulers, the piano-roll key gutter, lane labels.
-    pub const SUNKEN: Color32 = Color32::from_rgb(24, 28, 36);
+    pub fn sunken() -> Color32 {
+        super::themes::colors().surfaces.sunken
+    }
     /// Section headers in the track list, and idle drum pads.
-    pub const HEADER: Color32 = Color32::from_rgb(30, 35, 44);
+    pub fn header() -> Color32 {
+        super::themes::colors().surfaces.header
+    }
     /// Automation lane headers in the track list.
-    pub const LANE_HEADER: Color32 = Color32::from_rgb(32, 38, 48);
+    pub fn lane_header() -> Color32 {
+        super::themes::colors().surfaces.lane_header
+    }
     /// The master bus's automation lane headers.
-    pub const MASTER_LANE_HEADER: Color32 = Color32::from_rgb(28, 38, 46);
+    pub fn master_lane_header() -> Color32 {
+        super::themes::colors().surfaces.master_lane_header
+    }
     /// Selected row in the track list.
-    pub const SELECTED_ROW: Color32 = Color32::from_rgb(40, 48, 62);
+    pub fn selected_row() -> Color32 {
+        super::themes::colors().surfaces.selected_row
+    }
     /// Filler below the last track.
-    pub const SPACER: Color32 = Color32::from_rgb(26, 30, 38);
+    pub fn spacer() -> Color32 {
+        super::themes::colors().surfaces.spacer
+    }
     /// Outline of the pinned master strip.
-    pub const MASTER_EDGE: Color32 = Color32::from_rgb(76, 118, 162);
+    pub fn master_edge() -> Color32 {
+        super::themes::colors().surfaces.master_edge
+    }
     /// Muted clips.
-    pub const MUTED_FILL: Color32 = Color32::from_rgb(66, 72, 82);
+    pub fn muted_fill() -> Color32 {
+        super::themes::colors().surfaces.muted_fill
+    }
     /// Notes and velocity bars past the clip's end.
-    pub const DISABLED: Color32 = Color32::from_rgb(76, 82, 92);
+    pub fn disabled() -> Color32 {
+        super::themes::colors().surfaces.disabled
+    }
 }
 
 /// Editor grids: piano-roll rows, arrangement lanes and rulers.
@@ -133,39 +213,77 @@ pub mod grid {
     use eframe::egui::Color32;
 
     /// Piano-roll row (white key).
-    pub const ROW: Color32 = Color32::from_rgb(20, 24, 31);
+    pub fn row() -> Color32 {
+        super::themes::colors().grid.row
+    }
     /// Piano-roll row for each C.
-    pub const ROW_C: Color32 = Color32::from_rgb(24, 29, 38);
+    pub fn row_c() -> Color32 {
+        super::themes::colors().grid.row_c
+    }
     /// Piano-roll row (black key).
-    pub const ROW_BLACK: Color32 = super::palette::BG0;
+    pub fn row_black() -> Color32 {
+        super::themes::colors().grid.row_black
+    }
     /// Rows in the chosen scale, the root and the rest.
-    pub const ROW_ROOT: Color32 = Color32::from_rgb(33, 42, 58);
-    pub const ROW_IN_SCALE: Color32 = Color32::from_rgb(23, 28, 37);
+    pub fn row_root() -> Color32 {
+        super::themes::colors().grid.row_root
+    }
+    pub fn row_in_scale() -> Color32 {
+        super::themes::colors().grid.row_in_scale
+    }
     /// Rows outside the chosen scale.
-    pub const ROW_OFF_SCALE: Color32 = Color32::from_rgb(11, 13, 18);
+    pub fn row_off_scale() -> Color32 {
+        super::themes::colors().grid.row_off_scale
+    }
     /// Octave lines in the piano roll, bar lines in the arrangement.
-    pub const MAJOR_LINE: Color32 = Color32::from_rgb(74, 85, 106);
+    pub fn major_line() -> Color32 {
+        super::themes::colors().grid.major_line
+    }
     /// Row lines in the piano roll, beat lines in the arrangement.
-    pub const MINOR_LINE: Color32 = Color32::from_rgb(42, 49, 62);
+    pub fn minor_line() -> Color32 {
+        super::themes::colors().grid.minor_line
+    }
     /// Piano-roll vertical lines: bar, beat and subdivision.
-    pub const BAR_LINE: Color32 = Color32::from_rgb(112, 126, 152);
-    pub const BEAT_LINE: Color32 = Color32::from_rgb(72, 82, 102);
-    pub const SUB_LINE: Color32 = Color32::from_rgb(46, 53, 67);
+    pub fn bar_line() -> Color32 {
+        super::themes::colors().grid.bar_line
+    }
+    pub fn beat_line() -> Color32 {
+        super::themes::colors().grid.beat_line
+    }
+    pub fn sub_line() -> Color32 {
+        super::themes::colors().grid.sub_line
+    }
     /// Arrangement lane background.
-    pub const LANE: Color32 = Color32::from_rgb(15, 18, 25);
+    pub fn lane() -> Color32 {
+        super::themes::colors().grid.lane
+    }
     /// Lane of the selected track.
-    pub const LANE_SELECTED: Color32 = Color32::from_rgb(24, 29, 38);
+    pub fn lane_selected() -> Color32 {
+        super::themes::colors().grid.lane_selected
+    }
     /// Odd lanes (zebra striping).
-    pub const LANE_ALT: Color32 = Color32::from_rgb(19, 22, 30);
+    pub fn lane_alt() -> Color32 {
+        super::themes::colors().grid.lane_alt
+    }
     /// Odd take lanes.
-    pub const TAKE_ALT: Color32 = Color32::from_rgb(20, 24, 32);
+    pub fn take_alt() -> Color32 {
+        super::themes::colors().grid.take_alt
+    }
     /// The piano roll's ruler strip.
-    pub const RULER: Color32 = Color32::from_rgb(30, 38, 50);
+    pub fn ruler() -> Color32 {
+        super::themes::colors().grid.ruler
+    }
     /// Bar numbers on the rulers.
-    pub const RULER_TEXT: Color32 = Color32::from_rgb(192, 204, 220);
+    pub fn ruler_text() -> Color32 {
+        super::themes::colors().grid.ruler_text
+    }
     /// Ruler ticks for bars and beats.
-    pub const RULER_BAR: Color32 = Color32::from_rgb(108, 122, 144);
-    pub const RULER_BEAT: Color32 = Color32::from_rgb(56, 64, 78);
+    pub fn ruler_bar() -> Color32 {
+        super::themes::colors().grid.ruler_bar
+    }
+    pub fn ruler_beat() -> Color32 {
+        super::themes::colors().grid.ruler_beat
+    }
     /// End of a MIDI clip and its loop repeats in the piano roll.
     pub const CLIP_END: Color32 = Color32::from_rgb(200, 120, 80);
     /// Rubber-band selection.
@@ -266,22 +384,36 @@ pub mod role {
         Color32::from_rgb(236, 200, 108),
     ];
     /// Primary M3 Dark accent (`#8AB4F8` Google Dark Blue).
-    pub const ACCENT: Color32 = Color32::from_rgb(138, 180, 248);
+    pub fn accent() -> Color32 {
+        super::themes::accent_colors().accent
+    }
     /// Ink on filled Primary buttons (`#062E6F`, WCAG AA/AAA on `ACCENT`).
-    pub const ON_PRIMARY: Color32 = Color32::from_rgb(6, 46, 111);
+    pub fn on_primary() -> Color32 {
+        super::themes::accent_colors().on_primary
+    }
     /// Tonal container for selected segments & active tonal chips (`#345282`),
     /// clearly brighter than a control at rest.
-    pub const PRIMARY_CONTAINER: Color32 = Color32::from_rgb(52, 82, 130);
+    pub fn primary_container() -> Color32 {
+        super::themes::accent_colors().primary_container
+    }
     /// Text/icon inside `PRIMARY_CONTAINER` (`#EEF4FF`).
-    pub const ON_PRIMARY_CONTAINER: Color32 = Color32::from_rgb(238, 244, 255);
+    pub fn on_primary_container() -> Color32 {
+        super::themes::accent_colors().on_primary_container
+    }
     /// Hover accent (`#A8C7FA`).
-    pub const ACCENT_HOVER: Color32 = Color32::from_rgb(168, 199, 250);
+    pub fn accent_hover() -> Color32 {
+        super::themes::accent_colors().accent_hover
+    }
     /// Unified keyboard focus ring across all editors.
-    pub const FOCUS: Color32 = ACCENT;
+    pub fn focus() -> Color32 {
+        accent()
+    }
     /// Playhead needle and scrubber handle.
     pub const PLAYHEAD: Color32 = Color32::from_rgb(110, 214, 255);
     /// Studio transport / dBFS numeric readout ink (`#E4E9F1`).
-    pub const READOUT: Color32 = Color32::from_rgb(228, 233, 241);
+    pub fn readout() -> Color32 {
+        super::palette::text()
+    }
     /// Record arm and recording.
     pub const RECORD: Color32 = Color32::from_rgb(198, 60, 68);
     /// The record dot on a dark control: `RECORD` itself is a fill for white
@@ -308,9 +440,13 @@ pub mod role {
     /// Audio online indicator.
     pub const ONLINE: Color32 = Color32::from_rgb(76, 188, 120);
     /// Live numeric displays: playhead, timecode, master level.
-    pub const DISPLAY: Color32 = READOUT;
+    pub fn display() -> Color32 {
+        readout()
+    }
     /// Where a dragged file or clip will land.
     pub const DROP_TARGET: Color32 = PLAY;
+    /// First of the section colors.
+    pub const SECTION: Color32 = Color32::from_rgb(138, 180, 248);
     /// Timeline markers.
     pub const MARKER: Color32 = Color32::from_rgb(242, 154, 118);
     /// Automation lanes.
@@ -341,8 +477,10 @@ pub mod role {
     /// Drop preview when placing a file in the arrangement (used translucent).
     pub const PLACEMENT: Color32 = Color32::from_rgb(90, 180, 214);
     /// Audio clip editor: waveform, its well and its outline.
-    pub const WAVEFORM: Color32 = Color32::from_rgb(138, 246, 222);
-    pub const WAVE_WELL: Color32 = Color32::from_rgb(20, 26, 32);
+    pub const WAVEFORM: Color32 = Color32::from_rgb(116, 210, 190);
+    pub fn wave_well() -> Color32 {
+        super::themes::colors().wave_well
+    }
     pub const WAVE_EDGE: Color32 = Color32::from_rgb(56, 84, 92);
     /// Warp markers.
     pub const WARP: Color32 = Color32::from_rgb(255, 196, 96);
@@ -407,7 +545,7 @@ pub mod typography {
         FontId::new(12.0, FontFamily::Monospace)
     }
 
-    /// 11 pt Inter SemiBold uppercase (Card overlines, badges).
+    /// 11 pt Inter SemiBold (badges). Overlines are [`super::micro_heading`].
     pub fn micro() -> FontId {
         FontId::new(11.0, semibold())
     }
@@ -423,6 +561,27 @@ pub fn install(ctx: &egui::Context) {
     install_fonts(ctx);
     ctx.set_theme(egui::ThemePreference::Dark);
     ctx.style_mut_of(egui::Theme::Dark, apply_style);
+}
+
+/// Switches every color to `appearance`, from the next thing drawn.
+pub(crate) fn set_appearance(ctx: &egui::Context, appearance: themes::Appearance) {
+    themes::activate(appearance);
+    ctx.style_mut_of(egui::Theme::Dark, |style| {
+        // Reduce Motion lives in the same style and is not ours to change.
+        let animation_time = style.animation_time;
+        apply_style(style);
+        style.animation_time = animation_time;
+    });
+    ctx.request_repaint();
+}
+
+/// A bundled face, drawn as it was designed. Hinting at the usual 13 pt stretches the
+/// letters to whole pixels in height but not in width, so they look tall and squeezed.
+fn face(bytes: &'static [u8]) -> Arc<FontData> {
+    Arc::new(FontData::from_static(bytes).tweak(egui::FontTweak {
+        hinting: Some(false),
+        ..Default::default()
+    }))
 }
 
 /// Bundle the same fonts on every platform (Inter in three weights, JetBrains Mono NL for
@@ -447,18 +606,16 @@ fn install_fonts(ctx: &egui::Context) {
             include_bytes!("../assets/inter/Inter-SemiBold.ttf").as_slice(),
         ),
     ] {
-        fonts
-            .font_data
-            .insert(name.into(), Arc::new(FontData::from_static(bytes)));
+        fonts.font_data.insert(name.into(), face(bytes));
         let mut faces = fallback.clone();
         faces.insert(0, name.into());
         fonts.families.insert(family, faces);
     }
     fonts.font_data.insert(
         "JetBrains Mono NL".into(),
-        Arc::new(FontData::from_static(include_bytes!(
+        face(include_bytes!(
             "../assets/jetbrains-mono/JetBrainsMonoNL-Regular.ttf"
-        ))),
+        )),
     );
     fonts
         .families
@@ -486,22 +643,22 @@ fn apply_style(style: &mut egui::Style) {
 
     let v = &mut style.visuals;
     *v = egui::Visuals::dark();
-    v.panel_fill = BG1;
-    v.window_fill = BG2;
-    v.faint_bg_color = CARD;
-    v.extreme_bg_color = BG0;
-    v.text_edit_bg_color = Some(BG0);
+    v.panel_fill = bg1();
+    v.window_fill = bg2();
+    v.faint_bg_color = card();
+    v.extreme_bg_color = bg0();
+    v.text_edit_bg_color = Some(bg0());
     v.window_stroke = Stroke::new(1.0, DIVIDER);
     v.window_corner_radius = CornerRadius::same(radius::LG);
     v.window_shadow = SHADOW_ELEVATED;
     v.menu_corner_radius = CornerRadius::same(radius::MD);
     v.popup_shadow = SHADOW_POPUP;
-    v.weak_text_color = Some(TEXT_FAINT);
-    v.hyperlink_color = role::ACCENT;
+    v.weak_text_color = Some(text_faint());
+    v.hyperlink_color = role::accent();
     v.error_fg_color = role::ON_DANGER_CONTAINER;
     v.warn_fg_color = role::SOLO;
-    v.selection.bg_fill = role::PRIMARY_CONTAINER;
-    v.selection.stroke = Stroke::new(1.0, role::ON_PRIMARY_CONTAINER);
+    v.selection.bg_fill = role::primary_container();
+    v.selection.stroke = Stroke::new(1.0, role::on_primary_container());
     v.handle_shape = egui::style::HandleShape::Rect { aspect_ratio: 0.55 };
     v.slider_trailing_fill = true;
 
@@ -515,11 +672,11 @@ fn apply_style(style: &mut egui::Style) {
             expansion,
         }
     };
-    v.widgets.noninteractive = widget(CARD, BG1, DIVIDER, TEXT_MUTED, 0.0);
-    v.widgets.inactive = widget(BG3, BG0, BORDER, TEXT, 0.0);
-    v.widgets.hovered = widget(BG4, BG0, BORDER_STRONG, Color32::WHITE, 0.0);
-    v.widgets.active = widget(BG4, BG2, role::ACCENT, Color32::WHITE, 0.0);
-    v.widgets.open = widget(BG4, BG3, role::ACCENT, Color32::WHITE, 0.0);
+    v.widgets.noninteractive = widget(card(), bg1(), DIVIDER, text_muted(), 0.0);
+    v.widgets.inactive = widget(bg3(), bg0(), BORDER_SOFT, text(), 0.0);
+    v.widgets.hovered = widget(bg4(), bg0(), BORDER_STRONG, Color32::WHITE, 0.0);
+    v.widgets.active = widget(bg4(), bg2(), role::accent(), Color32::WHITE, 0.0);
+    v.widgets.open = widget(bg4(), bg3(), role::accent(), Color32::WHITE, 0.0);
     // Plain egui widgets (menu rows, labels, checkboxes) have no disabled colors
     // of their own, so fade them. Themed widgets carry their own quiet disabled
     // tokens and undo the fade with `own_painter`.
@@ -623,6 +780,8 @@ pub enum Kind {
     Secondary,
     Ghost,
     Danger,
+    /// A well that shows the current value and opens a picker.
+    Field,
 }
 
 /// How a toggle shows its on state.
@@ -647,6 +806,8 @@ pub enum Icon {
     Minus,
     ChevronUp,
     ChevronDown,
+    ChevronLeft,
+    ChevronRight,
     Close,
     Fit,
     Window,
@@ -689,6 +850,7 @@ pub struct Button {
     accessible_label: Option<String>,
     chevron: bool,
     corners: Option<CornerRadius>,
+    acts: bool,
     fixed_width: Option<f32>,
 }
 
@@ -710,6 +872,7 @@ impl Button {
             accessible_label: None,
             chevron: false,
             corners: None,
+            acts: false,
             fixed_width: None,
         }
     }
@@ -729,6 +892,13 @@ impl Button {
 
     pub fn toggled(mut self, on: bool, color: Color32, style: OnStyle) -> Self {
         self.toggle = Some((on, color, style));
+        self
+    }
+
+    /// A [`toggled`](Self::toggled) button that does something now rather than
+    /// setting a mode, such as Play. It stays filled while off.
+    pub fn acts(mut self) -> Self {
+        self.acts = true;
         self
     }
 
@@ -797,6 +967,13 @@ impl Button {
         self
     }
 
+    /// Rounds only some corners, for the two halves of a split button. A half that
+    /// is square on the left draws over its neighbor's edge, so they share one line.
+    pub fn corners(mut self, corners: CornerRadius) -> Self {
+        self.corners = Some(corners);
+        self
+    }
+
     /// Exact width, even narrower than the height (split-button chevrons).
     pub fn fixed_width(mut self, width: f32) -> Self {
         self.fixed_width = Some(width);
@@ -810,12 +987,12 @@ impl Button {
     }
 }
 
-/// Mixes two colors in gamma space (`t = 0` → `a`).
 /// `color` moved `t` of the way toward white (highlights, flashes, glints).
 pub fn lighten(color: Color32, t: f32) -> Color32 {
     mix(color, Color32::WHITE, t)
 }
 
+/// Mixes two colors in gamma space (`t = 0` → `a`).
 pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     a.lerp_to_gamma(b, t.clamp(0.0, 1.0))
 }
@@ -854,6 +1031,7 @@ struct Look {
 impl Button {
     fn look(&self, enabled: bool, hover: f32, press: f32) -> Look {
         use palette::*;
+        let clear = Color32::TRANSPARENT;
         let rest = match (self.toggle, self.kind) {
             (Some((true, color, OnStyle::Solid)), _) => Look {
                 fill: color,
@@ -861,67 +1039,90 @@ impl Button {
                 text: text_on(color),
             },
             (Some((true, color, OnStyle::Tint)), _) => Look {
-                fill: if color == role::ACCENT {
-                    role::PRIMARY_CONTAINER
+                fill: if color == role::accent() {
+                    role::primary_container()
                 } else {
-                    mix(BG2, color, 0.34)
+                    mix(bg2(), color, 0.34)
                 },
                 border: color.gamma_multiply(0.7),
-                text: if color == role::ACCENT {
-                    role::ON_PRIMARY_CONTAINER
+                text: if color == role::accent() {
+                    role::on_primary_container()
                 } else {
-                    mix(TEXT, color, 0.45)
+                    mix(text(), color, 0.45)
                 },
             },
-            (Some((false, _, _)), Kind::Ghost) => Look {
-                fill: Color32::TRANSPARENT,
-                border: Color32::TRANSPARENT,
-                text: TEXT_MUTED,
+            (Some((false, ..)) | None, Kind::Ghost) => Look {
+                fill: clear,
+                border: clear,
+                text: text_muted(),
             },
-            (Some((false, _, _)), _) | (None, Kind::Secondary) => Look {
-                fill: BG3,
+            // A switch that is off is an outline. It fills only when it is on.
+            (Some((false, ..)), _) if !self.acts => Look {
+                fill: clear,
+                border: BORDER,
+                text: text_muted(),
+            },
+            (_, Kind::Secondary) => Look {
+                fill: bg3(),
                 // Without an edge the button disappears on a selected row or
                 // strip, whose fill is nearly the same.
+                border: BORDER_SOFT,
+                text: text(),
+            },
+            (_, Kind::Field) => Look {
+                fill: bg0(),
                 border: BORDER,
-                text: TEXT,
+                text: text(),
             },
-            (None, Kind::Primary) => Look {
-                fill: role::ACCENT,
-                border: role::ACCENT,
-                text: role::ON_PRIMARY,
+            (_, Kind::Primary) => Look {
+                fill: role::accent(),
+                border: role::accent(),
+                text: role::on_primary(),
             },
-            (None, Kind::Ghost) => Look {
-                fill: Color32::TRANSPARENT,
-                border: Color32::TRANSPARENT,
-                text: TEXT_MUTED,
-            },
-            (None, Kind::Danger) => Look {
-                fill: BG3,
-                border: Color32::TRANSPARENT,
+            (_, Kind::Danger) => Look {
+                fill: bg3(),
+                border: BORDER_SOFT,
                 text: role::ON_DANGER_CONTAINER,
             },
         };
         if !enabled {
-            // Material 3 disabled tokens: a quiet BG3 wash with muted-but-readable ink,
-            // never the filled primary's dark ink blended toward the dark panel. A
-            // latched Solid toggle keeps a dimmed tint of its own hue so its state
-            // stays legible; everything else reads as a plain disabled control.
-            if let Some((true, color, OnStyle::Solid)) = self.toggle {
-                let fill = mix(color, BG1, 0.5);
-                return Look {
-                    fill,
-                    border: fill,
-                    text: text_on(fill),
-                };
-            }
-            return Look {
-                fill: if rest.fill == Color32::TRANSPARENT {
-                    rest.fill
-                } else {
-                    BG3
+            return match (self.toggle, self.kind) {
+                // A switch that is on stays recognizable while it can't be pressed.
+                (Some((true, color, OnStyle::Solid)), _) => {
+                    let fill = mix(color, bg1(), 0.5);
+                    Look {
+                        fill,
+                        border: fill,
+                        text: text_on(fill),
+                    }
+                }
+                (Some((true, _, OnStyle::Tint)), _) => Look {
+                    fill: mix(rest.fill, bg1(), 0.55),
+                    border: clear,
+                    text: text_muted(),
                 },
-                border: Color32::TRANSPARENT,
-                text: TEXT_FAINT,
+                (_, Kind::Ghost) => Look {
+                    fill: clear,
+                    border: clear,
+                    text: text_faint(),
+                },
+                (Some(_), _) if !self.acts => Look {
+                    fill: clear,
+                    border: DIVIDER,
+                    text: text_faint(),
+                },
+                (_, Kind::Field) => Look {
+                    fill: rest.fill,
+                    border: DIVIDER,
+                    text: text_faint(),
+                },
+                // Everything else sinks toward the panel, readable but plainly
+                // not a button that is waiting to be pressed.
+                _ => Look {
+                    fill: disabled_fill(),
+                    border: clear,
+                    text: text_faint(),
+                },
             };
         }
         let hovered = match (self.toggle, self.kind) {
@@ -929,7 +1130,7 @@ impl Button {
                 fill: mix(
                     color,
                     if rest.text == Color32::WHITE {
-                        BG1
+                        bg1()
                     } else {
                         Color32::WHITE
                     },
@@ -938,29 +1139,40 @@ impl Button {
                 border: mix(color, Color32::WHITE, 0.28),
                 text: rest.text,
             },
-            (None, Kind::Primary) => Look {
-                fill: mix(role::ACCENT, Color32::WHITE, 0.14),
-                border: role::ACCENT_HOVER,
-                text: role::ON_PRIMARY,
+            // Brighter in its own color, so it never fades toward "off".
+            (Some((true, color, OnStyle::Tint)), _) => Look {
+                fill: mix(rest.fill, color, 0.12),
+                border: color,
+                text: Color32::WHITE,
             },
-            (None, Kind::Danger) => Look {
-                fill: mix(role::DANGER, BG1, 0.42),
+            (Some((false, ..)) | None, Kind::Ghost) => Look {
+                fill: bg3(),
+                border: clear,
+                text: text(),
+            },
+            (Some((false, ..)), _) if !self.acts => Look {
+                fill: bg3(),
+                border: BORDER_STRONG,
+                text: text(),
+            },
+            (_, Kind::Primary) => Look {
+                fill: mix(role::accent(), Color32::WHITE, 0.14),
+                border: role::accent_hover(),
+                text: role::on_primary(),
+            },
+            (_, Kind::Danger) => Look {
+                fill: mix(role::DANGER, bg1(), 0.42),
                 border: role::DANGER,
                 text: Color32::WHITE,
             },
-            (None, Kind::Ghost) => Look {
-                fill: BG3,
-                border: Color32::TRANSPARENT,
-                text: TEXT,
-            },
-            (Some((true, color, OnStyle::Tint)), _) => Look {
-                fill: mix(rest.fill, BG4, 0.55),
-                border: mix(Color32::TRANSPARENT, color, 0.45),
+            (_, Kind::Field) => Look {
+                fill: mix(bg0(), bg3(), 0.35),
+                border: BORDER_STRONG,
                 text: Color32::WHITE,
             },
-            _ => Look {
-                fill: mix(rest.fill, BG4, 0.85),
-                border: BORDER,
+            (_, Kind::Secondary) => Look {
+                fill: bg4(),
+                border: BORDER_STRONG,
                 text: Color32::WHITE,
             },
         };
@@ -969,15 +1181,44 @@ impl Button {
             border: mix(rest.border, hovered.border, hover),
             text: mix(rest.text, hovered.text, hover),
         };
-        // Material tonal state layer on press (no geometry shrink).
-        let press_darkening = if luminance(look.text) < 0.2 {
-            0.08
+        // A held button sinks below where it rests (no geometry shrink). Dark ink
+        // on a bright fill leaves little room before the label stops reading.
+        let sink = if luminance(look.text) < 0.2 {
+            if self.toggle.is_some() { 0.08 } else { 0.14 }
+        } else if matches!(self.toggle, Some((true, ..))) || self.kind == Kind::Danger {
+            0.35
         } else {
-            0.22
+            0.45
         };
-        look.fill = mix(look.fill, BG1, press_darkening * press);
+        look.fill = mix(look.fill, bg0(), sink * press);
         look
     }
+}
+
+/// Fill of a button that can't be pressed.
+fn disabled_fill() -> Color32 {
+    mix(palette::bg1(), palette::bg3(), 0.45)
+}
+
+/// The keyboard focus ring around `rect`, `focus` of the way in. A control filled
+/// with the accent needs a `gap`, or the ring melts into it.
+fn paint_focus_ring(
+    painter: &egui::Painter,
+    rect: Rect,
+    corners: CornerRadius,
+    focus: f32,
+    gap: u8,
+) {
+    if focus <= 0.0 {
+        return;
+    }
+    let grow = gap + 2;
+    painter.rect_stroke(
+        rect.expand(f32::from(grow)),
+        corners + CornerRadius::same(grow),
+        Stroke::new(2.0, role::focus().gamma_multiply(focus)),
+        StrokeKind::Inside,
+    );
 }
 
 impl Button {
@@ -988,14 +1229,7 @@ impl Button {
 
     fn measure(&self, ui: &Ui) -> ButtonMeasure {
         let size = self.size;
-        let font = FontId::new(
-            size.font(),
-            if self.kind == Kind::Ghost && self.toggle.is_none() {
-                FontFamily::Proportional
-            } else {
-                medium()
-            },
-        );
+        let font = FontId::new(size.font(), medium());
         let galley = (!self.text.is_empty()).then(|| {
             ui.painter()
                 .layout_no_wrap(self.text.clone(), font, Color32::PLACEHOLDER)
@@ -1093,6 +1327,11 @@ impl Widget for Button {
                 crate::motion::duration(ui.ctx(), 0.10),
             );
             let look = self.look(enabled, hover, press);
+            let joined = self.corners.is_some_and(|c| c.nw == 0 && c.sw == 0);
+            let shape = Rect {
+                min: rect.min - vec2(f32::from(u8::from(joined)), 0.0),
+                ..rect
+            };
             let radius = self.corners.unwrap_or(CornerRadius::same(if self.pill {
                 (size.height() * 0.5).round() as u8
             } else {
@@ -1100,7 +1339,7 @@ impl Widget for Button {
             }));
             let painter = &own_painter(ui);
             painter.rect(
-                rect,
+                shape,
                 radius,
                 look.fill,
                 if look.border == Color32::TRANSPARENT {
@@ -1111,18 +1350,16 @@ impl Widget for Button {
                 StrokeKind::Inside,
             );
             if self.glow > 0.0 {
-                let glow_color = self.toggle.map_or(role::ACCENT, |(_, color, _)| color);
+                let glow_color = self.toggle.map_or(role::accent(), |(_, color, _)| color);
                 let glow = mix(glow_color, Color32::WHITE, 0.6).gamma_multiply(self.glow);
                 painter.rect_stroke(rect, radius, Stroke::new(2.0, glow), StrokeKind::Inside);
             }
-            if focus > 0.0 {
-                painter.rect_stroke(
-                    rect.expand(2.0),
-                    CornerRadius::same(radius.nw.saturating_add(2)),
-                    Stroke::new(2.0, role::FOCUS.gamma_multiply(focus)),
-                    StrokeKind::Inside,
-                );
-            }
+            let gap_around = if self.kind == Kind::Primary && self.toggle.is_none() {
+                2
+            } else {
+                0
+            };
+            paint_focus_ring(painter, rect, radius, focus, gap_around);
 
             let mut x = rect.center().x - content_w / 2.0;
             let cy = rect.center().y;
@@ -1131,7 +1368,7 @@ impl Widget for Button {
                 let dot_color = if enabled {
                     dot
                 } else {
-                    mix(dot, palette::BG1, 0.55)
+                    mix(dot, palette::bg1(), 0.55)
                 };
                 painter.circle_filled(center, 4.5, dot_color.gamma_multiply(0.26));
                 painter.circle_filled(center, 2.8, dot_color);
@@ -1205,7 +1442,7 @@ pub fn card_with_margin<R>(
     add: impl FnOnce(&mut Ui) -> R,
 ) -> egui::InnerResponse<R> {
     egui::Frame::new()
-        .fill(palette::CARD)
+        .fill(palette::card())
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(radius::MD))
         .inner_margin(margin)
@@ -1226,7 +1463,7 @@ pub fn search_field(ui: &mut Ui, id_salt: &str, query: &mut String, hint: &str) 
     let mut cleared = false;
     let mut edit_resp = None;
     egui::Frame::new()
-        .fill(palette::BG0)
+        .fill(palette::bg0())
         .stroke(Stroke::new(1.0, palette::BORDER))
         .corner_radius(CornerRadius::same(radius::MD))
         .inner_margin(Margin::symmetric(12, 4))
@@ -1239,7 +1476,7 @@ pub fn search_field(ui: &mut Ui, id_salt: &str, query: &mut String, hint: &str) 
                     Icon::Search,
                     icon_rect.center(),
                     12.0,
-                    palette::TEXT_FAINT,
+                    palette::text_faint(),
                 );
                 let clear_w = if query.is_empty() { 0.0 } else { 22.0 };
                 let field_w = (ui.available_width() - clear_w).max(60.0);
@@ -1305,9 +1542,9 @@ pub fn search_trigger(ui: &mut Ui, placeholder: &str, shortcut: &str, width: f32
             crate::motion::duration(ui.ctx(), 0.10),
         );
         let fill = if compact {
-            mix(Color32::TRANSPARENT, palette::BG3, hover)
+            mix(Color32::TRANSPARENT, palette::bg3(), hover)
         } else {
-            mix(palette::BG0, palette::BG2, hover)
+            mix(palette::bg0(), palette::bg2(), hover)
         };
         let border = if compact {
             Color32::TRANSPARENT
@@ -1334,7 +1571,7 @@ pub fn search_trigger(ui: &mut Ui, placeholder: &str, shortcut: &str, width: f32
                 } else {
                     radius::MD + 2
                 }),
-                Stroke::new(2.0, role::FOCUS.gamma_multiply(focus)),
+                Stroke::new(2.0, role::focus().gamma_multiply(focus)),
                 StrokeKind::Inside,
             );
         }
@@ -1344,7 +1581,7 @@ pub fn search_trigger(ui: &mut Ui, placeholder: &str, shortcut: &str, width: f32
                 Icon::Search,
                 rect.center(),
                 Size::Medium.icon(),
-                mix(palette::TEXT_MUTED, palette::TEXT, hover),
+                mix(palette::text_muted(), palette::text(), hover),
             );
         } else {
             paint_icon(
@@ -1352,7 +1589,7 @@ pub fn search_trigger(ui: &mut Ui, placeholder: &str, shortcut: &str, width: f32
                 Icon::Search,
                 pos2(rect.left() + 14.0, rect.center().y),
                 12.0,
-                mix(palette::TEXT_FAINT, palette::TEXT_MUTED, hover),
+                mix(palette::text_faint(), palette::text_muted(), hover),
             );
             let show_placeholder = width >= 140.0;
             if show_placeholder {
@@ -1361,24 +1598,24 @@ pub fn search_trigger(ui: &mut Ui, placeholder: &str, shortcut: &str, width: f32
                     egui::Align2::LEFT_CENTER,
                     placeholder,
                     typography::label_regular(),
-                    mix(palette::TEXT_FAINT, palette::TEXT_MUTED, hover),
+                    mix(palette::text_faint(), palette::text_muted(), hover),
                 );
             }
             if !shortcut.is_empty() && width >= 216.0 {
                 let galley = painter.layout_no_wrap(
                     shortcut.to_owned(),
                     typography::micro_mono(),
-                    palette::TEXT_FAINT,
+                    palette::text_faint(),
                 );
                 let pill = Rect::from_min_size(
                     pos2(rect.right() - galley.size().x - 14.0, rect.center().y - 8.0),
                     vec2(galley.size().x + 8.0, 16.0),
                 );
-                painter.rect_filled(pill, CornerRadius::same(radius::XS), palette::BG2);
+                painter.rect_filled(pill, CornerRadius::same(radius::XS), palette::bg2());
                 painter.galley(
                     pill.center() - galley.size() / 2.0,
                     galley,
-                    palette::TEXT_FAINT,
+                    palette::text_faint(),
                 );
             }
         }
@@ -1397,21 +1634,21 @@ pub fn keycap(ui: &mut Ui, text: &str) {
     let galley = ui.painter().layout_no_wrap(
         text.to_owned(),
         typography::micro_mono(),
-        palette::TEXT_MUTED,
+        palette::text_muted(),
     );
     let (rect, _) = ui.allocate_exact_size(vec2(galley.size().x + 10.0, 18.0), Sense::hover());
     let painter = ui.painter();
     painter.rect(
         rect,
         CornerRadius::same(radius::XS),
-        palette::BG0,
+        palette::bg0(),
         Stroke::new(1.0, palette::DIVIDER),
         StrokeKind::Inside,
     );
     painter.galley(
         rect.center() - galley.size() / 2.0,
         galley,
-        palette::TEXT_MUTED,
+        palette::text_muted(),
     );
 }
 
@@ -1429,8 +1666,8 @@ pub fn badge_width(ui: &Ui, text: &str) -> f32 {
 pub fn badge(ui: &mut Ui, text: &str, color: Color32) -> Response {
     let galley = badge_text(ui, text);
     let (rect, resp) = ui.allocate_exact_size(vec2(galley.size().x + 12.0, 18.0), Sense::hover());
-    let fill = mix(palette::BG2, color, 0.22);
-    let ink = mix(palette::TEXT, color, 0.35);
+    let fill = mix(palette::bg2(), color, 0.22);
+    let ink = mix(palette::text(), color, 0.35);
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(9), fill);
     painter.galley(rect.center() - galley.size() / 2.0, galley, ink);
@@ -1451,7 +1688,7 @@ pub fn segmented<T: PartialEq + Copy>(
 
 /// Width [`segmented`] will take for these labels, for centering it before drawing.
 pub fn segmented_width(ui: &Ui, labels: &[&str], size: Size) -> f32 {
-    let font = FontId::new(size.font(), semibold());
+    let font = FontId::new(size.font(), medium());
     let pad = (size.pad() - 2.0).max(6.0);
     labels
         .iter()
@@ -1475,7 +1712,7 @@ pub fn segmented_with_tips<T: PartialEq + Copy>(
     tips: &[&str],
     size: Size,
 ) -> bool {
-    let font = FontId::new(size.font(), semibold());
+    let font = FontId::new(size.font(), medium());
     let galleys: Vec<_> = options
         .iter()
         .map(|(_, label)| {
@@ -1489,7 +1726,13 @@ pub fn segmented_with_tips<T: PartialEq + Copy>(
     let (rect, _) = ui.allocate_exact_size(vec2(total, size.height()), Sense::hover());
     let painter = ui.painter_at(rect.expand(2.0));
     let radius = CornerRadius::same(size.radius());
-    painter.rect_filled(rect, radius, palette::BG0);
+    painter.rect(
+        rect,
+        radius,
+        palette::bg0(),
+        Stroke::new(1.0, palette::DIVIDER),
+        StrokeKind::Inside,
+    );
 
     let base_id = ui.scope_id().with(("segmented", id_salt));
     let mut seg_rects = Vec::with_capacity(options.len());
@@ -1560,7 +1803,7 @@ pub fn segmented_with_tips<T: PartialEq + Copy>(
             pos2(rect.left() + l, rect.top() + 2.0),
             pos2(rect.left() + r, rect.bottom() - 2.0),
         );
-        painter.rect_filled(indicator, seg_radius, role::PRIMARY_CONTAINER);
+        painter.rect_filled(indicator, seg_radius, role::primary_container());
         indicator_span = Some((indicator.left(), indicator.right()));
     }
 
@@ -1579,7 +1822,7 @@ pub fn segmented_with_tips<T: PartialEq + Copy>(
             painter.rect_filled(
                 *seg,
                 seg_radius,
-                mix(Color32::TRANSPARENT, palette::BG3, hover),
+                mix(Color32::TRANSPARENT, palette::bg3(), hover),
             );
         }
         let focus = ui.ctx().animate_bool_with_time(
@@ -1591,7 +1834,7 @@ pub fn segmented_with_tips<T: PartialEq + Copy>(
             painter.rect_stroke(
                 *seg,
                 seg_radius,
-                Stroke::new(2.0, role::FOCUS.gamma_multiply(focus)),
+                Stroke::new(2.0, role::focus().gamma_multiply(focus)),
                 StrokeKind::Inside,
             );
         }
@@ -1602,7 +1845,7 @@ pub fn segmented_with_tips<T: PartialEq + Copy>(
         let lit_rect = indicator_span.map_or(Rect::NOTHING, |(l, r)| {
             Rect::from_x_y_ranges(l..=r, text_rect.y_range()).intersect(text_rect)
         });
-        let unlit = mix(palette::TEXT_MUTED, palette::TEXT, hover);
+        let unlit = mix(palette::text_muted(), palette::text(), hover);
         if lit_rect.width() <= 0.5 {
             painter.galley(pos, galley.clone(), unlit);
         } else {
@@ -1624,7 +1867,7 @@ pub fn segmented_with_tips<T: PartialEq + Copy>(
         if lit_rect.width() > 0.5 {
             painter
                 .with_clip_rect(lit_rect.intersect(painter.clip_rect()))
-                .galley(pos, galley, role::ON_PRIMARY_CONTAINER);
+                .galley(pos, galley, role::on_primary_container());
         }
         if response.hovered() && !selected {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1648,7 +1891,7 @@ impl<'a> Switch<'a> {
         Self {
             on,
             text: String::new(),
-            color: role::ACCENT,
+            color: role::accent(),
             tooltip: None,
             accessible_label: None,
         }
@@ -1716,12 +1959,12 @@ impl Widget for Switch<'_> {
             let on_track = if enabled {
                 mix(self.color, Color32::WHITE, 0.08 * hover)
             } else {
-                mix(self.color, palette::BG1, 0.55)
+                mix(self.color, palette::bg1(), 0.55)
             };
             let off_track = if enabled {
-                mix(palette::BG3, palette::BG4, hover)
+                mix(palette::bg3(), palette::bg4(), hover)
             } else {
-                mix(palette::BG3, palette::BG1, 0.5)
+                mix(palette::bg3(), palette::bg1(), 0.5)
             };
             let track_fill = mix(off_track, on_track, anim);
             let off_stroke = mix(palette::BORDER, palette::BORDER_STRONG, hover);
@@ -1742,29 +1985,29 @@ impl Widget for Switch<'_> {
                 painter.rect_stroke(
                     track_rect.expand(2.0),
                     CornerRadius::same(11),
-                    Stroke::new(2.0, role::FOCUS.gamma_multiply(focus)),
+                    Stroke::new(2.0, role::focus().gamma_multiply(focus)),
                     StrokeKind::Inside,
                 );
             }
             let thumb_x = egui::lerp((track_rect.left() + 9.0)..=(track_rect.right() - 9.0), anim);
             let thumb_r = egui::lerp(5.2..=6.5, anim) + 0.5 * hover;
-            let on_thumb = if self.color == role::ACCENT {
-                role::ON_PRIMARY
+            let on_thumb = if self.color == role::accent() {
+                role::on_primary()
             } else {
                 text_on(self.color)
             };
-            let off_thumb = mix(palette::TEXT_MUTED, palette::TEXT, hover);
+            let off_thumb = mix(palette::text_muted(), palette::text(), hover);
             let thumb_fill = if enabled {
                 mix(off_thumb, on_thumb, anim)
             } else {
-                mix(palette::TEXT_FAINT, palette::BG1, 0.45)
+                mix(palette::text_faint(), palette::bg1(), 0.45)
             };
             painter.circle_filled(pos2(thumb_x, track_rect.center().y), thumb_r, thumb_fill);
             if let Some(galley) = galley {
                 let text_color = if enabled {
-                    mix(palette::TEXT_MUTED, palette::TEXT, 0.4 + 0.6 * anim)
+                    mix(palette::text_muted(), palette::text(), 0.4 + 0.6 * anim)
                 } else {
-                    palette::TEXT_FAINT
+                    palette::text_faint()
                 };
                 painter.galley(
                     pos2(
@@ -1786,7 +2029,7 @@ impl Widget for Switch<'_> {
     }
 }
 
-/// Material 3 Dropdown button + popup menu, styled identically to [`Button::menu`].
+/// A picker: a well showing the current value, and a popup menu of the others.
 #[must_use = "call `.show(ui, ...)`"]
 pub struct Dropdown {
     id_salt: egui::IdSalt,
@@ -1882,7 +2125,7 @@ impl Dropdown {
                 crate::motion::duration(ui.ctx(), 0.10),
             );
             let look = Button::new("")
-                .kind(Kind::Secondary)
+                .kind(Kind::Field)
                 .look(enabled, hover, press);
             let radius = CornerRadius::same(size.radius());
             let painter = &own_painter(ui);
@@ -1897,14 +2140,7 @@ impl Dropdown {
                 },
                 StrokeKind::Inside,
             );
-            if focus > 0.0 {
-                painter.rect_stroke(
-                    rect.expand(2.0),
-                    CornerRadius::same(radius.nw.saturating_add(2)),
-                    Stroke::new(2.0, role::FOCUS.gamma_multiply(focus)),
-                    StrokeKind::Inside,
-                );
-            }
+            paint_focus_ring(painter, rect, radius, focus, 0);
             let max_text_w = (rect.width() - 2.0 * size.pad() - gap - chevron_w).max(12.0);
             let mut job = egui::text::LayoutJob::single_section(
                 self.selected_text.clone(),
@@ -1948,7 +2184,7 @@ impl Dropdown {
 /// Clean Material 3 dialog sheet frame (`BG2`, `16 px` radius, `16 px` padding).
 pub fn dialog_frame() -> egui::Frame {
     egui::Frame::new()
-        .fill(palette::BG2)
+        .fill(palette::bg2())
         .stroke(Stroke::new(1.0, palette::DIVIDER))
         .corner_radius(CornerRadius::same(radius::LG))
         .shadow(SHADOW_ELEVATED)
@@ -1968,11 +2204,11 @@ pub fn linear_progress(ui: &mut Ui, fraction: f32) {
         );
         let painter = ui.painter();
         let track = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.0));
-        painter.rect_filled(track, CornerRadius::same(radius::XS), palette::BG0);
+        painter.rect_filled(track, CornerRadius::same(radius::XS), palette::bg0());
         let fill_w = (track.width() * animated).max(if animated > 0.0 { 4.0 } else { 0.0 });
         if fill_w > 0.0 {
             let fill = Rect::from_min_size(track.left_top(), vec2(fill_w, track.height()));
-            painter.rect_filled(fill, CornerRadius::same(radius::XS), role::ACCENT);
+            painter.rect_filled(fill, CornerRadius::same(radius::XS), role::accent());
         }
     }
 }
@@ -2016,7 +2252,7 @@ pub fn caption(ui: &mut Ui, text: &str) -> Response {
     ui.label(
         egui::RichText::new(text)
             .size(12.0)
-            .color(palette::TEXT_MUTED),
+            .color(palette::text_muted()),
     )
 }
 
@@ -2026,14 +2262,14 @@ pub fn caption_fixed(ui: &mut Ui, text: &str) {
         ui.allocate_exact_size(vec2(CAPTION_WIDTH, Size::Small.height()), Sense::hover());
     let mut job = egui::text::LayoutJob::single_section(
         text.to_owned(),
-        egui::TextFormat::simple(typography::label_regular(), palette::TEXT_MUTED),
+        egui::TextFormat::simple(typography::label_regular(), palette::text_muted()),
     );
     job.wrap = egui::text::TextWrapping::truncate_at_width(CAPTION_WIDTH - 4.0);
     let galley = ui.painter().layout_job(job);
     ui.painter().galley(
         pos2(rect.left(), rect.center().y - galley.size().y * 0.5),
         galley,
-        palette::TEXT_MUTED,
+        palette::text_muted(),
     );
 }
 
@@ -2157,15 +2393,15 @@ pub fn editor_heading(ui: &mut Ui, text: &str, active: bool) -> Response {
     );
     if dot > 0.0 {
         ui.painter()
-            .circle_filled(dot_rect.center(), 3.0, role::FOCUS.gamma_multiply(dot));
+            .circle_filled(dot_rect.center(), 3.0, role::focus().gamma_multiply(dot));
     } else {
         ui.painter()
             .circle_stroke(dot_rect.center(), 2.5, Stroke::new(1.0, palette::BORDER));
     }
     let text = heading(text).color(if active {
-        palette::TEXT
+        palette::text()
     } else {
-        palette::TEXT_MUTED
+        palette::text_muted()
     });
     let response = ui
         .add(egui::Label::new(text).truncate().sense(Sense::click()))
@@ -2191,9 +2427,9 @@ pub fn dashed_button(ui: &mut Ui, text: &str) -> Response {
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), text));
     let hovered = resp.hovered();
     let ink = if hovered {
-        palette::TEXT
+        palette::text()
     } else {
-        palette::TEXT_MUTED
+        palette::text_muted()
     };
     let line = if hovered {
         palette::BORDER_STRONG
@@ -2202,7 +2438,7 @@ pub fn dashed_button(ui: &mut Ui, text: &str) -> Response {
     };
     let painter = ui.painter();
     if hovered {
-        painter.rect_filled(rect, CornerRadius::same(radius::SM), palette::BG2);
+        painter.rect_filled(rect, CornerRadius::same(radius::SM), palette::bg2());
     }
     let r = rect.shrink(0.5);
     let corners = [
@@ -2220,9 +2456,27 @@ pub fn dashed_button(ui: &mut Ui, text: &str) -> Response {
             3.0,
         ));
     }
-    let galley = painter.layout_no_wrap(format!("+  {text}"), typography::label_regular(), ink);
-    painter.galley(rect.center() - galley.size() / 2.0, galley, ink);
+    paint_add_label(painter, rect, text, ink);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// A plus and a label, centered together in `rect`, for "add another" rows.
+pub fn paint_add_label(painter: &egui::Painter, rect: Rect, text: &str, ink: Color32) {
+    let galley = painter.layout_no_wrap(text.to_owned(), typography::label(), ink);
+    let (icon, gap) = (Size::Small.icon(), 6.0);
+    let left = rect.center().x - (icon + gap + galley.size().x) / 2.0;
+    paint_icon(
+        painter,
+        Icon::Plus,
+        pos2(left + icon / 2.0, rect.center().y),
+        icon,
+        ink,
+    );
+    painter.galley(
+        pos2(left + icon + gap, rect.center().y - galley.size().y / 2.0),
+        galley,
+        ink,
+    );
 }
 
 /// Elide one line before combining it with a second, independently readable line.
@@ -2243,7 +2497,7 @@ pub fn heading(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text)
         .family(semibold())
         .size(15.0)
-        .color(palette::TEXT)
+        .color(palette::text())
 }
 
 /// Small uppercase overline for card and readout sections (`SENDS`, `FILTER`, `TEMPO`).
@@ -2251,47 +2505,63 @@ pub fn micro_heading(text: impl Into<String>) -> egui::RichText {
     egui::RichText::new(text.into().to_uppercase())
         .family(semibold())
         .size(10.5)
-        .color(palette::TEXT_FAINT)
+        .color(palette::text_faint())
 }
 
 /// Recessed well visuals for a typed value (`DragValue`) so it reads as a readout rather
 /// than a raised picker.
 pub fn value_box(ui: &mut Ui, widget: impl Widget) -> Response {
-    ui.scope(|ui| {
+    restyled(ui, |ui| {
         recess_values(ui);
         ui.add(widget)
     })
-    .inner
+}
+
+/// Runs `add` with a style of its own. Unlike `Ui::scope` this stays in the same
+/// row, so a wrapped toolbar can still move the widget to its next line.
+fn restyled<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let style = ui.style().clone();
+    let result = add(ui);
+    ui.set_style(style);
+    result
+}
+
+/// A `DragValue` that brings its [`value_box`] look along, for `ui.add` and friends.
+pub fn boxed(value: egui::DragValue<'_>) -> impl Widget {
+    move |ui: &mut Ui| value_box(ui, value)
 }
 
 /// Gives every `DragValue` added to `ui` afterwards the recessed value-box look.
 pub fn recess_values(ui: &mut Ui) {
+    // The default padding is meant for buttons: it squeezed values out of the middle
+    // of a box narrower than its text, and stretched short boxes past their height.
+    ui.spacing_mut().button_padding = vec2(6.0, 2.0);
     let w = &mut ui.visuals_mut().widgets;
-    w.inactive.weak_bg_fill = palette::BG0;
-    w.inactive.bg_stroke = Stroke::NONE;
+    w.inactive.weak_bg_fill = palette::bg0();
+    w.inactive.bg_stroke = Stroke::new(1.0, palette::BORDER);
     w.inactive.corner_radius = CornerRadius::same(radius::XS);
-    w.hovered.weak_bg_fill = palette::BG0;
-    w.hovered.bg_stroke = Stroke::new(1.0, palette::BORDER);
+    w.hovered.weak_bg_fill = palette::bg0();
+    w.hovered.bg_stroke = Stroke::new(1.0, palette::BORDER_STRONG);
     w.hovered.corner_radius = CornerRadius::same(radius::XS);
-    w.active.weak_bg_fill = palette::BG0;
-    w.active.bg_stroke = Stroke::new(1.0, role::ACCENT);
+    w.active.weak_bg_fill = palette::bg0();
+    w.active.bg_stroke = Stroke::new(1.0, role::accent());
     w.active.corner_radius = CornerRadius::same(radius::XS);
 }
 
 /// [`value_box`] at a fixed size.
 pub fn value_box_sized(ui: &mut Ui, size: Vec2, widget: impl Widget) -> Response {
-    ui.scope(|ui| {
+    restyled(ui, |ui| {
         recess_values(ui);
+        ui.spacing_mut().interact_size = size;
         ui.add_sized(size, widget)
     })
-    .inner
 }
 
 /// A framed read-only value (e.g. the current octave).
 pub fn readout(ui: &mut Ui, text: &str, min_width: f32) -> Response {
     let galley =
         ui.painter()
-            .layout_no_wrap(text.to_owned(), typography::label_mono(), palette::TEXT);
+            .layout_no_wrap(text.to_owned(), typography::label_mono(), palette::text());
     let (rect, response) = ui.allocate_exact_size(
         vec2(
             (galley.size().x + 16.0).max(min_width),
@@ -2300,8 +2570,8 @@ pub fn readout(ui: &mut Ui, text: &str, min_width: f32) -> Response {
         Sense::hover(),
     );
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(radius::XS), palette::BG0);
-    painter.galley(rect.center() - galley.size() / 2.0, galley, palette::TEXT);
+    painter.rect_filled(rect, CornerRadius::same(radius::XS), palette::bg0());
+    painter.galley(rect.center() - galley.size() / 2.0, galley, palette::text());
     response
 }
 
@@ -2337,7 +2607,7 @@ impl<'a> Slider<'a> {
             tick: None,
             tint: None,
             live_value: None,
-            fill: role::ACCENT,
+            fill: role::accent(),
             bipolar: false,
             logarithmic: false,
             height: Size::Small.height(),
@@ -2576,7 +2846,7 @@ impl Widget for Slider<'_> {
             painter.rect(
                 rail,
                 CornerRadius::same(2),
-                palette::BG0,
+                palette::bg0(),
                 if hover > 0.0 {
                     Stroke::new(1.0, palette::BORDER.gamma_multiply(hover))
                 } else {
@@ -2599,7 +2869,7 @@ impl Widget for Slider<'_> {
                 if enabled {
                     base
                 } else {
-                    mix(base, palette::BG1, 0.6)
+                    mix(base, palette::bg1(), 0.6)
                 }
             };
             let fill_rect = if self.bipolar {
@@ -2656,7 +2926,7 @@ impl Widget for Slider<'_> {
                     ] {
                         painter.line_segment(
                             [pos2(a, p.y), pos2(b, p.y)],
-                            Stroke::new(1.0, palette::TEXT_FAINT),
+                            Stroke::new(1.0, palette::text_faint()),
                         );
                     }
                 } else {
@@ -2666,16 +2936,16 @@ impl Widget for Slider<'_> {
                     ] {
                         painter.line_segment(
                             [pos2(p.x, a), pos2(p.x, b)],
-                            Stroke::new(1.0, palette::TEXT_FAINT),
+                            Stroke::new(1.0, palette::text_faint()),
                         );
                     }
                 }
             }
             let thumb = Rect::from_center_size(thumb_pos, thumb_size);
             let thumb_fill = if enabled {
-                mix(palette::TEXT_MUTED, Color32::WHITE, hover)
+                mix(palette::text_muted(), Color32::WHITE, hover)
             } else {
-                palette::BG4
+                palette::bg4()
             };
             painter.rect(
                 thumb,
@@ -2683,7 +2953,7 @@ impl Widget for Slider<'_> {
                 thumb_fill,
                 Stroke::new(
                     if self.tint.is_some() { 1.5 } else { 1.0 },
-                    self.tint.unwrap_or(palette::BG0),
+                    self.tint.unwrap_or(palette::bg0()),
                 ),
                 StrokeKind::Inside,
             );
@@ -2692,13 +2962,13 @@ impl Widget for Slider<'_> {
                     pos2(thumb.left() + 2.5, thumb_pos.y),
                     pos2(thumb.right() - 2.5, thumb_pos.y),
                 ],
-                Stroke::new(1.0, palette::BG0.gamma_multiply(0.6)),
+                Stroke::new(1.0, palette::bg0().gamma_multiply(0.6)),
             );
             if focus > 0.0 {
                 painter.rect_stroke(
                     thumb.expand(2.0),
                     CornerRadius::same(7),
-                    Stroke::new(2.0, role::FOCUS.gamma_multiply(focus)),
+                    Stroke::new(2.0, role::focus().gamma_multiply(focus)),
                     StrokeKind::Inside,
                 );
             }
@@ -2867,6 +3137,42 @@ impl Widget for ValueSlider<'_> {
     }
 }
 
+/// Gives every egui `ComboBox` added to `ui` afterwards the look of [`Dropdown`].
+pub fn recess_pickers(ui: &mut Ui) {
+    let rest = Button::new("").kind(Kind::Field).look(true, 0.0, 0.0);
+    let lit = Button::new("").kind(Kind::Field).look(true, 1.0, 0.0);
+    let w = &mut ui.visuals_mut().widgets;
+    w.inactive.weak_bg_fill = rest.fill;
+    w.inactive.bg_stroke.color = rest.border;
+    w.hovered.bg_stroke.color = lit.border;
+    for state in [&mut w.hovered, &mut w.active, &mut w.open] {
+        state.weak_bg_fill = lit.fill;
+    }
+}
+
+/// `ComboBox::show_ui`, drawn like [`Dropdown`]. For pickers that need egui's
+/// scrolling list or attached label.
+pub trait PickerExt {
+    fn show_picker<R>(
+        self,
+        ui: &mut Ui,
+        content: impl FnOnce(&mut Ui) -> R,
+    ) -> egui::InnerResponse<Option<R>>;
+}
+
+impl PickerExt for egui::ComboBox<'_> {
+    fn show_picker<R>(
+        self,
+        ui: &mut Ui,
+        content: impl FnOnce(&mut Ui) -> R,
+    ) -> egui::InnerResponse<Option<R>> {
+        restyled(ui, |ui| {
+            recess_pickers(ui);
+            self.icon(combo_icon).show_ui(ui, content)
+        })
+    }
+}
+
 /// The filled triangle egui draws on a `ComboBox`, replaced by the chevron of
 /// [`Dropdown`].
 pub fn combo_icon(ui: &Ui, rect: Rect, visuals: &egui::style::WidgetVisuals, _open: bool) {
@@ -2987,6 +3293,18 @@ pub fn paint_icon(painter: &egui::Painter, icon: Icon, center: Pos2, size: f32, 
         Icon::ChevronDown => {
             painter.add(egui::Shape::line(
                 vec![p(-0.42, -0.2), p(0.0, 0.22), p(0.42, -0.2)],
+                thin,
+            ));
+        }
+        Icon::ChevronLeft => {
+            painter.add(egui::Shape::line(
+                vec![p(0.2, -0.42), p(-0.22, 0.0), p(0.2, 0.42)],
+                thin,
+            ));
+        }
+        Icon::ChevronRight => {
+            painter.add(egui::Shape::line(
+                vec![p(-0.2, -0.42), p(0.22, 0.0), p(-0.2, 0.42)],
                 thin,
             ));
         }

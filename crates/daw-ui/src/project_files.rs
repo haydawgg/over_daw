@@ -474,7 +474,7 @@ impl ExportDialog {
                 ),
             ] {
                 if ui
-                    .add(Button::new(label).toggled(on, role::ACCENT, OnStyle::Tint))
+                    .add(Button::new(label).toggled(on, role::accent(), OnStyle::Tint))
                     .clicked()
                 {
                     self.choose_preset(preset);
@@ -626,7 +626,7 @@ impl ExportDialog {
                 return;
             }
             ui.horizontal(|ui| {
-                ui.colored_label(theme::role::ACCENT, egui::RichText::new(mode).strong());
+                ui.colored_label(theme::role::accent(), egui::RichText::new(mode).strong());
                 ui.label(format!("{format}  ·  {rate_khz} kHz"));
             });
             ui.add(egui::Label::new(egui::RichText::new(duration_detail).size(12.0)).truncate());
@@ -1423,7 +1423,7 @@ impl DawApp {
                         "The parked take is the only copy of that performance. \
                          Don't Save will delete it along with the project's unsaved changes.",
                     )
-                    .color(crate::theme::palette::TEXT_MUTED),
+                    .color(crate::theme::palette::text_muted()),
                 );
                 ui.add_space(12.0);
                 crate::theme::footer(ui, |ui| {
@@ -1456,7 +1456,7 @@ impl DawApp {
             ui.add_space(4.0);
             ui.label(
                 egui::RichText::new("Your edits will be lost if you don't save them.")
-                    .color(crate::theme::palette::TEXT_MUTED),
+                    .color(crate::theme::palette::text_muted()),
             );
             if let Some(error) = &self.files.action_error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
@@ -2102,7 +2102,7 @@ impl DawApp {
                                 );
                                 let icon = if expanded { theme::Icon::ChevronUp } else { theme::Icon::ChevronDown };
                                 if ui.add(Button::new(if compact { "Advanced" } else { "Advanced settings" }).with_icon(icon)
-                                    .toggled(expanded, role::ACCENT, OnStyle::Tint).small()).clicked() {
+                                    .toggled(expanded, role::accent(), OnStyle::Tint).small()).clicked() {
                                     expanded = !expanded;
                                     ui.data_mut(|d| d.insert_temp(advanced, expanded));
                                 }
@@ -2632,7 +2632,7 @@ impl DawApp {
                 }
                 if !paths.is_empty()
                     && ui
-                        .add_enabled(scan_complete, crate::theme::Button::new("Locate folder…"))
+                        .add_enabled(scan_complete, crate::theme::Button::new("Locate Folder…"))
                         .on_hover_text(
                             "Preview exact filename matches in a folder and its subfolders",
                         )

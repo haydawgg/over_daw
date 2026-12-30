@@ -177,11 +177,11 @@ impl TimelineView {
                 ),
             );
             let painter = ui.painter_at(*visible);
-            painter.rect_filled(rect, 0.0, theme::role::ACCENT.gamma_multiply(0.18));
+            painter.rect_filled(rect, 0.0, theme::role::accent().gamma_multiply(0.18));
             painter.rect_stroke(
                 rect,
                 0.0,
-                egui::Stroke::new(1.0, theme::role::ACCENT.gamma_multiply(0.8)),
+                egui::Stroke::new(1.0, theme::role::accent().gamma_multiply(0.8)),
                 egui::StrokeKind::Inside,
             );
         }

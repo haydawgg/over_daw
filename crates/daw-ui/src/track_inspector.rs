@@ -1,5 +1,6 @@
 //! Track controls, built-in synthesis, and plug-in rack layout.
 
+use crate::theme::PickerExt as _;
 use daw_core::{Command, Waveform};
 use daw_engine::clap_host::ClapPluginRole;
 use eframe::egui;
@@ -211,7 +212,7 @@ impl DawApp {
                     ui.horizontal(|ui| {
                         ui.label(theme::heading("Master"));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            theme::badge(ui, "OUTPUT", role::ACCENT);
+                            theme::badge(ui, "OUTPUT", role::accent());
                         });
                     });
                     ui.horizontal(|ui| {
@@ -226,7 +227,7 @@ impl DawApp {
                         .add(
                             Button::new(format!("Volume automation: {state}"))
                                 .with_icon(Icon::Automation)
-                                .toggled(enabled, role::ACCENT, OnStyle::Tint)
+                                .toggled(enabled, role::accent(), OnStyle::Tint)
                                 .fixed_width(ui.available_width())
                                 .accessible_label(format!("Master volume automation: {state}"))
                                 .tooltip("Toggle Master volume automation without erasing points"),
@@ -245,7 +246,7 @@ impl DawApp {
                             theme::badge(
                                 ui,
                                 &format!("{count} / {}", daw_core::MAX_TRACK_EFFECTS),
-                                role::ACCENT,
+                                role::accent(),
                             );
                         });
                     });
@@ -450,7 +451,7 @@ impl DawApp {
                     inspector_tid = Some(tid);
                     theme::card(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let (dot, dot_resp) = ui.allocate_exact_size(egui::vec2(14.0, 18.0), egui::Sense::click());
+                        let (dot, dot_resp) = ui.allocate_exact_size(egui::vec2(14.0, 24.0), egui::Sense::click());
                         let dot_resp = dot_resp.on_hover_text("Track color: click to change");
                         dot_resp.widget_info(|| {
                             egui::WidgetInfo::labeled(egui::Role::Button, true, "Track color")
@@ -471,21 +472,22 @@ impl DawApp {
                             if track.is_return() {
                                 theme::badge(ui, "RET", theme::role::MONITOR);
                             } else if track.is_group() {
-                                theme::badge(ui, "GRP", theme::role::ACCENT);
+                                theme::badge(ui, "GRP", theme::role::accent());
                             } else if track.clips.is_empty()
                                 && (!track.audio_clips.is_empty()
                                     || !matches!(track.input_source, daw_core::TrackInputSource::Midi))
                             {
                                 // A recorded vocal or guitar take: say what it holds.
-                                theme::badge(ui, "AUDIO", theme::role::ACCENT);
+                                theme::badge(ui, "AUDIO", theme::role::accent());
                             } else {
-                                theme::badge(ui, "INST", theme::role::ACCENT);
+                                theme::badge(ui, "INST", theme::role::accent());
                             }
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 let rename_resp = ui.add(
                                     egui::TextEdit::singleline(&mut track.name)
                                         .id_salt(("inspector_track_name", tid))
                                         .font(egui::FontId::new(15.0, theme::semibold()))
+                                        .align(egui::Align2::LEFT_CENTER)
                                         .frame(egui::Frame::NONE)
                                         .desired_width(ui.available_width()),
                                 ).on_hover_text("Click the track name to rename it");
@@ -511,7 +513,6 @@ impl DawApp {
                                 Button::new("Arm")
                                     .with_icon(Icon::Record)
                                     .small()
-                                    .pill()
                                     .toggled(track.armed, role::RECORD, OnStyle::Solid)
                                     .tooltip("Record the selected input onto this track (R in the track header)"),
                             )
@@ -524,7 +525,6 @@ impl DawApp {
                             .add(
                                 Button::new("Monitor")
                                     .small()
-                                    .pill()
                                     .toggled(track.monitor_input, role::MONITOR, OnStyle::Tint)
                                     .tooltip("Hear this armed track. For audio, enable Monitor input in Recording options."),
                             )
@@ -538,8 +538,7 @@ impl DawApp {
                             .add(
                                 Button::new("Tuner")
                                     .small()
-                                    .pill()
-                                    .toggled(tuner_enabled, role::ACCENT, OnStyle::Tint)
+                                    .toggled(tuner_enabled, role::accent(), OnStyle::Tint)
                                     .tooltip("Chromatic tuner for this track's signal (play a note, or monitor an input)"),
                             )
                             .clicked()
@@ -1226,7 +1225,7 @@ impl DawApp {
                                     Button::new("Window")
                                         .with_icon(Icon::Window)
                                         .small()
-                                        .toggled(window_open, theme::role::ACCENT, OnStyle::Tint),
+                                        .toggled(window_open, theme::role::accent(), OnStyle::Tint),
                                 )
                                 .on_hover_text("Show or hide the plug-in's own editor window")
                                 .on_disabled_hover_text(
@@ -1456,7 +1455,7 @@ impl DawApp {
                                             .small()
                                             .toggled(
                                                 pre,
-                                                theme::role::ACCENT,
+                                                theme::role::accent(),
                                                 theme::OnStyle::Tint,
                                             )
                                             .tooltip(
@@ -1636,13 +1635,13 @@ fn routing_number(
     let id = ui.next_auto_id().with("routing_draft");
     let draft = ui.data_mut(|data| data.remove_temp::<u8>(id));
     let mut shown = draft.unwrap_or(*value);
-    let response = ui.add(
+    let response = ui.add(crate::theme::boxed(
         egui::DragValue::new(&mut shown)
             .range(1..=max)
             .prefix(prefix)
             .suffix(suffix)
             .update_while_editing(false),
-    );
+    ));
     if response.dragged() {
         ui.data_mut(|data| data.insert_temp(id, shown));
     } else if response.enabled() && (response.changed() || response.drag_stopped()) {
@@ -1689,9 +1688,8 @@ fn track_edit_options(
                 }
             };
             egui::ComboBox::from_id_salt(("edits", tid))
-                .icon(crate::theme::combo_icon)
                 .selected_text(label(track.edit_group))
-                .show_ui(ui, |ui| {
+                .show_picker(ui, |ui| {
                     for i in 0..=16 {
                         *synth_discrete |= ui
                             .selectable_value(&mut track.edit_group, i, label(i))

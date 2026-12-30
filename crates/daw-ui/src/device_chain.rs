@@ -591,7 +591,7 @@ impl DawApp {
                             if ui
                                 .add(Button::new("Low-pass").small().toggled(
                                     filter.enabled,
-                                    role::ACCENT,
+                                    role::accent(),
                                     OnStyle::Tint,
                                 ))
                                 .clicked()
@@ -631,7 +631,7 @@ impl DawApp {
                             if ui
                                 .add(Button::new("High-pass").small().toggled(
                                     filter.high_pass,
-                                    role::ACCENT,
+                                    role::accent(),
                                     OnStyle::Tint,
                                 ))
                                 .clicked()
@@ -703,8 +703,14 @@ impl DawApp {
                                 .track(track_id)
                                 .map(|t| t.name.clone())
                                 .unwrap_or_default();
-                            let resp =
-                                ui.add(Button::new("+ Add FX").small().menu().min_width(130.0));
+                            let resp = ui.add(
+                                Button::new("Add FX")
+                                    .with_icon(Icon::Plus)
+                                    .accessible_label("+ Add FX")
+                                    .small()
+                                    .menu()
+                                    .min_width(130.0),
+                            );
                             let chosen = egui::Popup::menu(&resp)
                                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                                 .show(|ui| {
@@ -844,8 +850,14 @@ impl DawApp {
                             ui.set_width(150.0);
                             ui.label(theme::micro_heading("Insert"));
                             let destination = "Master".to_owned();
-                            let resp =
-                                ui.add(Button::new("+ Add FX").small().menu().min_width(130.0));
+                            let resp = ui.add(
+                                Button::new("Add FX")
+                                    .with_icon(Icon::Plus)
+                                    .accessible_label("+ Add FX")
+                                    .small()
+                                    .menu()
+                                    .min_width(130.0),
+                            );
                             let chosen = egui::Popup::menu(&resp)
                                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                                 .show(|ui| {
@@ -1308,7 +1320,9 @@ impl DawApp {
                         changed = true;
                         discrete |= chosen.is_some();
                     }
-                } else if ui.add(Button::new("+ Add Target").small()).clicked()
+                } else if ui
+                    .add(Button::new("Add Target").with_icon(Icon::Plus).small())
+                    .clicked()
                     && let Some(track) = self.project.track_mut(track_id)
                     && let Some(m) = track.modulators.get_mut(idx)
                     && m.targets.len() < daw_core::MAX_MOD_TARGETS
@@ -1346,7 +1360,7 @@ impl DawApp {
             ui.horizontal(|ui| {
                 for (label, source) in [
                     (
-                        "+ LFO",
+                        "LFO",
                         daw_core::ModSource::Lfo {
                             shape: daw_core::LfoShape::Sine,
                             rate_hz: 2.0,
@@ -1355,17 +1369,23 @@ impl DawApp {
                         },
                     ),
                     (
-                        "+ Env",
+                        "Env",
                         daw_core::ModSource::EnvFollower {
                             source_track_id: None,
                             attack_ms: 10.0,
                             release_ms: 100.0,
                         },
                     ),
-                    ("+ Macro", daw_core::ModSource::Macro { value: 0.5 }),
+                    ("Macro", daw_core::ModSource::Macro { value: 0.5 }),
                 ] {
                     if ui
-                        .add_enabled(!mods_full, Button::new(label).small())
+                        .add_enabled(
+                            !mods_full,
+                            Button::new(label)
+                                .with_icon(Icon::Plus)
+                                .accessible_label(format!("Add {label}"))
+                                .small(),
+                        )
                         .on_disabled_hover_text(format!(
                             "Up to {} modulators per track. Remove one to add another",
                             daw_core::MAX_MODULATORS
@@ -1459,7 +1479,7 @@ impl DawApp {
                         if ui
                             .add(Button::new(label).small().toggled(
                                 on,
-                                role::ACCENT,
+                                role::accent(),
                                 OnStyle::Tint,
                             ))
                             .clicked()
@@ -1574,17 +1594,17 @@ impl DawApp {
     fn paint_telemetry_scope(&self, ui: &mut egui::Ui) {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(190.0, 36.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 3.0, theme::palette::WELL);
+        painter.rect_filled(rect, 3.0, theme::palette::well());
         painter.rect_stroke(
             rect,
             3.0,
-            egui::Stroke::new(1.0, theme::palette::LINE),
+            egui::Stroke::new(1.0, theme::palette::line()),
             egui::StrokeKind::Inside,
         );
         painter.hline(
             rect.x_range(),
             rect.center().y,
-            egui::Stroke::new(0.75, theme::palette::LINE_SOFT),
+            egui::Stroke::new(0.75, theme::palette::line_soft()),
         );
         let mut samples = [0.0_f32; daw_core::SCOPE_SAMPLES];
         let read = self
@@ -1603,7 +1623,7 @@ impl DawApp {
         }
         painter.add(egui::Shape::line(
             points,
-            egui::Stroke::new(1.5, role::ACCENT),
+            egui::Stroke::new(1.5, role::accent()),
         ));
     }
 
@@ -1655,7 +1675,7 @@ impl DawApp {
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(190.0, 52.0), egui::Sense::hover());
                 let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, 3.0, theme::palette::WELL);
+                painter.rect_filled(rect, 3.0, theme::palette::well());
                 let points = daw_plugins::host_api::envelope::adsr_curve_points(
                     adsr.attack_secs,
                     adsr.decay_secs,
@@ -1673,7 +1693,7 @@ impl DawApp {
                     .collect();
                 painter.add(egui::Shape::line(
                     line,
-                    egui::Stroke::new(1.5, role::ACCENT),
+                    egui::Stroke::new(1.5, role::accent()),
                 ));
                 for &(x, y) in &points {
                     painter.circle_filled(
@@ -1682,7 +1702,7 @@ impl DawApp {
                             rect.bottom() - y * rect.height(),
                         ),
                         2.0,
-                        role::ACCENT,
+                        role::accent(),
                     );
                 }
             }
@@ -1713,11 +1733,11 @@ impl DawApp {
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(190.0, 40.0), egui::Sense::hover());
                 let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, 3.0, theme::palette::WELL);
+                painter.rect_filled(rect, 3.0, theme::palette::well());
                 painter.hline(
                     rect.x_range(),
                     rect.center().y,
-                    egui::Stroke::new(0.75, theme::palette::LINE_SOFT),
+                    egui::Stroke::new(0.75, theme::palette::line_soft()),
                 );
                 let mut line: Vec<egui::Pos2> = Vec::with_capacity(49);
                 for i in 0..=48 {
@@ -1744,9 +1764,9 @@ impl DawApp {
                     egui::Stroke::new(
                         1.5,
                         if filter.enabled {
-                            role::ACCENT
+                            role::accent()
                         } else {
-                            theme::palette::TEXT_FAINT
+                            theme::palette::text_faint()
                         },
                     ),
                 ));
@@ -1839,7 +1859,7 @@ impl DawApp {
                         .add(
                             Button::new("Bypass")
                                 .small()
-                                .toggled(cfg.bypassed, role::RECORD, OnStyle::Solid)
+                                .toggled(cfg.bypassed, role::SOLO, OnStyle::Tint)
                                 .tooltip("Bypass this plug-in"),
                         )
                         .clicked()
@@ -1857,7 +1877,7 @@ impl DawApp {
                                         "Isolated"
                                     })
                                     .small()
-                                    .toggled(cfg.isolated, role::ACCENT, OnStyle::Solid)
+                                    .toggled(cfg.isolated, role::accent(), OnStyle::Tint)
                                     .tooltip("Run in a separate process for crash protection. Adds buffering during live playback."),
                             ).clicked()
                     {
@@ -1894,7 +1914,7 @@ impl DawApp {
                 for (label, selected) in [("A", !active_b), ("B", active_b)] {
                     let button = Button::new(label)
                         .small()
-                        .toggled(selected, role::ACCENT, OnStyle::Tint)
+                        .toggled(selected, role::accent(), OnStyle::Tint)
                         .tooltip("Switch sounds and keep edits. Only the active sound is saved with the project.");
                     if ui.add(button).clicked() && !selected {
                         *request = Some(ChainRequest::Compare(role_slot, CompareAction::Switch));
@@ -1927,7 +1947,7 @@ impl DawApp {
                         .add(
                             Button::new(if open { "Close GUI" } else { "GUI" })
                                 .small()
-                                .toggled(open, role::ACCENT, OnStyle::Tint),
+                                .toggled(open, role::accent(), OnStyle::Tint),
                         )
                         .clicked()
                     {
@@ -2029,7 +2049,7 @@ impl DawApp {
                     Some((probe_key, Some(message))) => {
                         ui.label(
                             egui::RichText::new(format!("This plug-in {message}."))
-                                .color(theme::palette::TEXT_MUTED),
+                                .color(theme::palette::text_muted()),
                         );
                         ui.horizontal(|ui| {
                             if ui
@@ -2164,7 +2184,7 @@ impl DawApp {
             ui.painter().rect_stroke(
                 card.response.rect,
                 4.,
-                egui::Stroke::new(2., role::ACCENT),
+                egui::Stroke::new(2., role::accent()),
                 egui::StrokeKind::Inside,
             );
         }
@@ -2180,7 +2200,7 @@ impl DawApp {
             ui.painter().rect_stroke(
                 card.response.rect,
                 4.,
-                egui::Stroke::new(2., role::ACCENT),
+                egui::Stroke::new(2., role::accent()),
                 egui::StrokeKind::Inside,
             );
         }
@@ -2223,7 +2243,7 @@ impl DawApp {
                     egui::Label::new(
                         egui::RichText::new(&param.name)
                             .size(12.0)
-                            .color(theme::palette::TEXT_MUTED),
+                            .color(theme::palette::text_muted()),
                     )
                     .truncate(),
                 );
@@ -2232,7 +2252,7 @@ impl DawApp {
                         egui::RichText::new(&readout)
                             .monospace()
                             .size(10.5)
-                            .color(theme::palette::TEXT_FAINT),
+                            .color(theme::palette::text_faint()),
                     );
                 });
             });
@@ -2284,7 +2304,7 @@ impl DawApp {
             ui.painter().rect_stroke(
                 resp.rect,
                 4.,
-                egui::Stroke::new(1.5, role::ACCENT),
+                egui::Stroke::new(1.5, role::accent()),
                 egui::StrokeKind::Inside,
             );
         }
@@ -2360,7 +2380,7 @@ impl DawApp {
         };
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 3.0, theme::palette::WELL);
+        painter.rect_filled(rect, 3.0, theme::palette::well());
         // Live spectrum of this track (the engine analyzes the selected
         // track; the inspector shows the selected track's chain).
         if let Some(channels) = &self.audio.engine {
@@ -2406,7 +2426,7 @@ impl DawApp {
                     egui::Align2::CENTER_BOTTOM,
                     label,
                     font.clone(),
-                    theme::palette::TEXT_MUTED,
+                    theme::palette::text_muted(),
                 );
             }
             for db in [-12.0_f32, -6., 6., 12.] {
@@ -2420,7 +2440,7 @@ impl DawApp {
                     egui::Align2::LEFT_CENTER,
                     format!("{db:+}"),
                     font.clone(),
-                    theme::palette::TEXT_MUTED,
+                    theme::palette::text_muted(),
                 );
             }
         }
@@ -2436,12 +2456,12 @@ impl DawApp {
         }
         painter.add(egui::Shape::line(
             points,
-            egui::Stroke::new(1.5, role::ACCENT),
+            egui::Stroke::new(1.5, role::accent()),
         ));
         painter.hline(
             rect.x_range(),
             rect.center().y,
-            egui::Stroke::new(0.75, theme::palette::LINE_SOFT),
+            egui::Stroke::new(0.75, theme::palette::line_soft()),
         );
         // Draggable peaking handles (low-mid ids 4/5/6, high-mid ids 7/8/9);
         // mouse wheel over a handle adjusts its Q.
@@ -2450,7 +2470,7 @@ impl DawApp {
         let handle_pos = |freq, gain| eq_position(rect, freq, gain);
         for (freq_id, gain_id, q_id, freq_fb, q_fb) in handles {
             let center = handle_pos(by_id(freq_id, freq_fb) as f32, by_id(gain_id, 0.0) as f32);
-            painter.circle_filled(center, 4.5, role::ACCENT);
+            painter.circle_filled(center, 4.5, role::accent());
             if !learning
                 && resp.hovered()
                 && let Some(pos) = resp.hover_pos()
@@ -2560,7 +2580,7 @@ impl DawApp {
         history: &std::collections::VecDeque<f32>,
         max_db: f32,
     ) {
-        painter.rect_filled(rect, 4.0, theme::palette::BG0);
+        painter.rect_filled(rect, 4.0, theme::palette::bg0());
         painter.rect_stroke(
             rect,
             4.0,
@@ -2613,7 +2633,7 @@ impl DawApp {
         };
         let (rect, _) = ui.allocate_exact_size(egui::vec2(210.0, 80.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 3.0, theme::palette::WELL);
+        painter.rect_filled(rect, 3.0, theme::palette::well());
         let mut line_points: Vec<egui::Pos2> = Vec::with_capacity(33);
         for i in 0..=32 {
             let in_db = -60.0 + (i as f32) * (60.0 / 32.0);
@@ -2635,7 +2655,7 @@ impl DawApp {
         }
         painter.add(egui::Shape::line(
             line_points,
-            egui::Stroke::new(1.5, role::ACCENT),
+            egui::Stroke::new(1.5, role::accent()),
         ));
         // Live gain-reduction bar from the meter parameter.
         let gr = self.chain_meter(instance_id);
@@ -2644,7 +2664,7 @@ impl DawApp {
             egui::pos2(rect.left() + 4.0, rect.bottom() - 10.0),
             egui::vec2(rect.width() - 8.0, 5.0),
         );
-        painter.rect_filled(bar, 2.0, theme::palette::LINE);
+        painter.rect_filled(bar, 2.0, theme::palette::line());
         if frac > 0.0 {
             painter.rect_filled(
                 egui::Rect::from_min_size(bar.min, egui::vec2(bar.width() * frac, bar.height())),
@@ -2734,7 +2754,7 @@ impl DawApp {
         let peaks = self.sampler_peaks_for(instance_id, cfg);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(210.0, 64.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 3.0, theme::palette::WELL);
+        painter.rect_filled(rect, 3.0, theme::palette::well());
         if peaks.is_empty() {
             ui.weak("No sample loaded");
             return;
@@ -2747,7 +2767,7 @@ impl DawApp {
             painter.vline(
                 x,
                 (mid - hi * rect.height() * 0.45)..=(mid - lo * rect.height() * 0.45),
-                egui::Stroke::new(1.0, role::ACCENT),
+                egui::Stroke::new(1.0, role::accent()),
             );
         }
         for frac in [start, end] {
@@ -2916,14 +2936,14 @@ impl DawApp {
                                     theme::role::RECORD.gamma_multiply(0.55)
                                 } else if pad_flash > 0.0 {
                                     theme::mix(
-                                        theme::palette::HEADER,
-                                        theme::role::ACCENT,
+                                        theme::palette::header(),
+                                        theme::role::accent(),
                                         pad_flash * 0.8,
                                     )
                                 } else if pad == selected {
-                                    theme::role::ACCENT.gamma_multiply(0.28)
+                                    theme::role::accent().gamma_multiply(0.28)
                                 } else {
-                                    theme::palette::HEADER
+                                    theme::palette::header()
                                 },
                             );
                             let hovering_drop = self.samples.dragging
@@ -2951,14 +2971,14 @@ impl DawApp {
                                 egui::Align2::LEFT_TOP,
                                 name,
                                 egui::FontId::proportional(10.5),
-                                theme::palette::TEXT,
+                                theme::palette::text(),
                             );
                             painter.text(
                                 rect.left_bottom() + egui::vec2(4.0, -3.0),
                                 egui::Align2::LEFT_BOTTOM,
                                 drum_pad_key_label(pad),
                                 egui::FontId::monospace(10.5),
-                                theme::palette::TEXT_FAINT,
+                                theme::palette::text_faint(),
                             );
                             if meta.muted || meta.solo {
                                 painter.text(
@@ -3056,7 +3076,7 @@ impl DawApp {
                 let (rect, _) =
                     ui.allocate_exact_size(egui::vec2(220.0, 48.0), egui::Sense::hover());
                 let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, 3.0, theme::palette::WELL);
+                painter.rect_filled(rect, 3.0, theme::palette::well());
                 if peaks.is_empty() {
                     ui.weak("Drop a sample on a pad, or Load Sample…");
                 } else {
@@ -3067,7 +3087,7 @@ impl DawApp {
                         painter.vline(
                             x,
                             (mid - hi * rect.height() * 0.45)..=(mid - lo * rect.height() * 0.45),
-                            egui::Stroke::new(1.0, theme::role::ACCENT),
+                            egui::Stroke::new(1.0, theme::role::accent()),
                         );
                     }
                     for frac in [meta.start_frac, meta.end_frac] {
@@ -3087,13 +3107,13 @@ impl DawApp {
                                suffix: &'static str| {
                     ui.horizontal(|ui| {
                         theme::caption_fixed(ui, label);
-                        let resp = ui.add(
+                        let resp = ui.add(crate::theme::boxed(
                             egui::DragValue::new(value)
                                 .update_while_editing(false)
                                 .range(range)
                                 .speed(0.05)
                                 .custom_formatter(move |v, _| format!("{v:.2}{suffix}")),
-                        );
+                        ));
                         changed |= resp.changed();
                         discrete |= resp.drag_stopped();
                     });
@@ -3107,11 +3127,11 @@ impl DawApp {
                 discrete |= ui.checkbox(&mut meta.one_shot, "One-Shot").changed();
                 discrete |= ui.checkbox(&mut meta.reverse, "Reverse").changed();
                 let mut choke = i32::from(meta.choke_group);
-                let choke_resp = ui.add(
+                let choke_resp = ui.add(crate::theme::boxed(
                     egui::DragValue::new(&mut choke)
                         .range(0..=4)
                         .prefix("Choke "),
-                );
+                ));
                 discrete |= choke_resp.drag_stopped();
                 if choke_resp.changed() {
                     meta.choke_group = u8::try_from(choke).unwrap_or(0);

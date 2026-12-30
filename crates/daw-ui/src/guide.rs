@@ -116,7 +116,7 @@ impl DawApp {
                                 ui.add(
                                     egui::Label::new(
                                         egui::RichText::new(format!("•  {step}"))
-                                            .color(palette::TEXT_MUTED),
+                                            .color(palette::text_muted()),
                                     )
                                     .wrap(),
                                 );
@@ -133,7 +133,7 @@ impl DawApp {
                         }
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
-                                egui::RichText::new("Anything else:").color(palette::TEXT_MUTED),
+                                egui::RichText::new("Anything else:").color(palette::text_muted()),
                             );
                             for id in [Id::FindCommand, Id::Shortcuts] {
                                 if ui.add(id.button(ctx)).clicked() {

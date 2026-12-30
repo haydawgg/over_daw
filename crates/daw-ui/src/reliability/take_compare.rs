@@ -153,11 +153,11 @@ impl DawApp {
                 }
                 if bar > 0 {
                     bar = bar.clamp(first, last);
-                    ui.add(
+                    ui.add(crate::theme::boxed(
                         egui::DragValue::new(&mut bar)
                             .range(first..=last)
                             .prefix("Bar "),
-                    );
+                    ));
                     if ui
                         .add_enabled(bar > first, egui::Button::new("Previous"))
                         .clicked()
@@ -274,7 +274,7 @@ impl DawApp {
                         let color = if playing || pass == clip.active_take {
                             palette::HIGHLIGHT
                         } else {
-                            palette::TEXT_MUTED
+                            palette::text_muted()
                         };
                         let width = (ui.available_width() - 138.).clamp(24., 270.);
                         let (rect, _) =

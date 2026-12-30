@@ -444,9 +444,9 @@ impl DawApp {
 
 fn panel(ui: &mut Ui, heading: &str, add: impl FnOnce(&mut Ui)) {
     egui::Frame::new()
-        .fill(palette::BG1)
+        .fill(palette::bg1())
         .inner_margin(12)
-        .corner_radius(8.)
+        .corner_radius(crate::theme::radius::MD)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.spacing_mut().interact_size.y = 18.;
@@ -459,13 +459,13 @@ fn panel(ui: &mut Ui, heading: &str, add: impl FnOnce(&mut Ui)) {
 
 fn row(ui: &mut Ui, label: &str, value: impl ToString, warn: bool) -> egui::Response {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).color(palette::TEXT_MUTED).size(13.0));
+        ui.label(RichText::new(label).color(palette::text_muted()).size(13.0));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(
                 RichText::new(value.to_string())
                     .monospace()
                     .size(13.0)
-                    .color(if warn { role::SOLO } else { palette::TEXT }),
+                    .color(if warn { role::SOLO } else { palette::text() }),
             );
         });
     })
@@ -476,7 +476,7 @@ impl Report {
     fn header(&self, ui: &mut Ui) {
         let (status, color) = match self.heartbeat {
             Heartbeat::Offline => ("Offline", role::DANGER),
-            Heartbeat::Starting => ("Starting", role::ACCENT),
+            Heartbeat::Starting => ("Starting", role::accent()),
             Heartbeat::Stalled => ("No heartbeat", role::DANGER),
             Heartbeat::Live => ("Live", role::ONLINE),
         };
@@ -524,15 +524,15 @@ impl Report {
             us.map_or_else(|| "—".to_owned(), |v| format!("{:.2} ms", v as f64 / 1000.))
         };
         egui::Frame::new()
-            .fill(palette::BG0)
+            .fill(palette::bg0())
             .inner_margin(12)
-            .corner_radius(8.)
+            .corner_radius(crate::theme::radius::MD)
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(theme::heading("Callback time").size(15.0));
                     ui.weak(format!("Last {} buffers", self.callback_us.len()));
                     ui.add_space(8.);
-                    ui.colored_label(role::ACCENT, format!("P99  {}", ms(self.p99_us)))
+                    ui.colored_label(role::accent(), format!("P99  {}", ms(self.p99_us)))
                         .on_hover_text("99% of recent callbacks finished within this time.");
                     ui.label(format!("Max  {}", ms(self.max_us)));
                     if budget > 0. {
@@ -551,7 +551,11 @@ impl Report {
                     * 1.14;
                 let y = |v: f32| rect.bottom() - v * rect.height() / scale;
                 for i in 0..=4 {
-                    painter.hline(rect.x_range(), y(scale * i as f32 / 4.), (1., palette::BG2));
+                    painter.hline(
+                        rect.x_range(),
+                        y(scale * i as f32 / 4.),
+                        (1., palette::bg2()),
+                    );
                 }
                 let n = self.callback_us.len();
                 if n == 0 {
@@ -560,7 +564,7 @@ impl Report {
                         egui::Align2::CENTER_CENTER,
                         "Waiting for audio callbacks",
                         egui::FontId::proportional(13.0),
-                        palette::TEXT_MUTED,
+                        palette::text_muted(),
                     );
                     return;
                 }
@@ -571,7 +575,7 @@ impl Report {
                     let color = if time > budget && budget > 0. {
                         role::DANGER
                     } else {
-                        role::ACCENT
+                        role::accent()
                     };
                     painter.vline(
                         x,

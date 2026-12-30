@@ -190,7 +190,7 @@ impl DawApp {
                      recordings folder and places it on a new track at the playhead.",
                 )
                 .size(12.0)
-                .color(crate::theme::palette::TEXT_MUTED),
+                .color(crate::theme::palette::text_muted()),
             );
             ui.add_space(8.0);
             ui.add_enabled_ui(!running, |ui| {

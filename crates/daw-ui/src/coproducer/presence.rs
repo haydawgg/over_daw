@@ -80,9 +80,9 @@ impl Presence {
             Self::Idle(previous) => (
                 "Idle",
                 previous.unwrap_or("Available for requests"),
-                palette::TEXT_MUTED,
+                palette::text_muted(),
             ),
-            Self::Recent(action) => ("Recent request", action, role::ACCENT),
+            Self::Recent(action) => ("Recent request", action, role::accent()),
             Self::Working(task) => ("Working", task, role::ONLINE),
             Self::Review => (
                 "Preview staged",
@@ -97,7 +97,7 @@ impl Presence {
 impl CoProducerState {
     pub(crate) fn activity_color(&self, now: f64, generation: u64) -> egui::Color32 {
         self.presence(now, generation)
-            .map_or(theme::palette::TEXT_FAINT, |s| s.display().2)
+            .map_or(theme::palette::text_faint(), |s| s.display().2)
     }
 
     fn presence(&self, now: f64, generation: u64) -> Option<Presence> {
@@ -163,7 +163,7 @@ impl DawApp {
             .exact_size(24.)
             .frame(
                 egui::Frame::new()
-                    .fill(theme::palette::BG1)
+                    .fill(theme::palette::bg1())
                     .inner_margin(egui::Margin::symmetric(12, 0)),
             )
             .show(ui, |ui| {
@@ -201,7 +201,7 @@ impl DawApp {
                                 "Propose only"
                             })
                             .size(12.0)
-                            .color(theme::palette::TEXT_MUTED),
+                            .color(theme::palette::text_muted()),
                         );
                     }
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -211,7 +211,7 @@ impl DawApp {
                             egui::RichText::new("Co-Producer")
                                 .size(12.0)
                                 .strong()
-                                .color(theme::palette::TEXT),
+                                .color(theme::palette::text()),
                         );
                         ui.label(egui::RichText::new(label).size(12.0).strong().color(color));
                         if ui.available_width() > 48. {
@@ -220,14 +220,14 @@ impl DawApp {
                                 ui.label(
                                     egui::RichText::new("Last request:")
                                         .size(12.0)
-                                        .color(theme::palette::TEXT_FAINT),
+                                        .color(theme::palette::text_faint()),
                                 );
                             }
                             ui.add(
                                 egui::Label::new(
                                     egui::RichText::new(detail)
                                         .size(12.0)
-                                        .color(theme::palette::TEXT_MUTED),
+                                        .color(theme::palette::text_muted()),
                                 )
                                 .truncate(),
                             )

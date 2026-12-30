@@ -56,6 +56,8 @@ pub(crate) fn canvas_bars(display_bars: u32) -> u32 {
 }
 
 pub(crate) const TRACK_ROW_HEIGHT: f32 = 56.0;
+/// Space around the buttons at the right end of the header column.
+const HEADER_INSET: f32 = 4.0;
 /// Small, medium (default), and large track rows.
 const ROW_HEIGHTS: [f32; 3] = [40.0, TRACK_ROW_HEIGHT, 88.0];
 
@@ -495,19 +497,21 @@ const CLIP_HEADER_RADIUS: egui::CornerRadius = egui::CornerRadius {
     se: 0,
 };
 
-/// Unselected lane background (recessed below `palette::BG1`).
-const LANE_BG: egui::Color32 = theme::grid::LANE;
+/// Unselected lane background (recessed below `palette::bg1()`).
+fn lane_bg() -> egui::Color32 {
+    theme::grid::lane()
+}
 
 /// Clip bodies stay dark so their note previews and labels carry the contrast.
 fn clip_fill(accent: egui::Color32, selected: bool) -> egui::Color32 {
-    lerp_color(LANE_BG, accent, if selected { 0.44 } else { 0.24 })
+    lerp_color(lane_bg(), accent, if selected { 0.44 } else { 0.24 })
 }
 
 fn clip_outline(accent: egui::Color32, selected: bool) -> egui::Color32 {
     if selected {
         lerp_color(accent, theme::palette::HIGHLIGHT, 0.82)
     } else {
-        lerp_color(LANE_BG, accent, 0.68)
+        lerp_color(lane_bg(), accent, 0.68)
     }
 }
 

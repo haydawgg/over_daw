@@ -36,7 +36,7 @@ impl PresetSettings {
     }
 }
 
-#[derive(PartialEq, Eq, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Filter {
     #[default]
     All,
@@ -206,12 +206,17 @@ impl DawApp {
     }
 
     pub(super) fn draw_presets(&mut self, ui: &mut egui::Ui, time: f64) {
-        ui.horizontal_wrapped(|ui| {
-            let filter = &mut self.samples.presets.filter;
-            ui.selectable_value(filter, Filter::All, "All");
-            ui.selectable_value(filter, Filter::Favorites, "★ Favorites");
-            ui.selectable_value(filter, Filter::Recent, "Recent");
-        });
+        theme::segmented(
+            ui,
+            "preset_filter",
+            &mut self.samples.presets.filter,
+            &[
+                (Filter::All, "All"),
+                (Filter::Favorites, "★ Favorites"),
+                (Filter::Recent, "Recent"),
+            ],
+            theme::Size::Small,
+        );
         let locked = self.recording.timing_locked();
         if ui
             .checkbox(
@@ -297,7 +302,7 @@ impl DawApp {
                         if ui
                             .add_enabled(
                                 !locked,
-                                theme::Button::new("▶")
+                                theme::Button::icon(theme::Icon::Play)
                                     .small()
                                     .accessible_label(format!("Preview {}", payload.label())),
                             )
@@ -331,7 +336,13 @@ impl DawApp {
                     self.load_browser_plugin(payload, time);
                 }
                 if ui
-                    .add_enabled(!locked, theme::Button::new("+ Track").small())
+                    .add_enabled(
+                        !locked,
+                        theme::Button::new("Track")
+                            .with_icon(theme::Icon::Plus)
+                            .accessible_label("+ Track")
+                            .small(),
+                    )
                     .clicked()
                 {
                     self.add_browser_plugin_track(payload, time);

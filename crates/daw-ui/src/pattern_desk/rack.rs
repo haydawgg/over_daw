@@ -1,4 +1,5 @@
 use super::*;
+use crate::theme::PickerExt as _;
 use daw_core::steps::{Hit, Pattern, TICKS};
 use egui::{Rect, Sense, pos2, vec2};
 
@@ -158,14 +159,14 @@ impl DawApp {
                         .selected_track_id
                         .and_then(|id| self.project.track(id))
                         .map_or("Rack", |t| t.name.as_str());
-                    ui.label(RichText::new(channel).size(20.0).strong().color(PAPER));
+                    ui.label(RichText::new(channel).size(20.0).strong().color(paper()));
                 } else {
                     heading(ui, "Channel rack");
                 }
                 if ui
                     .add_enabled(
                         !locked && self.selected_clip.is_some(),
-                        egui::Button::new("Play song from here"),
+                        theme::Button::new("Play Song from Here").with_icon(theme::Icon::Play),
                     )
                     .on_hover_text(
                         "Play the whole song from this clip's start; every channel stays audible",
@@ -175,7 +176,7 @@ impl DawApp {
                     listen = true;
                 }
                 self.pattern_actions(ui, time);
-                if chip(ui, "Open playlist →", false, "Place this clip in the playlist").clicked() {
+                if chip(ui, "Open Playlist", false, "Place this clip in the playlist").clicked() {
                     to_playlist = true;
                 }
             });
@@ -201,16 +202,15 @@ impl DawApp {
                 let names = crate::step_editor::lane_names(labels);
                 let name = |index: usize| names[index].as_str();
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new(source).strong().color(PAPER));
+                    ui.label(RichText::new(source).strong().color(paper()));
                     caption(
                         ui,
                         format!("{} STEPS   /   BANK {}", p.length, (b'A' + bank) as char),
                     );
                     if !p.chain.is_empty() {
                         egui::ComboBox::from_id_salt("desk_chain_slot")
-                            .icon(crate::theme::combo_icon)
                             .selected_text("Chain slot")
-                            .show_ui(ui, |ui| {
+                            .show_picker(ui, |ui| {
                                 for (index, code) in p.chain.iter().enumerate() {
                                     ui.selectable_value(
                                         &mut self.desk.chain_slot,
@@ -221,7 +221,7 @@ impl DawApp {
                             });
                     }
                     if ui
-                        .add(crate::theme::Button::new("Full step editor").small())
+                        .add(crate::theme::Button::new("Full Step Editor").small())
                         .clicked()
                     {
                         to_native = true;
@@ -251,9 +251,9 @@ impl DawApp {
                     let can_shift = !locked
                         && p.grid(lane) == daw_core::steps::StepGrid::Sixteenth
                         && (0..p.lane_loop(lane)).any(|step| p.hit(bank, lane, step).is_some());
-                    for (right, button) in [(false, "Shift left"), (true, "Shift right")] {
+                    for (right, button) in [(false, "Shift Left"), (true, "Shift Right")] {
                         if ui
-                            .add_enabled(can_shift, egui::Button::new(button).small())
+                            .add_enabled(can_shift, theme::Button::new(button).small())
                             .on_hover_text(format!(
                                 "Rotate {} one step across the whole variation, wrapping at the ends",
                                 name(usize::from(lane))
@@ -309,7 +309,7 @@ impl DawApp {
                             ui.add_sized(
                                 [lane_w, 15.],
                                 egui::Label::new(
-                                    RichText::new("VOICE / STEP").size(10.5).color(SOFT),
+                                    RichText::new("VOICE / STEP").size(10.5).color(soft()),
                                 )
                                 .truncate(),
                             );
@@ -323,7 +323,7 @@ impl DawApp {
                                             .color(if live == Some(col + offset) {
                                                 BRASS
                                             } else {
-                                                SOFT
+                                                soft()
                                             }),
                                     ),
                                 );
@@ -340,7 +340,7 @@ impl DawApp {
                                             RichText::new(name(lane)).size(12.0).color(if chosen {
                                                 BRASS
                                             } else {
-                                                PAPER
+                                                paper()
                                             }),
                                         )
                                         .truncate()
@@ -373,7 +373,7 @@ impl DawApp {
                                                 grid.label()
                                             ))
                                             .size(12.0)
-                                            .color(SOFT),
+                                            .color(soft()),
                                         )
                                         .truncate(),
                                     );
@@ -392,11 +392,11 @@ impl DawApp {
                                     let fill = match hit {
                                         Some(_) if echo => crate::step_editor::lane_tint(lane)
                                             .gamma_multiply(0.22),
-                                        None if echo => SLATE.gamma_multiply(0.45),
+                                        None if echo => slate().gamma_multiply(0.45),
                                         Some(h) if h.accent => BRASS,
                                         Some(_) => crate::step_editor::lane_tint(lane),
-                                        None if (col / 4).is_multiple_of(2) => SLATE,
-                                        None => STRIPE,
+                                        None if (col / 4).is_multiple_of(2) => slate(),
+                                        None => stripe(),
                                     };
                                     let symbol = match hit {
                                         _ if echo => "",
@@ -418,14 +418,14 @@ impl DawApp {
                                         .add_enabled(
                                             !locked,
                                             egui::Button::new(
-                                                RichText::new(symbol).color(INK).strong(),
+                                                RichText::new(symbol).color(ink()).strong(),
                                             )
                                             .fill(fill)
                                             .stroke(egui::Stroke::new(
                                                 if live == Some(step) { 2. } else { 1. },
-                                                if live == Some(step) { BRASS } else { EDGE },
+                                                if live == Some(step) { BRASS } else { edge() },
                                             ))
-                                            .corner_radius(3)
+                                            .corner_radius(crate::theme::radius::XS)
                                             .min_size(egui::vec2(cell_w, 21.)),
                                         )
                                         .on_hover_text(&label);
@@ -485,12 +485,12 @@ impl DawApp {
                 ui.horizontal_wrapped(|ui| {
                     let can_add = !locked && self.project.tracks.len() < daw_core::MAX_TRACKS;
                     if ui
-                        .add_enabled(can_add, egui::Button::new("Add a drum channel"))
+                        .add_enabled(can_add, egui::Button::new("Add a Drum Channel"))
                         .clicked()
                     {
                         self.run_command(CommandId::DrumTrack, ui.ctx(), time);
                     }
-                    if self.selected_clip.is_some() && ui.button("Edit selected clip").clicked() {
+                    if self.selected_clip.is_some() && ui.button("Edit Selected Clip").clicked() {
                         to_native = true;
                     }
                 });
@@ -532,7 +532,7 @@ impl DawApp {
                 &clip.name,
                 self.project.signature_map().position(clip.start_tick),
             );
-            ui.label(RichText::new(source).strong().color(PAPER));
+            ui.label(RichText::new(source).strong().color(paper()));
             caption(ui, format!("NOTE PHRASE  /  {} NOTES", clip.notes.len()));
             note_strip(ui, clip, 74.);
             ui.weak("This is a MIDI phrase. Edit its notes in the piano roll or place a copy in the playlist.");
@@ -633,16 +633,16 @@ fn velocity_lane(
         egui::Align2::LEFT_TOP,
         "Velocity",
         egui::FontId::proportional(12.0),
-        SOFT,
+        soft(),
     );
-    painter.rect_filled(plot, 4., SLATE);
+    painter.rect_filled(plot, 4., slate());
     let level = |velocity: f32| plot.bottom() - plot.height() * (velocity - 1.) / 126.;
-    painter.hline(plot.x_range(), level(64.), (1., EDGE));
+    painter.hline(plot.x_range(), level(64.), (1., edge()));
     for (col, x) in view.cols.iter().enumerate() {
         let step = view.offset + col as u8;
         let column = Rect::from_x_y_ranges(*x, (plot.top() + 1.)..=(plot.bottom() - 1.));
         if col / 4 % 2 == 1 {
-            painter.rect_filled(column, 2., STRIPE);
+            painter.rect_filled(column, 2., stripe());
         }
         if step >= cycle {
             if let Some(h) = view.pattern.hit(view.bank, view.lane, step % cycle) {
@@ -659,7 +659,7 @@ fn velocity_lane(
             painter.circle_stroke(
                 pos2(column.center().x, column.bottom() - 4.),
                 2.,
-                (1., SOFT.gamma_multiply(0.5)),
+                (1., soft().gamma_multiply(0.5)),
             );
             continue;
         };
@@ -685,7 +685,7 @@ fn velocity_lane(
                 },
                 h.velocity.to_string(),
                 egui::FontId::monospace(10.5),
-                if inside { INK } else { SOFT },
+                if inside { ink() } else { soft() },
             );
         }
     }
@@ -694,14 +694,14 @@ fn velocity_lane(
         painter.hline(
             plot.x_range(),
             level(f32::from(velocity)),
-            (1., SOFT.gamma_multiply(0.6)),
+            (1., soft().gamma_multiply(0.6)),
         );
         painter.text(
             pos2(plot.right() - 4., plot.top() + 2.),
             egui::Align2::RIGHT_TOP,
             format!("vel {velocity}"),
             egui::FontId::monospace(10.5),
-            PAPER,
+            paper(),
         );
     }
     let span = (view.offset + 1, view.offset + view.cols.len() as u8);
@@ -742,14 +742,14 @@ pub(super) fn note_strip(ui: &mut Ui, clip: &daw_core::Clip, height: f32) {
         )
     });
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4., SLATE);
+    painter.rect_filled(rect, 4., slate());
     let inside = rect.shrink(5.);
     for i in 1..16 {
         let x = inside.left() + inside.width() * i as f32 / 16.;
         painter.vline(
             x,
             inside.y_range(),
-            (if i % 4 == 0 { 1.0 } else { 0.5 }, EDGE),
+            (if i % 4 == 0 { 1.0 } else { 0.5 }, edge()),
         );
     }
     let span = if clip.looped {
@@ -766,7 +766,7 @@ pub(super) fn note_strip(ui: &mut Ui, clip: &daw_core::Clip, height: f32) {
         let width = (inside.width() * n.duration_ticks as f32 / span).max(2.);
         painter.line_segment(
             [egui::pos2(x, y), egui::pos2(x + width, y)],
-            (2.5, if n.velocity >= 100 { BRASS } else { MINT }),
+            (2.5, if n.velocity >= 100 { BRASS } else { mint() }),
         );
     }
 }

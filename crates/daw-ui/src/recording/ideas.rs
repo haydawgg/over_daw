@@ -247,7 +247,7 @@ impl DawApp {
                                                     egui::Label::new(
                                                         egui::RichText::new(line)
                                                             .size(12.0)
-                                                            .color(palette::TEXT_MUTED),
+                                                            .color(palette::text_muted()),
                                                     )
                                                     .truncate(),
                                                 );
@@ -340,7 +340,7 @@ impl DawApp {
 fn paint_idea(ui: &mut egui::Ui, idea: &Idea, width: f32, active: bool) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, ROW), egui::Sense::hover());
     let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, palette::CARD);
+    painter.rect_filled(rect, 4.0, palette::card());
     // Any track will do: only time and pitch are drawn.
     let mut notes = tones(idea, Some(0));
     notes.sort_unstable_by_key(|t| (t.at, t.pitch, t.track));
@@ -351,9 +351,9 @@ fn paint_idea(ui: &mut egui::Ui, idea: &Idea, width: f32, active: bool) {
     let inner = rect.shrink2(egui::vec2(6.0, 5.0));
     let rows = f32::from((high - low).max(11)) + 1.0;
     let color = if active {
-        theme::role::ACCENT
+        theme::role::accent()
     } else {
-        palette::TEXT_MUTED
+        palette::text_muted()
     };
     for t in notes {
         let x = |at: u64| inner.left() + inner.width() * at as f32 / end;

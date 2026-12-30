@@ -267,7 +267,7 @@ impl PianoRollView {
             } else {
                 format!("Shape {}", clipboard::count_label(shape.ids.len(), "note"))
             };
-            ui.label(egui::RichText::new(scope).color(role::ACCENT));
+            ui.label(egui::RichText::new(scope).color(role::accent()));
             let a = &mut shape.amounts;
             let mut slider = |ui: &mut egui::Ui,
                               name: &str,
@@ -292,7 +292,7 @@ impl PianoRollView {
                         egui::Label::new(
                             egui::RichText::new(shown(*value))
                                 .size(12.0)
-                                .color(theme::palette::TEXT_MUTED),
+                                .color(theme::palette::text_muted()),
                         ),
                     );
                 });
@@ -371,7 +371,7 @@ impl PianoRollView {
                     .add(
                         Button::new(name)
                             .small()
-                            .toggled(*on, role::ACCENT, OnStyle::Tint)
+                            .toggled(*on, role::accent(), OnStyle::Tint)
                             .tooltip(tip),
                     )
                     .clicked()

@@ -141,6 +141,7 @@ impl DawApp {
             coproducer_read_only: self.coproducer.read_only,
             coproducer_propose_only: self.coproducer.propose_only,
             reduce_motion: self.layout.reduce_motion,
+            appearance: self.layout.appearance,
             devices_under_editor: self.layout.devices_under,
             devices_under_height: self.layout.devices_under_height,
             favorite_plugins: self.samples.favorite_plugins.clone(),
@@ -171,6 +172,7 @@ impl DawApp {
         self.layout.ui_zoom = saved.ui_zoom;
         self.layout.reduce_motion = saved.reduce_motion;
         crate::theme::set_reduced_motion(ctx, saved.reduce_motion);
+        self.set_appearance(ctx, saved.appearance);
         self.layout.show_synth_panel = saved.inspector_open;
         self.layout.show_keyboard_panel = saved.keyboard_open;
         self.layout.inspector_width = saved.inspector_width;
@@ -222,12 +224,12 @@ impl DawApp {
             None => text.to_owned(),
         };
         egui::Frame::new()
-            .fill(theme::palette::BG2)
+            .fill(theme::palette::bg2())
             .stroke(egui::Stroke::new(
                 1.0,
-                theme::role::ACCENT.gamma_multiply(0.35),
+                theme::role::accent().gamma_multiply(0.35),
             ))
-            .corner_radius(6.0)
+            .corner_radius(crate::theme::radius::SM)
             .inner_margin(egui::Margin::symmetric(10, 4))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -235,12 +237,12 @@ impl DawApp {
                         egui::RichText::new("Tip")
                             .size(12.0)
                             .strong()
-                            .color(theme::role::ACCENT),
+                            .color(theme::role::accent()),
                     );
                     ui.label(
                         egui::RichText::new(tip)
                             .size(12.0)
-                            .color(theme::palette::TEXT),
+                            .color(theme::palette::text()),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui

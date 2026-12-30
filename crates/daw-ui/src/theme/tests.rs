@@ -1,3 +1,4 @@
+use super::themes::{Accent, Appearance, Theme};
 use super::*;
 
 /// Colors live in theme.rs only: every other module names a token, so a
@@ -86,20 +87,120 @@ fn text_sizes_stay_on_the_type_scale() {
     assert!(found.is_empty(), "text sizes off the scale: {found:?}");
 }
 
+/// Runs `check` with every theme and accent in turn, then puts the default back
+/// for whichever test uses this thread next.
+fn in_every_appearance(check: impl Fn(&str)) {
+    for theme in Theme::ALL {
+        for accent in std::iter::once(None).chain(Accent::ALL.map(Some)) {
+            let appearance = Appearance { theme, accent };
+            themes::activate(appearance);
+            check(&format!(
+                "{} with {}",
+                theme.name(),
+                appearance.accent().name()
+            ));
+        }
+    }
+    themes::activate(Appearance::default());
+}
+
 #[test]
 fn text_colors_meet_wcag_aa_on_the_surfaces_they_sit_on() {
     use palette::*;
-    for bg in [BG0, CANVAS, BG1, CARD, BG2, BG3] {
-        assert!(
-            contrast(TEXT_FAINT, bg) >= 4.5,
-            "faint on {bg:?}: {}",
-            contrast(TEXT_FAINT, bg)
-        );
+    in_every_appearance(|name| {
+        for bg in [bg0(), canvas(), bg1(), card(), bg2(), bg3()] {
+            let ratio = contrast(text_faint(), bg);
+            assert!(ratio >= 4.5, "{name}: faint on {bg:?}: {ratio}");
+        }
+        for bg in [bg0(), canvas(), bg1(), card(), bg2(), bg3(), bg4()] {
+            let ratio = contrast(text_muted(), bg);
+            assert!(ratio >= 4.5, "{name}: muted on {bg:?}: {ratio}");
+            let ratio = contrast(text(), bg);
+            assert!(ratio >= 7.0, "{name}: text on {bg:?}: {ratio}");
+        }
+    });
+}
+
+#[test]
+fn every_theme_steps_its_surfaces_from_dark_to_light() {
+    use palette::*;
+    in_every_appearance(|name| {
+        let steps = [bg0(), bg1(), card(), bg2(), bg3(), bg4()].map(luminance);
+        assert!(steps.is_sorted_by(|a, b| a < b), "{name}: {steps:?}");
+    });
+}
+
+/// Meters, clips and lit state buttons keep their colors in every theme, so
+/// each theme has to leave them readable.
+#[test]
+fn state_colors_stand_out_in_every_theme() {
+    use palette::*;
+    in_every_appearance(|name| {
+        for lit in [meter::LOW, meter::MID, meter::HIGH, meter::HOLD] {
+            let ratio = contrast(lit, well());
+            assert!(ratio >= 3.0, "{name}: meter {lit:?}: {ratio}");
+        }
+        for icon in [role::RECORD_ICON, role::ONLINE, role::DANGER, role::SOLO] {
+            let ratio = contrast(icon, bg3());
+            assert!(ratio >= 3.0, "{name}: {icon:?} on a button: {ratio}");
+        }
+        for color in [
+            track::SKY,
+            track::ROSE,
+            track::EMERALD,
+            track::VIOLET,
+            track::LIME,
+            track::PERIWINKLE,
+            track::SAGE,
+            track::STEEL,
+        ] {
+            let ratio = contrast(color, card());
+            assert!(ratio >= 3.0, "{name}: track {color:?}: {ratio}");
+        }
+        assert!(contrast(role::PLAYHEAD, canvas()) >= 7.0, "{name}");
+        assert!(contrast(role::WAVEFORM, role::wave_well()) >= 7.0, "{name}");
+    });
+}
+
+#[test]
+fn an_unknown_theme_or_accent_falls_back_without_an_error() {
+    let read = |json: &str| serde_json::from_str::<Appearance>(json).unwrap();
+    assert_eq!(read("{}"), Appearance::default());
+    let newer = read(r#"{"theme":"Aurora","accent":"Neon","later":3}"#);
+    assert_eq!(newer.theme, Theme::Midnight);
+    assert_eq!(newer.accent, Some(Accent::Blue));
+    for theme in Theme::ALL {
+        for accent in Accent::ALL {
+            let saved = Appearance {
+                theme,
+                accent: Some(accent),
+            };
+            let text = serde_json::to_string(&saved).unwrap();
+            assert_eq!(read(&text), saved);
+        }
     }
-    for bg in [BG0, CANVAS, BG1, CARD, BG2, BG3, BG4] {
-        assert!(contrast(TEXT_MUTED, bg) >= 4.5, "muted on {bg:?}");
-        assert!(contrast(TEXT, bg) >= 7.0, "text on {bg:?}");
-    }
+}
+
+#[test]
+fn changing_the_theme_restyles_widgets_and_leaves_reduce_motion_alone() {
+    let ctx = egui::Context::default();
+    install(&ctx);
+    set_reduced_motion(&ctx, true);
+    set_appearance(
+        &ctx,
+        Appearance {
+            theme: Theme::Ember,
+            accent: None,
+        },
+    );
+    let style = ctx.style_of(egui::Theme::Dark);
+    assert_eq!(style.visuals.panel_fill, Theme::Ember.colors().surfaces.bg1);
+    assert_eq!(
+        style.visuals.hyperlink_color,
+        Accent::Apricot.colors().accent
+    );
+    assert_eq!(style.animation_time, 0.0);
+    set_appearance(&ctx, Appearance::default());
 }
 
 #[test]
@@ -143,35 +244,34 @@ fn contrast(a: Color32, b: Color32) -> f32 {
 #[test]
 fn text_tokens_meet_contrast_targets() {
     use palette::*;
-    assert!(contrast(TEXT, BG1) >= 12.0);
-    assert!(
-        contrast(TEXT_MUTED, BG1) >= 7.0,
-        "{}",
-        contrast(TEXT_MUTED, BG1)
-    );
-    assert!(
-        contrast(TEXT_FAINT, BG1) >= 4.5,
-        "{}",
-        contrast(TEXT_FAINT, BG1)
-    );
-    assert!(contrast(TEXT, BG3) >= 9.0);
-    assert!(
-        contrast(role::ON_PRIMARY, role::ACCENT) >= 4.5,
-        "{}",
-        contrast(role::ON_PRIMARY, role::ACCENT)
-    );
-    assert!(
-        contrast(role::ON_PRIMARY_CONTAINER, role::PRIMARY_CONTAINER) >= 7.0,
-        "{}",
-        contrast(role::ON_PRIMARY_CONTAINER, role::PRIMARY_CONTAINER)
-    );
-    assert!(
-        contrast(role::ON_DANGER_CONTAINER, role::DANGER_CONTAINER) >= 7.0,
-        "{}",
-        contrast(role::ON_DANGER_CONTAINER, role::DANGER_CONTAINER)
-    );
-    assert!(contrast(role::READOUT, BG0) >= 9.0);
-    assert!(contrast(role::PLAYHEAD, CANVAS) >= 7.0);
+    let check = |name: &str, what: &str, ink, fill, least: f32| {
+        let ratio = contrast(ink, fill);
+        assert!(ratio >= least, "{name}: {what}: {ratio}");
+    };
+    in_every_appearance(|name| {
+        check(name, "text", text(), bg1(), 12.0);
+        check(name, "muted text", text_muted(), bg1(), 7.0);
+        check(name, "faint text", text_faint(), bg1(), 4.5);
+        check(name, "button text", text(), bg3(), 9.0);
+        check(name, "accent text", role::accent(), bg1(), 7.0);
+        check(
+            name,
+            "primary button",
+            role::on_primary(),
+            role::accent(),
+            4.5,
+        );
+        check(
+            name,
+            "selected segment",
+            role::on_primary_container(),
+            role::primary_container(),
+            5.0,
+        );
+        check(name, "readout", role::readout(), bg0(), 9.0);
+    });
+    let danger = contrast(role::ON_DANGER_CONTAINER, role::DANGER_CONTAINER);
+    assert!(danger >= 7.0, "{danger}");
     for color in [
         role::RECORD,
         role::MUTE,
@@ -212,32 +312,56 @@ fn active_loop_uses_dark_text_when_rendered() {
 }
 
 #[test]
-fn disabled_primary_button_uses_readable_m3_disabled_tokens() {
-    // The disabled Export pill in Export WAV: a quiet BG3 wash with muted-but-
-    // readable ink, never the filled primary's dark ink blended toward the panel.
-    let look = Button::primary("Export").look(false, 0.0, 0.0);
-    assert_eq!(look.fill, palette::BG3);
-    assert_eq!(look.text, palette::TEXT_FAINT);
-    let ratio = contrast(look.text, look.fill);
-    assert!(ratio >= 3.5, "disabled Export contrast: {ratio}");
-    // Secondary, Ghost, and Danger follow the same disabled tokens.
-    for button in [
-        Button::new("Cancel"),
-        Button::new("Undo").kind(Kind::Ghost),
-        Button::danger("Delete"),
-    ] {
-        let look = button.look(false, 0.0, 0.0);
-        assert_eq!(look.text, palette::TEXT_FAINT);
-        assert!(
-            contrast(look.text, look.fill) >= 3.5,
-            "{}: {}",
-            button.text,
-            contrast(look.text, look.fill)
-        );
-    }
-    // Enabled primary keeps its AA ink on the accent fill.
-    let enabled = Button::primary("Export").look(true, 0.0, 0.0);
-    assert!(contrast(enabled.text, enabled.fill) >= 4.5);
+fn a_button_that_cannot_be_pressed_sinks_but_stays_readable() {
+    in_every_appearance(|name| {
+        for button in [
+            Button::primary("Export"),
+            Button::new("Cancel"),
+            Button::new("Undo").kind(Kind::Ghost),
+            Button::danger("Delete"),
+            Button::new("1/16").kind(Kind::Field),
+            Button::new("Follow").toggled(false, role::accent(), OnStyle::Tint),
+        ] {
+            let look = button.look(false, 0.0, 0.0);
+            assert_eq!(look.text, palette::text_faint());
+            // An outline shows the panel behind it.
+            let behind = if look.fill == Color32::TRANSPARENT {
+                palette::bg1()
+            } else {
+                look.fill
+            };
+            let ratio = contrast(look.text, behind);
+            assert!(ratio >= 4.5, "{name}: {}: {ratio}", button.text);
+        }
+        // A switch that is on still shows it.
+        let on = |on| {
+            Button::new("Monitor")
+                .toggled(on, role::MONITOR, OnStyle::Tint)
+                .look(false, 0.0, 0.0)
+        };
+        assert_ne!(on(true).fill, on(false).fill);
+        let ratio = contrast(on(true).text, on(true).fill);
+        assert!(ratio >= 4.5, "{name}: disabled Monitor: {ratio}");
+    });
+}
+
+#[test]
+fn a_button_shows_what_it_is_before_it_is_touched() {
+    let rest = |button: Button| button.look(true, 0.0, 0.0);
+    let action = rest(Button::new("Apply"));
+    let picker = rest(Button::new("1/16").kind(Kind::Field));
+    let off = rest(Button::new("Follow").toggled(false, role::accent(), OnStyle::Tint));
+    let on = rest(Button::new("Follow").toggled(true, role::accent(), OnStyle::Tint));
+    let play = rest(
+        Button::icon(Icon::Play)
+            .toggled(false, role::PLAY, OnStyle::Solid)
+            .acts(),
+    );
+    assert_eq!(action.fill, palette::bg3());
+    assert_eq!(picker.fill, palette::bg0());
+    assert_eq!(off.fill, Color32::TRANSPARENT);
+    assert_eq!(on.fill, role::primary_container());
+    assert_eq!(play.fill, action.fill, "Play acts, so it stays filled");
 }
 
 #[test]
@@ -256,44 +380,76 @@ fn disabled_widgets_render_their_tokens_at_full_opacity() {
             let egui::epaint::Primitive::Mesh(mesh) = &primitive.primitive else {
                 return false;
             };
-            mesh.vertices.iter().any(|v| v.color == palette::BG3)
+            mesh.vertices.iter().any(|v| v.color == disabled_fill())
         }),
-        "the disabled Primary must paint its exact BG3 token"
+        "the disabled Primary must paint its exact fill"
     );
 }
 
 #[test]
 fn button_text_keeps_contrast_across_hover_and_press() {
-    let check = |button: Button| {
-        for hover in [0.0, 0.25, 0.5, 0.75, 1.0] {
-            for press in [0.0, 1.0] {
-                let look = button.look(true, hover, press);
-                let ratio = contrast(look.text, look.fill);
-                assert!(
-                    ratio >= 4.5,
-                    "{} at hover={hover}, press={press}: {ratio}",
-                    button.text
-                );
+    in_every_appearance(|name| {
+        let check = |button: Button| {
+            for hover in [0.0, 0.25, 0.5, 0.75, 1.0] {
+                for press in [0.0, 1.0] {
+                    let look = button.look(true, hover, press);
+                    let ratio = contrast(look.text, look.fill);
+                    assert!(
+                        ratio >= 4.5,
+                        "{name}: {} at hover={hover}, press={press}: {ratio}",
+                        button.text
+                    );
+                }
             }
+        };
+        check(Button::new("Cancel"));
+        check(Button::new("1/16").kind(Kind::Field));
+        check(Button::primary("Primary"));
+        check(Button::danger("Delete"));
+        check(Button::new("Inspector").toggled(true, role::accent(), OnStyle::Tint));
+        check(Button::new("Loop").toggled(true, role::LOOP, OnStyle::Tint));
+        check(Button::new("Click").toggled(true, role::METRONOME, OnStyle::Tint));
+        check(Button::new("Monitor").toggled(true, role::MONITOR, OnStyle::Tint));
+        check(Button::new("Bypass").toggled(true, role::SOLO, OnStyle::Tint));
+        for color in [
+            role::RECORD,
+            role::MUTE,
+            role::SOLO,
+            role::LOOP,
+            role::MONITOR,
+            role::METRONOME,
+            role::PLAY,
+        ] {
+            check(Button::new(format!("{color:?}")).toggled(true, color, OnStyle::Solid));
         }
-    };
-    check(Button::primary("Primary"));
-    check(Button::danger("Delete"));
-    check(Button::new("Inspector").toggled(true, role::ACCENT, OnStyle::Tint));
-    check(Button::new("Loop").toggled(true, role::LOOP, OnStyle::Tint));
-    check(Button::new("Click").toggled(true, role::METRONOME, OnStyle::Tint));
-    check(Button::new("Monitor").toggled(true, role::MONITOR, OnStyle::Tint));
-    for color in [
-        role::RECORD,
-        role::MUTE,
-        role::SOLO,
-        role::LOOP,
-        role::MONITOR,
-        role::METRONOME,
-        role::PLAY,
-    ] {
-        check(Button::new(format!("{color:?}")).toggled(true, color, OnStyle::Solid));
-    }
+    });
+}
+
+/// Short boxes used to keep egui's button padding, which pushed values off
+/// center and made 20 pt boxes 24 pt tall.
+#[test]
+fn a_value_box_is_exactly_the_size_it_was_given() {
+    let ctx = egui::Context::default();
+    install(&ctx);
+    let mut value = 120.0;
+    let mut rect = Rect::NOTHING;
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        rect = value_box_sized(ui, vec2(38.0, 20.0), egui::DragValue::new(&mut value)).rect;
+    });
+    output.textures_delta.clear();
+    assert_eq!(rect.size(), vec2(38.0, 20.0));
+    let text = output
+        .shapes
+        .iter()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) => Some(t.visual_bounding_rect()),
+            _ => None,
+        })
+        .expect("the value is drawn");
+    assert!(
+        (text.center().x - rect.center().x).abs() <= 1.0,
+        "{text:?} in {rect:?}"
+    );
 }
 
 /// A two-option segmented control driven one 60 Hz frame at a time.
@@ -361,7 +517,7 @@ impl Segments {
         };
         for clipped in &output.shapes {
             match &clipped.shape {
-                egui::Shape::Rect(r) if r.fill == role::PRIMARY_CONTAINER => {
+                egui::Shape::Rect(r) if r.fill == role::primary_container() => {
                     frame.indicator = r.rect;
                 }
                 egui::Shape::Text(t) => {
@@ -373,7 +529,7 @@ impl Segments {
                     frame.text_width[label] = t.galley.size().x;
                     let shown =
                         Rect::from_min_size(t.pos, t.galley.size()).intersect(clipped.clip_rect);
-                    if t.fallback_color == role::ON_PRIMARY_CONTAINER {
+                    if t.fallback_color == role::on_primary_container() {
                         frame.lit[label] = Some(shown.x_range());
                     } else {
                         frame.unlit[label] = true;

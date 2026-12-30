@@ -428,12 +428,12 @@ impl TimelineView {
             let lp = ui.painter_at(lane_rect);
             // Lanes sit below the panel surface so clips, not chrome, stand out.
             let lane_bg = if is_track_selected {
-                theme::grid::LANE_SELECTED
+                theme::grid::lane_selected()
             } else if track_idx % 2 == 1 {
                 // Subtle zebra striping on odd lanes.
-                theme::grid::LANE_ALT
+                theme::grid::lane_alt()
             } else {
-                LANE_BG
+                lane_bg()
             };
             lp.rect_filled(lane_rect, 0.0, lane_bg);
             // Zebra bar shading (theme tokens).
@@ -448,9 +448,9 @@ impl TimelineView {
                         ),
                         0.0,
                         if bar_idx.is_multiple_of(2) {
-                            theme::palette::CANVAS.gamma_multiply(0.55)
+                            theme::palette::canvas().gamma_multiply(0.55)
                         } else {
-                            theme::palette::CANVAS_ALT.gamma_multiply(0.55)
+                            theme::palette::canvas_alt().gamma_multiply(0.55)
                         },
                     );
                 }
@@ -462,9 +462,9 @@ impl TimelineView {
                     egui::Stroke::new(
                         1.0,
                         if is_bar {
-                            theme::grid::MAJOR_LINE
+                            theme::grid::major_line()
                         } else {
-                            theme::grid::MINOR_LINE
+                            theme::grid::minor_line()
                         },
                     ),
                 );
@@ -474,7 +474,7 @@ impl TimelineView {
                     egui::pos2(lane_rect.left(), lane_rect.bottom()),
                     egui::pos2(lane_rect.right(), lane_rect.bottom()),
                 ],
-                egui::Stroke::new(1.0, theme::palette::LANE_DIVIDER),
+                egui::Stroke::new(1.0, theme::palette::lane_divider()),
             );
 
             let track_accent = crate::track_accent_color(&project.tracks[track_idx]);
@@ -559,7 +559,7 @@ impl TimelineView {
                 }
                 let clip_accent = crate::clip_accent_color(&project.tracks[track_idx], clip.color);
                 let fill = if track_muted || clip.muted {
-                    theme::palette::MUTED_FILL
+                    theme::palette::muted_fill()
                 } else {
                     clip_fill(clip_accent, selected)
                 };
@@ -599,7 +599,7 @@ impl TimelineView {
                             1.0
                         },
                         if focused {
-                            theme::role::FOCUS
+                            theme::role::focus()
                         } else {
                             clip_outline(clip_accent, selected)
                         },
@@ -699,7 +699,7 @@ impl TimelineView {
                 let fill = if missing {
                     theme::role::MISSING
                 } else if track_muted || ac.muted {
-                    theme::palette::MUTED_FILL
+                    theme::palette::muted_fill()
                 } else {
                     clip_fill(clip_accent, selected)
                 };
@@ -737,7 +737,7 @@ impl TimelineView {
                             1.0
                         },
                         if focused {
-                            theme::role::FOCUS
+                            theme::role::focus()
                         } else if missing {
                             theme::role::MISSING_EDGE
                         } else {
@@ -1029,9 +1029,9 @@ impl TimelineView {
                                 sub_rect,
                                 2.0,
                                 if take_idx % 2 == 0 {
-                                    theme::grid::LANE_SELECTED
+                                    theme::grid::lane_selected()
                                 } else {
-                                    theme::grid::TAKE_ALT
+                                    theme::grid::take_alt()
                                 },
                             );
                             // Mini previews per clip on this take row.
@@ -1221,13 +1221,13 @@ impl TimelineView {
                 ui.allocate_exact_size(egui::vec2(canvas_width, lane_height), egui::Sense::hover());
             lanes_bottom = header_rect.bottom();
             let lp = ui.painter_at(header_rect);
-            lp.rect_filled(header_rect, 0.0, theme::palette::WELL_RAISED);
+            lp.rect_filled(header_rect, 0.0, theme::palette::well_raised());
             lp.text(
                 header_rect.left_center() + egui::vec2(8.0, 0.0),
                 egui::Align2::LEFT_CENTER,
                 "MASTER BUS · fader & insert automation",
                 egui::FontId::proportional(12.0),
-                theme::palette::TEXT_MUTED,
+                theme::palette::text_muted(),
             );
             let master_lanes = self.master_auto_lanes.clone();
             for param in master_lanes {
@@ -1313,7 +1313,7 @@ fn paint_strip_preview(
 ) {
     // Leave the clip's name strip readable.
     let body = egui::Rect::from_x_y_ranges(cr.x_range(), (cr.top() + header_h)..=cr.bottom());
-    let edge = egui::Stroke::new(1.5, theme::role::ACCENT);
+    let edge = egui::Stroke::new(1.5, theme::role::accent());
     for range in removed {
         let left = lane_rect.left() + range.start as f32 * px_per_tick;
         let right = lane_rect.left() + range.end as f32 * px_per_tick;
