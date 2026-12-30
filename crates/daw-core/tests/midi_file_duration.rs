@@ -130,3 +130,36 @@ fn file_import_preserves_a_cross_meter_phrase_and_its_trailing_breath() {
     assert_eq!(second.parts[0].1.length_ticks, 2400);
     assert_eq!(second.parts[1].1.length_ticks, 3360);
 }
+
+/// One 4/4 bar of short eighth-note hats at 240 PPQ. `end_delta` is the gap
+/// between the last note-off and EndOfTrack in source ticks.
+fn eighth_hats(end_delta: u8) -> Vec<u8> {
+    let mut track = Vec::new();
+    for beat in 0..8 {
+        track.extend([if beat == 0 { 0 } else { 60 }, 0x99, 42, 100]);
+        track.extend([60, 0x89, 42, 0]);
+    }
+    track.extend([end_delta, 0xFF, 0x2F, 0]);
+    let mut file = b"MThd\0\0\0\x06\0\0\0\x01\0\xF0MTrk".to_vec();
+    file.extend((track.len() as u32).to_be_bytes());
+    file.extend(track);
+    file
+}
+
+#[test]
+fn file_import_fills_the_bar_when_the_track_ends_at_its_last_note() {
+    // Many tools end the track at the last note-off, or one tick later. The
+    // last hat stops a sixteenth early, but the loop is still one bar long:
+    // copies must start on the next downbeat. A real rest keeps its length.
+    for (end_delta, expected) in [(0, BAR), (1, BAR), (30, 3600 + 30 * 4), (60, BAR)] {
+        let mut song = blank();
+        let imported = import_midi_bytes(&eighth_hats(end_delta)).unwrap();
+        let ids = song.import_midi(imported);
+        let hats = &song.track(ids[0]).unwrap().clips[0];
+        assert_eq!(hats.notes.last().unwrap().end_tick(), 3600);
+        assert_eq!(
+            hats.length_ticks, expected,
+            "EndOfTrack {end_delta} source ticks after the last note"
+        );
+    }
+}

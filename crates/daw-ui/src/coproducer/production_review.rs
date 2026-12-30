@@ -84,6 +84,9 @@ impl DawApp {
                 ui.weak("Last rendered snapshot · listen in context before changing a layer.");
                 let review = &report["musical_review"];
                 ui.push_id("job-mix", |ui| bounce::draw_report(ui, &report));
+                if review["production"]["sustained_overlaps_checked"] == false {
+                    ui.weak("Too long to check for overlapping sounds at once. Loop a section and choose Check loop.");
+                }
                 for (i, cue) in review["production"]["findings"]
                     .as_array()
                     .into_iter()
@@ -280,5 +283,75 @@ mod tests {
         );
         app.production_tool("undo", json!({})).unwrap();
         assert_eq!(original, app.project);
+    }
+
+    /// Checks a one-bar section, plays two seconds of the song, then stages a
+    /// cut from the finished check the way **Preview this cut** does.
+    #[test]
+    fn playback_keeps_a_check_of_automated_plugins_current() {
+        let mut app = DawApp::new();
+        app.coproducer.read_only = false;
+        app.project = Project::demo_4bar();
+        let track = app.project.track_mut(app.project.tracks[0].id).unwrap();
+        track.clap_effects.push(daw_core::ClapPluginConfig {
+            bundle_path: daw_core::BUILTIN_CLAP_BUNDLE.to_owned(),
+            plugin_id: daw_core::BUILTIN_DELAY_ID.to_owned(),
+            ..Default::default()
+        });
+        let mut lane = daw_core::AutomationLane {
+            enabled: true,
+            points: vec![],
+        };
+        lane.insert_point(0, 0.1);
+        lane.insert_point(3840, 0.9);
+        track.param_automation.push(daw_core::ParamLane {
+            plugin_uid: 0,
+            slot: 1,
+            param_id: 1,
+            name: "Feedback".into(),
+            min: 0.,
+            max: 0.95,
+            stepped: false,
+            lane,
+        });
+        app.project.normalize_plugin_refs();
+        let mut engine = crate::edit::tests::attach_engine(&mut app);
+        app.sync_clap_plugins_at_rate(48_000, None, false);
+        app.sync_sequence_to_engine();
+        let mut audio = vec![0f32; 1024];
+        engine.render_interleaved_f32(&mut audio, 2);
+        app.drain_clap_garbage();
+
+        let args = json!({"action":"start","start_tick":0,"end_tick":1920,"tail_secs":0,"analyze_tracks":false});
+        let id = app.production_tool("analysis_job", args).unwrap()["job_id"].clone();
+        let result = |app: &mut DawApp| {
+            app.production_tool("analysis_job", json!({"action":"result","job_id":id}))
+                .unwrap()["status"]
+                .clone()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        while result(&mut app) == "pending" {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(result(&mut app), "complete");
+
+        let slot_state = |app: &DawApp| app.project.tracks[0].clap_effects[0].state_blob.clone();
+        let before = slot_state(&app);
+        app.send_command(daw_core::Command::SetPlaying(true));
+        for _ in 0..200 {
+            engine.render_interleaved_f32(&mut audio, 2);
+            app.drain_clap_garbage();
+        }
+        app.send_command(daw_core::Command::SetPlaying(false));
+        engine.render_interleaved_f32(&mut audio, 2);
+        assert_eq!(result(&mut app), "complete", "only playback happened");
+        assert_ne!(before, slot_state(&app), "the lane moved the saved value");
+
+        // The lane itself, and values it doesn't drive, still count.
+        let played = app.project.clone();
+        app.project.tracks[0].param_automation[0].lane.points[1].value = 0.2;
+        assert_eq!(result(&mut app), "stale", "the automation was edited");
+        app.project = played;
     }
 }
