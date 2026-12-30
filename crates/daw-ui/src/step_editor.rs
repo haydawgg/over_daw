@@ -2,7 +2,6 @@
 //! MIDI take it produces are committed together through the normal frame undo.
 use super::*;
 use crate::app_state::Panes;
-use crate::theme::PickerExt as _;
 use crate::theme::{palette, role};
 #[cfg(test)]
 use daw_core::steps::MAX_NUDGE;
@@ -385,63 +384,40 @@ impl DawApp {
         let meter = self.project.signature_map();
         let bars = meter.bars_at(start_tick.saturating_add(duration)) - meter.bars_at(start_tick);
         let exact = clip.length_ticks.is_multiple_of(duration);
-        ui.horizontal_wrapped(|ui| {
-            let span = if (bars - 1.).abs() < 0.0001 {
-                "1 bar".to_owned()
-            } else {
-                format!("{bars:.2} bars")
-            };
-            let scope = if !exact {
-                format!("{repeats} full cycles + partial")
-            } else if repeats == 1 {
-                "plays once".to_owned()
-            } else {
-                format!("repeats {repeats} times")
-            };
-            let playing = if play.is_some() {
-                format!(" · cycle {}", 1 + (tick - start_tick) / duration)
-            } else {
-                String::new()
-            };
-            ui.label(format!(
-                "{} {} · {span} · {scope}{playing}",
-                if p.chain.is_empty() {
-                    "Pattern"
-                } else {
-                    "Chain · editing"
-                },
-                BANKS[view.bank as usize].1
-            ));
-            if clip.looped
-                && p.chain.is_empty()
-                && exact
-                && (2..=MAX_CHAIN as u64).contains(&repeats)
-                && meter.bar_tick(meter.bar_index(start_tick)) == start_tick
-                && (1..=repeats)
-                    .all(|i| meter.shift_bars(start_tick, i as i64) == start_tick + i * duration)
-                && ui
-                    .add_enabled(
-                        free_bank(p).is_some(),
-                        egui::Button::new("Make last bar unique"),
-                    )
-                    .on_disabled_hover_text(
-                        "All banks are in use. Duplicate the clip before editing a variation.",
-                    )
-                    .clicked()
-                && let Some(bank) = split_last(p, repeats as usize)
-            {
-                view.bank = bank;
-            }
-            if ui.available_size_before_wrap().x > 95. {
-                ui.menu_button("Grid keys", |ui| {
-                    ui.label(GRID_KEYS);
-                });
-            }
-        });
+        let span = if (bars - 1.).abs() < 0.0001 {
+            "1 bar".to_owned()
+        } else {
+            format!("{} bars", (bars * 100.).round() / 100.)
+        };
+        let scope = if !exact {
+            format!("{repeats} full cycles + partial")
+        } else if repeats == 1 {
+            "plays once".to_owned()
+        } else {
+            format!("repeats {repeats} times")
+        };
+        let playing = if play.is_some() {
+            format!(" · cycle {}", 1 + (tick - start_tick) / duration)
+        } else {
+            String::new()
+        };
+        let summary = format!(
+            "{}{span} · {scope}{playing}",
+            if p.chain.is_empty() { "" } else { "Chain · " }
+        );
+        // A pattern looped over whole bars can end on a variation of its own.
+        let unique = (clip.looped
+            && p.chain.is_empty()
+            && exact
+            && (2..=MAX_CHAIN as u64).contains(&repeats)
+            && meter.bar_tick(meter.bar_index(start_tick)) == start_tick
+            && (1..=repeats)
+                .all(|i| meter.shift_bars(start_tick, i as i64) == start_tick + i * duration))
+        .then_some(repeats as usize);
         let ms_per_tick =
             60_000. / (self.project.tempo_map().bpm_at_tick(start_tick) * f64::from(daw_core::PPQ));
         let (convert, loop_clicked, toggle_layout) =
-            view.toolbar(ui, p, play, loop_active, expanded);
+            view.toolbar(ui, p, play, loop_active, expanded, &summary, unique);
         view.keyboard(ui, p);
         view.inspector(ui, p, &labels, names.is_some(), ms_per_tick, edits);
         // The velocity lane stays in view under the grid; the grid scrolls.
@@ -530,6 +506,7 @@ impl StepEditor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn toolbar(
         &mut self,
         ui: &mut egui::Ui,
@@ -537,26 +514,70 @@ impl StepEditor {
         play: Option<usize>,
         loop_active: bool,
         expanded: bool,
+        summary: &str,
+        unique: Option<usize>,
     ) -> (bool, bool, bool) {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 6.;
             ui.label(theme::heading("Steps"));
-            let toggle_layout = ui.button(if expanded { "Show arrangement" } else { "Expand" }).clicked();
+            let toggle_layout = ui
+                .button(if expanded { "Show arrangement" } else { "Expand" })
+                .clicked();
             self.pages(ui, p);
             ui.separator();
             self.banks(ui, p, play);
-            if ui.button("Reroll")
-                .on_hover_text("Generate a new repeatable take for steps below 100% chance")
-                .clicked() {
-                p.seed = p.seed.wrapping_add(1);
-            }
-            let loop_clicked = ui.selectable_label(loop_active, "Loop")
-                .on_hover_text("Loop the transport over this pattern").clicked();
-            let convert = ui.button("To MIDI")
-                .on_hover_text("Keep the rendered notes and open the piano roll. Undo restores all variations.")
+            let loop_clicked = ui
+                .selectable_label(loop_active, "Loop")
+                .on_hover_text("Loop the transport over this pattern")
                 .clicked();
+            let mut convert = false;
+            theme::menu_button(ui, theme::Button::new("More"), |ui| {
+                ui.set_min_width(180.);
+                self.copy_menu(ui, p);
+                self.ghost_menu(ui);
+                if ui
+                    .button("Reroll")
+                    .on_hover_text(
+                        "Generate a new repeatable take for steps below 100% chance",
+                    )
+                    .clicked()
+                {
+                    p.seed = p.seed.wrapping_add(1);
+                }
+                ui.separator();
+                convert = ui
+                    .button("To MIDI")
+                    .on_hover_text("Keep the rendered notes and open the piano roll. Undo restores all variations.")
+                    .clicked();
+                if convert {
+                    ui.close();
+                }
+                ui.menu_button("Grid keys", |ui| {
+                    ui.label(GRID_KEYS);
+                });
+            });
+            // While one is on, the way to change it stays in sight.
+            if self.ghost.is_some_and(|ghost| ghost != self.bank) {
+                self.ghost_menu(ui);
+            }
+            if let Some(repeats) = unique
+                && ui
+                    .add_enabled(
+                        free_bank(p).is_some(),
+                        egui::Button::new("Make last bar unique"),
+                    )
+                    .on_disabled_hover_text(
+                        "All banks are in use. Duplicate the clip before editing a variation.",
+                    )
+                    .clicked()
+                && let Some(bank) = split_last(p, repeats)
+            {
+                self.bank = bank;
+            }
+            ui.weak(summary);
             (convert, loop_clicked, toggle_layout)
-        }).inner
+        })
+        .inner
     }
 
     fn pages(&mut self, ui: &mut egui::Ui, p: &mut Pattern) {
@@ -592,6 +613,20 @@ impl StepEditor {
         {
             p.solo = self.bank;
         }
+        ui.menu_button("Chain", |ui| self.chain_menu(ui, p));
+        for (i, &v) in p.chain.iter().enumerate() {
+            let playing = play.is_some_and(|n| n / p.length as usize == i);
+            if ui
+                .selectable_label(playing, BANKS[v as usize].1)
+                .on_hover_text("Edit this variation")
+                .clicked()
+            {
+                self.bank = v;
+            }
+        }
+    }
+
+    fn copy_menu(&mut self, ui: &mut egui::Ui, p: &mut Pattern) {
         ui.menu_button("Copy to", |ui| {
             for (v, name) in BANKS {
                 if ui
@@ -603,6 +638,9 @@ impl StepEditor {
                 }
             }
         });
+    }
+
+    fn ghost_menu(&mut self, ui: &mut egui::Ui) {
         let ghost = self.ghost.filter(|&g| g != self.bank);
         let title = ghost.map_or("Ghost".to_owned(), |g| {
             format!("Ghost {}", BANKS[g as usize].1)
@@ -622,17 +660,6 @@ impl StepEditor {
                 }
             }
         });
-        ui.menu_button("Chain", |ui| self.chain_menu(ui, p));
-        for (i, &v) in p.chain.iter().enumerate() {
-            let playing = play.is_some_and(|n| n / p.length as usize == i);
-            if ui
-                .selectable_label(playing, BANKS[v as usize].1)
-                .on_hover_text("Edit this variation")
-                .clicked()
-            {
-                self.bank = v;
-            }
-        }
     }
 
     fn chain_menu(&self, ui: &mut egui::Ui, p: &mut Pattern) {
@@ -840,6 +867,21 @@ impl StepEditor {
         }
     }
 
+    /// The lane menu's label: its step size, and whatever else isn't standard.
+    fn lane_summary(&self, p: &Pattern) -> String {
+        let grid = p.grid(self.lane);
+        let steps = p.lane_loop(self.lane);
+        let swing = p.swing[usize::from(self.lane)];
+        let mut text = format!("Lane: {}", grid.label());
+        if steps < p.lane_steps(self.lane) {
+            text += &format!(" · {steps} steps");
+        }
+        if swing > 0 && grid.swings() {
+            text += &format!(" · swing {swing}%");
+        }
+        text
+    }
+
     fn inspector(
         &mut self,
         ui: &mut egui::Ui,
@@ -894,19 +936,25 @@ impl StepEditor {
                 });
                 p.set(self.bank, self.lane, self.step, Some(h));
             }
-            let mut grid = p.grid(self.lane);
+            let mut lane_length = None;
             let mut regridded = false;
-            ui.weak("Grid");
-            egui::ComboBox::from_id_salt(("lane grid", self.clip, self.lane))
-                .width(64.)
-                .selected_text(grid.label())
-                .show_picker(ui, |ui| {
-                    for g in StepGrid::ALL {
-                        ui.selectable_value(&mut grid, g, g.label());
-                    }
-                })
-                .response
-                .on_hover_text("Step size for this lane: 1/16, 1/16 triplet, 1/32 or 1/8 triplet. Hits move to the nearest new step.");
+            let menu = ui.add(
+                theme::Button::new(self.lane_summary(p))
+                    .menu()
+                    .tooltip("Step size, length and swing of this lane"),
+            );
+            egui::Popup::menu(&menu)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+            let mut grid = p.grid(self.lane);
+            ui.label("Step size").on_hover_text("Hits move to the nearest new step");
+            theme::segmented(
+                ui,
+                "lane_grid",
+                &mut grid,
+                &StepGrid::ALL.map(|g| (g, g.label())),
+                theme::Size::Small,
+            );
             if grid != p.grid(self.lane) {
                 let lane = self.lane;
                 let step = self.step;
@@ -919,7 +967,8 @@ impl StepEditor {
             }
             let all = p.lane_steps(self.lane);
             let mut steps = p.lane_loop(self.lane);
-            ui.weak("Lane length");
+            ui.horizontal(|ui| {
+            ui.label("Lane length");
             let r = ui
                 .add(
                     crate::theme::boxed(egui::DragValue::new(&mut steps)
@@ -938,12 +987,25 @@ impl StepEditor {
                 .on_hover_text(
                     "Steps before this lane starts over. Set 3, 5 or 7 against a full kick lane for a polyrhythm.",
                 );
-            let lane_length = r;
+            lane_length = Some(r);
+            });
             if steps != p.lane_loop(self.lane) {
                 p.set_lane_loop(self.lane, steps);
                 self.step = self.step.min(p.lane_loop(self.lane) - 1);
                 self.page = self.step / per_page(p, self.lane);
             }
+            ui.add_enabled_ui(grid.swings(), |ui| {
+                ui.horizontal(|ui| {
+                control(
+                    ui,
+                    "Lane swing",
+                    &mut p.swing[self.lane as usize],
+                    0..=75,
+                    "%",
+                );
+                });
+            });
+                });
             if samples {
                 ui.weak("Sample");
                 for (label, next, verb) in [("Prev", false, "previous"), ("Next", true, "next")] {
@@ -958,16 +1020,7 @@ impl StepEditor {
                     }
                 }
             }
-            ui.add_enabled_ui(grid.swings(), |ui| {
-                control(
-                    ui,
-                    "Lane swing",
-                    &mut p.swing[self.lane as usize],
-                    0..=75,
-                    "%",
-                );
-            });
-            for r in ruler.into_iter().chain([lane_length]) {
+            for r in ruler.into_iter().chain(lane_length) {
                 track_slider_undo(&r, &mut edits.gesture, &mut edits.discrete);
             }
             // One undo step per grid change.
@@ -1834,7 +1887,7 @@ mod tests {
         };
         draw(&mut app, vec![]);
         let shapes = draw(&mut app, vec![]);
-        let locate = |label: &str| {
+        let locate = |shapes: &[egui::epaint::ClippedShape], label: &str| {
             shapes
                 .iter()
                 .rev()
@@ -1861,13 +1914,20 @@ mod tests {
                     ],
                 );
             }
+            // A menu measures itself for a frame before it shows.
+            draw(app, vec![]);
+            draw(app, vec![])
         };
         let history = app.edits.undo_len();
-        click(&mut app, pos2(locate("2").x, locate("Kick").y));
+        click(
+            &mut app,
+            pos2(locate(&shapes, "2").x, locate(&shapes, "Kick").y),
+        );
         let edited = app.project.clip(track, clip).unwrap().clone();
         assert_eq!(edited.notes.len(), original.notes.len() + 1);
         assert_eq!(app.edits.undo_len(), history + 1);
-        click(&mut app, locate("To MIDI"));
+        let menu = click(&mut app, locate(&shapes, "More"));
+        click(&mut app, locate(&menu, "To MIDI"));
         assert!(app.pattern_target().is_none());
         assert_eq!(app.edits.undo_len(), history + 2);
         app.perform_undo(0.);

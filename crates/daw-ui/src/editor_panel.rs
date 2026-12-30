@@ -1,6 +1,8 @@
 use super::*;
 use crate::app_state::Panes;
 
+mod live_take;
+
 impl DawApp {
     fn play_from_take(&mut self, tick: u64, ctx: &egui::Context, ui_time: f64) {
         self.transport.issue_seek_tick(
@@ -50,12 +52,14 @@ impl DawApp {
             map.label()
         )));
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    !active && !busy,
-                    egui::Button::new(if check { "Stop check" } else { "Check input" }),
-                )
-                .clicked()
+            // Checking the input is for before a take; the meter runs during one.
+            if !active
+                && ui
+                    .add_enabled(
+                        !busy,
+                        egui::Button::new(if check { "Stop check" } else { "Check input" }),
+                    )
+                    .clicked()
             {
                 check = !check;
                 self.recording.input_failure = None;
@@ -74,16 +78,17 @@ impl DawApp {
                 self.recording.panel_meter = Some(map);
             }
             if check || monitoring || active {
-                ui.add(
-                    egui::ProgressBar::new(self.recording.input_level.clamp(0., 1.))
-                        .desired_width(120.),
-                );
+                live_take::input_meter(ui, self.recording.input_level);
             }
             ui.label(if monitoring {
                 "Monitoring on"
             } else {
                 "Monitoring off"
-            });
+            })
+            .on_hover_text(
+                "To hear yourself, turn on Monitor input in the menu beside the Record button. \
+                 Use headphones: speakers can feed back.",
+            );
             if ui.button("Input settings").clicked() {
                 self.layout.show_audio_settings = true;
             }
@@ -117,6 +122,15 @@ impl DawApp {
                 self.play_from_take(tick, ui.ctx(), ui_time);
             }
         });
+        if let Some((peaks, rate)) = self
+            .recording
+            .session
+            .as_ref()
+            .filter(|_| active)
+            .and_then(|session| session.waveform(id))
+        {
+            live_take::live_take(ui, peaks, rate);
+        }
     }
 
     /// Release interactions when switching away from their owner.
@@ -793,6 +807,9 @@ impl DawApp {
                             if let Some(id) = editor_out.transcribe {
                                 self.run_command(id, ui.ctx(), ui_time);
                             }
+                            if editor_out.strip_silence {
+                                self.run_command(CommandId::StripSilence, ui.ctx(), ui_time);
+                            }
                             if editor_out.slice_to_sampler {
                                 self.slice_clip_to_sampler(tid, ac_id, ui_time);
                             }
@@ -1065,6 +1082,11 @@ impl DawApp {
                     );
                     if self.mixer.field_mode {
                         self.draw_mixer_field(ui, ui_time, edits);
+                    }
+                    if let Some(rect) = m_out.channel_rect {
+                        let (gesture, discrete) = self.draw_channel_panel(ui, rect, ui_time);
+                        edits.gesture |= gesture;
+                        edits.discrete |= discrete;
                     }
                     let mixer_gesture = m_out.gesture_active;
                     for cmd in m_out.commands {

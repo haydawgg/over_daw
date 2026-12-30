@@ -156,9 +156,11 @@ fn state_colors_stand_out_in_every_theme() {
         ] {
             let ratio = contrast(color, card());
             assert!(ratio >= 3.0, "{name}: track {color:?}: {ratio}");
+            // The audio editor draws the waveform in the track color.
+            let ratio = contrast(color, role::wave_well());
+            assert!(ratio >= 4.5, "{name}: waveform {color:?}: {ratio}");
         }
         assert!(contrast(role::PLAYHEAD, canvas()) >= 7.0, "{name}");
-        assert!(contrast(role::WAVEFORM, role::wave_well()) >= 7.0, "{name}");
     });
 }
 

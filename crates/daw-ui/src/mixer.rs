@@ -50,6 +50,9 @@ enum OutputChoice {
 /// Commands and undo-tracking signals returned by [`MixerView::ui`].
 #[derive(Debug, Default)]
 pub struct MixerOutput {
+    /// Room left between the strips and the master, for the selected
+    /// channel's effects. `None` when the strips need all of it.
+    pub(crate) channel_rect: Option<egui::Rect>,
     pub commands: Vec<Command>,
     pub gesture_active: bool,
     pub discrete_edited: bool,
@@ -174,6 +177,20 @@ impl StripSize {
         let share = ((room - fixed) / count as f32 - 26.).floor();
         share.clamp(base, base * 1.6)
     }
+}
+
+/// Width of the selected channel's panel when `count` strips leave enough of
+/// `room` unused, so it never makes the strips narrower.
+fn channel_panel(
+    size: StripSize,
+    narrow: bool,
+    room: f32,
+    count: usize,
+    fixed: f32,
+) -> Option<f32> {
+    let strips = (size.fitted(narrow, room, count, fixed) + 26.) * count as f32 + fixed;
+    let spare = room - strips - 12.;
+    (!narrow && count > 0 && spare >= 300.).then(|| spare.min(480.).floor())
 }
 
 /// Interactive multi-track Mixer + Master bus UI state.
@@ -605,6 +622,16 @@ impl MixerView {
                 // The separator, the gap on each side of it, and the strip's outline.
                 - (6.0 + 2.0 * ui.spacing().item_spacing.x + 4.0))
                 .max(150.0);
+            let kinds = project
+                .tracks
+                .windows(2)
+                .filter(|pair| pair[0].kind != pair[1].kind)
+                .count();
+            let fixed_w = 52. + 26. * kinds as f32;
+            let panel_w = (*selected_track_id)
+                .and_then(|_| channel_panel(self.strip_size, compact, tracks_avail_w, track_count, fixed_w));
+            let tracks_avail_w =
+                tracks_avail_w - panel_w.map_or(0., |w| w + ui.spacing().item_spacing.x);
 
             ui.allocate_ui_with_layout(
                 egui::vec2(tracks_avail_w, strip_h),
@@ -673,16 +700,11 @@ impl MixerView {
                                 if dense {
                                     ui.spacing_mut().item_spacing.x = 4.;
                                 }
-                                let kinds = project
-                                    .tracks
-                                    .windows(2)
-                                    .filter(|pair| pair[0].kind != pair[1].kind)
-                                    .count();
                                 let fitted_w = self.strip_size.fitted(
                                     compact,
                                     tracks_avail_w,
                                     track_count,
-                                    52. + 26. * kinds as f32,
+                                    fixed_w,
                                 );
                                 let mut prev_kind: Option<daw_core::TrackKind> = None;
                                 for (strip_index, track) in project.tracks.iter_mut().enumerate() {
@@ -2332,6 +2354,11 @@ for (text, name, tip, on) in [
                     *slot = Some(overhead);
                     ui.ctx().request_repaint();
                 }
+            }
+
+            if let Some(width) = panel_w {
+                let (_, rect) = ui.allocate_space(egui::vec2(width, strip_h));
+                out.channel_rect = Some(rect);
             }
 
             ui.separator();

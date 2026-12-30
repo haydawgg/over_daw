@@ -59,6 +59,8 @@ pub(crate) struct DeviceChainState {
     /// Where the Devices strip under the clip editor drew last frame
     /// (`None` while it is hidden).
     pub(crate) strip_rect: Option<egui::Rect>,
+    /// Drawing the Mixer's channel panel: effects only, stacked at this width.
+    mix_width: Option<f32>,
     /// Shift+Tab moved the keyboard to the strip: focus its heading next
     /// frame so Tab continues into the device cards.
     pub(crate) strip_focus_request: bool,
@@ -454,6 +456,106 @@ impl DawApp {
         edits
     }
 
+    /// The card that adds an effect to `track_id`. Returns the one chosen.
+    fn insert_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        track_id: u64,
+        effects: &[ClapPluginConfig],
+    ) -> Option<usize> {
+        let mix = self.device_chain.mix_width;
+        let destination = self
+            .project
+            .track(track_id)
+            .map_or_else(|| "Master".to_owned(), |track| track.name.clone());
+        rack_card(ui, |ui| {
+            ui.set_width(mix.unwrap_or(150.0));
+            ui.label(theme::micro_heading("Insert"));
+            ui.horizontal_wrapped(|ui| {
+                let add = ui.add(
+                    Button::new("Add FX")
+                        .with_icon(Icon::Plus)
+                        .accessible_label("+ Add FX")
+                        .small()
+                        .menu()
+                        .min_width(130.0),
+                );
+                let mut chosen = egui::Popup::menu(&add)
+                    .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                    .show(|ui| {
+                        crate::sample_browser::effect_picker(
+                            ui,
+                            &self.clap.discovered,
+                            &mut self.samples,
+                            &destination,
+                        )
+                    })
+                    .and_then(|popup| popup.inner);
+                // Mixing starts with these two, so the Mixer keeps them one click away.
+                if mix.is_some() {
+                    for (label, plugin) in [
+                        ("EQ", daw_plugins::EQ_ID),
+                        ("Compressor", daw_plugins::COMPRESSOR_ID),
+                    ] {
+                        let found = self.clap.discovered.iter().position(|p| p.id == plugin);
+                        if let Some(index) = found
+                            && !effects.iter().any(|fx| fx.plugin_id == plugin)
+                            && ui
+                                .add(
+                                    Button::new(label)
+                                        .with_icon(Icon::Plus)
+                                        .small()
+                                        .accessible_label(format!("Add {label}")),
+                                )
+                                .clicked()
+                        {
+                            chosen = Some(index);
+                        }
+                    }
+                }
+                chosen
+            })
+            .inner
+        })
+        .inner
+    }
+
+    /// The selected channel's filter and effects, stacked beside the Mixer's strips.
+    pub(super) fn draw_channel_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        ui_time: f64,
+    ) -> (bool, bool) {
+        let name = match self.selected_track_id {
+            Some(daw_core::MASTER_BUS_ID) => Some("Master".to_owned()),
+            id => id
+                .and_then(|id| self.project.track(id))
+                .map(|track| track.name.clone()),
+        };
+        let Some(name) = name else {
+            return (false, false);
+        };
+        let mut ui = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("mixer_channel_panel")
+                .max_rect(rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        ui.set_clip_rect(rect.intersect(ui.clip_rect()));
+        ui.horizontal(|ui| {
+            // As tall as the buttons beside "Tracks", so the cards start level.
+            ui.set_min_height(theme::Size::Small.height());
+            ui.add(egui::Label::new(theme::micro_heading(format!("{name} · Effects"))).truncate());
+        });
+        ui.add_space(2.0);
+        // Card margins and the scroll bar.
+        self.device_chain.mix_width = Some((rect.width() - 36.0).floor());
+        let edits = self.draw_device_chain(&mut ui, ui_time);
+        self.device_chain.mix_width = None;
+        edits
+    }
+
     fn draw_device_chain_cards(&mut self, ui: &mut egui::Ui, ui_time: f64) -> (bool, bool) {
         // UX 3.4: the master bus viewed as a device chain (reached from the
         // mixer master's "Open Master in Device Chain" menu item). The
@@ -517,220 +619,202 @@ impl DawApp {
         let mut gesture_active = false;
         let mut discrete_edited = false;
         self.device_chain.auto_eq_claimed = false;
-        egui::ScrollArea::both()
-            .id_salt(("device_chain_scroll", track_id))
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.horizontal_top(|ui| {
-                    // Return/Group tracks have no instrument, modulators, or
-                    // note FX; frozen tracks are read-only renders.
-                    let (hide_creative, frozen) =
-                        self.project.track(track_id).map_or((true, false), |t| {
-                            (t.is_return() || t.is_group(), t.is_frozen())
-                        });
-                    if frozen {
-                        ui.weak("Frozen track — unfreeze to edit its devices.");
-                    }
-                    if !hide_creative && !frozen {
-                        let (mg, md) = self.modulators_card(ui, track_id, ui_time);
-                        gesture_active |= mg;
-                        discrete_edited |= md;
-                        let (fg, fd) = self.note_fx_card(ui, track_id);
-                        gesture_active |= fg;
-                        discrete_edited |= fd;
-                    }
-                    // Instrument card.
-                    let instrument = self
-                        .project
-                        .track(track_id)
-                        .and_then(|t| t.clap_instrument.clone());
-                    if !hide_creative && !frozen {
-                        match &instrument {
-                            None => {
-                                self.builtin_synth_card(
-                                    ui,
-                                    track_id,
-                                    &mut request,
-                                    &mut gesture_active,
-                                    &mut discrete_edited,
-                                );
-                            }
-                            Some(cfg) => {
-                                self.device_card(
-                                    ui,
-                                    ui_time,
-                                    track_id,
-                                    ClapPluginRole::Instrument,
-                                    cfg,
-                                    None,
-                                    &mut request,
-                                    &mut edited_params,
-                                    &mut param_held,
-                                );
-                                if self.draw_gm_soundfont_controls(
-                                    ui,
-                                    track_id,
-                                    ClapPluginRole::Instrument,
-                                    cfg,
-                                    ui_time,
-                                ) {
-                                    discrete_edited = true;
-                                }
-                            }
+        // The scroll area reports endless room, so measure the pane first.
+        let room = ui.available_size();
+        let mix = self.device_chain.mix_width;
+        chain_scroll(ui, ("device_chain_scroll", track_id), mix, |ui| {
+            {
+                // Return/Group tracks have no instrument, modulators, or
+                // note FX; frozen tracks are read-only renders.
+                let (hide_creative, frozen) =
+                    self.project.track(track_id).map_or((true, false), |t| {
+                        (
+                            t.is_return() || t.is_group() || mix.is_some(),
+                            t.is_frozen(),
+                        )
+                    });
+                if frozen {
+                    ui.weak("Frozen track — unfreeze to edit its devices.");
+                }
+                if !hide_creative && !frozen {
+                    let (mg, md) = self.modulators_card(ui, track_id, ui_time);
+                    gesture_active |= mg;
+                    discrete_edited |= md;
+                    let (fg, fd) = self.note_fx_card(ui, track_id);
+                    gesture_active |= fg;
+                    discrete_edited |= fd;
+                }
+                // Instrument card.
+                let instrument = self
+                    .project
+                    .track(track_id)
+                    .and_then(|t| t.clap_instrument.clone());
+                if !hide_creative && !frozen {
+                    match &instrument {
+                        None => {
+                            self.builtin_synth_card(
+                                ui,
+                                track_id,
+                                room,
+                                &mut request,
+                                &mut gesture_active,
+                                &mut discrete_edited,
+                            );
                         }
-                    }
-
-                    // Track filter card (frozen renders carry it baked in).
-                    if !frozen {
-                        let track = self.project.track(track_id).unwrap();
-                        let mut filter = track.filter;
-                        let mut changed = false;
-                        rack_card(ui, |ui| {
-                            ui.set_width(190.0);
-                            ui.label(theme::micro_heading("Track Filter"));
-                            if ui
-                                .add(Button::new("Low-pass").small().toggled(
-                                    filter.enabled,
-                                    role::accent(),
-                                    OnStyle::Tint,
-                                ))
-                                .clicked()
-                            {
-                                filter.enabled = !filter.enabled;
-                                changed = true;
-                                discrete_edited = true;
-                            }
-                            if filter.enabled {
-                                let resp = ui.add(
-                                    crate::theme::ValueSlider::new(
-                                        &mut filter.cutoff_hz,
-                                        40.0..=18_000.0,
-                                    )
-                                    .logarithmic(true)
-                                    .suffix(" Hz")
-                                    .text("Cutoff"),
-                                );
-                                changed |= resp.changed();
-                                crate::track_slider_undo(
-                                    &resp,
-                                    &mut gesture_active,
-                                    &mut discrete_edited,
-                                );
-                                theme::caption(ui, &format!("Resonance {:.2}", filter.resonance));
-                                let resp2 = ui.add(
-                                    theme::Slider::new(&mut filter.resonance, 0.0..=0.9)
-                                        .label("Resonance"),
-                                );
-                                changed |= resp2.changed();
-                                crate::track_slider_undo(
-                                    &resp2,
-                                    &mut gesture_active,
-                                    &mut discrete_edited,
-                                );
-                            }
-                            if ui
-                                .add(Button::new("High-pass").small().toggled(
-                                    filter.high_pass,
-                                    role::accent(),
-                                    OnStyle::Tint,
-                                ))
-                                .clicked()
-                            {
-                                filter.high_pass = !filter.high_pass;
-                                changed = true;
-                                discrete_edited = true;
-                            }
-                            if filter.high_pass {
-                                theme::caption(
-                                    ui,
-                                    &format!(
-                                        "Below {}",
-                                        theme::format_unit(
-                                            f64::from(filter.high_pass_hz),
-                                            theme::Unit::Hertz
-                                        )
-                                    ),
-                                );
-                                let resp = ui.add(
-                                    theme::Slider::new(&mut filter.high_pass_hz, 20.0..=1_000.0)
-                                        .logarithmic(true)
-                                        .reset(80.0)
-                                        .label("High-pass frequency"),
-                                );
-                                changed |= resp.changed();
-                                crate::track_slider_undo(
-                                    &resp,
-                                    &mut gesture_active,
-                                    &mut discrete_edited,
-                                );
-                            }
-                        });
-                        if changed && let Some(track) = self.project.track_mut(track_id) {
-                            track.filter = filter;
-                            self.send_command(Command::SetTrackFilter { track_id, filter });
-                        }
-                    }
-
-                    // Insert effect cards.
-                    let effects: Vec<ClapPluginConfig> = self
-                        .project
-                        .track(track_id)
-                        .map_or_else(Vec::new, |t| t.clap_effects.clone());
-                    let effect_count = effects.len();
-                    if !frozen {
-                        for (index, cfg) in effects.iter().enumerate() {
+                        Some(cfg) => {
                             self.device_card(
                                 ui,
                                 ui_time,
                                 track_id,
-                                ClapPluginRole::Effect(index as u8),
+                                ClapPluginRole::Instrument,
                                 cfg,
-                                Some((index, effect_count)),
+                                None,
                                 &mut request,
                                 &mut edited_params,
                                 &mut param_held,
                             );
+                            if self.draw_gm_soundfont_controls(
+                                ui,
+                                track_id,
+                                ClapPluginRole::Instrument,
+                                cfg,
+                                ui_time,
+                            ) {
+                                discrete_edited = true;
+                            }
                         }
                     }
+                }
 
-                    // Add FX slot.
-                    if !frozen && effect_count < MAX_TRACK_EFFECTS {
-                        rack_card(ui, |ui| {
-                            ui.set_width(150.0);
-                            ui.label(theme::micro_heading("Insert"));
-                            let destination = self
-                                .project
-                                .track(track_id)
-                                .map(|t| t.name.clone())
-                                .unwrap_or_default();
-                            let resp = ui.add(
-                                Button::new("Add FX")
-                                    .with_icon(Icon::Plus)
-                                    .accessible_label("+ Add FX")
-                                    .small()
-                                    .menu()
-                                    .min_width(130.0),
-                            );
-                            let chosen = egui::Popup::menu(&resp)
-                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                                .show(|ui| {
-                                    crate::sample_browser::effect_picker(
-                                        ui,
-                                        &self.clap.discovered,
-                                        &mut self.samples,
-                                        &destination,
-                                    )
-                                })
-                                .and_then(|popup| popup.inner);
-                            if let Some(idx) = chosen {
-                                request = Some(ChainRequest::AddEffect(idx));
-                            }
+                // Track filter card (frozen renders carry it baked in).
+                if !frozen {
+                    let track = self.project.track(track_id).unwrap();
+                    let mut filter = track.filter;
+                    let mut changed = false;
+                    rack_card(ui, |ui| {
+                        ui.set_width(if let Some(width) = mix {
+                            width
+                        } else if filter.enabled || filter.high_pass {
+                            190.0
+                        } else {
+                            EMPTY_CARD_WIDTH
                         });
-                    } else if !frozen {
-                        ui.label(format!("Max {MAX_TRACK_EFFECTS} inserts"));
+                        ui.label(theme::micro_heading("Track Filter"));
+                        if ui
+                            .add(Button::new("Low-pass").small().toggled(
+                                filter.enabled,
+                                role::accent(),
+                                OnStyle::Tint,
+                            ))
+                            .clicked()
+                        {
+                            filter.enabled = !filter.enabled;
+                            changed = true;
+                            discrete_edited = true;
+                        }
+                        if filter.enabled {
+                            let resp = ui.add(
+                                crate::theme::ValueSlider::new(
+                                    &mut filter.cutoff_hz,
+                                    40.0..=18_000.0,
+                                )
+                                .logarithmic(true)
+                                .suffix(" Hz")
+                                .text("Cutoff"),
+                            );
+                            changed |= resp.changed();
+                            crate::track_slider_undo(
+                                &resp,
+                                &mut gesture_active,
+                                &mut discrete_edited,
+                            );
+                            theme::caption(ui, &format!("Resonance {:.2}", filter.resonance));
+                            let resp2 = ui.add(
+                                theme::Slider::new(&mut filter.resonance, 0.0..=0.9)
+                                    .label("Resonance"),
+                            );
+                            changed |= resp2.changed();
+                            crate::track_slider_undo(
+                                &resp2,
+                                &mut gesture_active,
+                                &mut discrete_edited,
+                            );
+                        }
+                        if ui
+                            .add(Button::new("High-pass").small().toggled(
+                                filter.high_pass,
+                                role::accent(),
+                                OnStyle::Tint,
+                            ))
+                            .clicked()
+                        {
+                            filter.high_pass = !filter.high_pass;
+                            changed = true;
+                            discrete_edited = true;
+                        }
+                        if filter.high_pass {
+                            theme::caption(
+                                ui,
+                                &format!(
+                                    "Below {}",
+                                    theme::format_unit(
+                                        f64::from(filter.high_pass_hz),
+                                        theme::Unit::Hertz
+                                    )
+                                ),
+                            );
+                            let resp = ui.add(
+                                theme::Slider::new(&mut filter.high_pass_hz, 20.0..=1_000.0)
+                                    .logarithmic(true)
+                                    .reset(80.0)
+                                    .label("High-pass frequency"),
+                            );
+                            changed |= resp.changed();
+                            crate::track_slider_undo(
+                                &resp,
+                                &mut gesture_active,
+                                &mut discrete_edited,
+                            );
+                        }
+                    });
+                    if changed && let Some(track) = self.project.track_mut(track_id) {
+                        track.filter = filter;
+                        self.send_command(Command::SetTrackFilter { track_id, filter });
                     }
-                });
-            });
+                }
+
+                // Insert effect cards.
+                let effects: Vec<ClapPluginConfig> = self
+                    .project
+                    .track(track_id)
+                    .map_or_else(Vec::new, |t| t.clap_effects.clone());
+                let effect_count = effects.len();
+                if !frozen {
+                    for (index, cfg) in effects.iter().enumerate() {
+                        self.device_card(
+                            ui,
+                            ui_time,
+                            track_id,
+                            ClapPluginRole::Effect(index as u8),
+                            cfg,
+                            Some((index, effect_count)),
+                            &mut request,
+                            &mut edited_params,
+                            &mut param_held,
+                        );
+                    }
+                }
+
+                // Add FX slot.
+                if !frozen && effect_count < MAX_TRACK_EFFECTS {
+                    if let Some(idx) = self.insert_card(ui, track_id, &effects) {
+                        request = Some(ChainRequest::AddEffect(idx));
+                    }
+                } else if !frozen {
+                    ui.label(format!("Max {MAX_TRACK_EFFECTS} inserts"));
+                }
+            }
+        });
 
         // Depth/Probability/Filter drags report gesture/discrete to the
         // frame undo framework instead of snapshotting per frame here.
@@ -819,65 +903,37 @@ impl DawApp {
         let mut param_held = false;
 
         self.device_chain.auto_eq_claimed = false;
-        egui::ScrollArea::both()
-            .id_salt("master_device_chain_scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.horizontal_top(|ui| {
-                    let effects: Vec<ClapPluginConfig> = self.project.master_effects.clone();
-                    let effect_count = effects.len();
-                    if effects.is_empty() {
-                        ui.weak(
-                            "No master inserts yet — add one on the right, or with \
+        let mix = self.device_chain.mix_width;
+        chain_scroll(ui, ("device_chain_scroll", track_id), mix, |ui| {
+            let effects: Vec<ClapPluginConfig> = self.project.master_effects.clone();
+            let effect_count = effects.len();
+            if effects.is_empty() {
+                ui.weak(
+                    "No master inserts yet — add one on the right, or with \
                              Delay/Reverb in the mixer master strip.",
-                        );
-                    }
-                    for (index, cfg) in effects.iter().enumerate() {
-                        self.device_card(
-                            ui,
-                            ui_time,
-                            track_id,
-                            ClapPluginRole::Effect(index as u8),
-                            cfg,
-                            Some((index, effect_count)),
-                            &mut request,
-                            &mut edited_params,
-                            &mut param_held,
-                        );
-                    }
-                    if effect_count < MAX_TRACK_EFFECTS {
-                        rack_card(ui, |ui| {
-                            ui.set_width(150.0);
-                            ui.label(theme::micro_heading("Insert"));
-                            let destination = "Master".to_owned();
-                            let resp = ui.add(
-                                Button::new("Add FX")
-                                    .with_icon(Icon::Plus)
-                                    .accessible_label("+ Add FX")
-                                    .small()
-                                    .menu()
-                                    .min_width(130.0),
-                            );
-                            let chosen = egui::Popup::menu(&resp)
-                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                                .show(|ui| {
-                                    crate::sample_browser::effect_picker(
-                                        ui,
-                                        &self.clap.discovered,
-                                        &mut self.samples,
-                                        &destination,
-                                    )
-                                })
-                                .and_then(|popup| popup.inner);
-                            if let Some(idx) = chosen {
-                                request = Some(ChainRequest::AddEffect(idx));
-                            }
-                        });
-                    } else {
-                        ui.label(format!("Max {MAX_TRACK_EFFECTS} inserts"));
-                    }
-                });
-            });
+                );
+            }
+            for (index, cfg) in effects.iter().enumerate() {
+                self.device_card(
+                    ui,
+                    ui_time,
+                    track_id,
+                    ClapPluginRole::Effect(index as u8),
+                    cfg,
+                    Some((index, effect_count)),
+                    &mut request,
+                    &mut edited_params,
+                    &mut param_held,
+                );
+            }
+            if effect_count < MAX_TRACK_EFFECTS {
+                if let Some(idx) = self.insert_card(ui, track_id, &effects) {
+                    request = Some(ChainRequest::AddEffect(idx));
+                }
+            } else {
+                ui.label(format!("Max {MAX_TRACK_EFFECTS} inserts"));
+            }
+        });
 
         // Same parameter-edit tail as the track chain (gesture snapshot,
         // cache reflection, SetParam sends, then gesture end), keyed on
@@ -1119,7 +1175,11 @@ impl DawApp {
         let mut gesture = false;
         let mut discrete = false;
         rack_card(ui, |ui| {
-            ui.set_width(220.0);
+            ui.set_width(if modulators.is_empty() {
+                EMPTY_CARD_WIDTH
+            } else {
+                220.0
+            });
             ui.label(theme::micro_heading("Modulators"));
             let mut remove_idx: Option<usize> = None;
             for (idx, modulator) in modulators.iter().enumerate() {
@@ -1357,7 +1417,7 @@ impl DawApp {
                 .project
                 .track(track_id)
                 .is_some_and(|t| t.modulators.len() >= daw_core::MAX_MODULATORS);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 for (label, source) in [
                     (
                         "LFO",
@@ -1461,13 +1521,13 @@ impl DawApp {
         let mut gesture = false;
         let mut discrete = false;
         rack_card(ui, |ui| {
-            ui.set_width(190.0);
+            // Only the probability slider needs the wider card.
+            ui.set_width(if chance_on { 190.0 } else { EMPTY_CARD_WIDTH });
             ui.label(theme::micro_heading("Note FX"));
-            // Chips flow on their own wrapped rows: inside the horizontal
-            // device-chain strip the card's layout is left-to-right, so
-            // unwrapped chips (Arp / Mode: Up / Chord / Scale / Chance)
-            // overflow the 190px card and clip into each other.
+            // The chips wrap two by two at either width, so switching one on
+            // never moves the others.
             ui.horizontal_wrapped(|ui| {
+                ui.set_max_width(EMPTY_CARD_WIDTH);
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let toggle =
                     |selff: &mut Self,
@@ -1509,36 +1569,6 @@ impl DawApp {
                         gate: 0.9,
                     }
                 });
-                if ui
-                    .add(
-                        Button::new(format!(
-                            "Mode: {}",
-                            match arp_mode {
-                                daw_core::ArpMode::Up => "Up",
-                                daw_core::ArpMode::Down => "Down",
-                                daw_core::ArpMode::UpDown => "UpDown",
-                                daw_core::ArpMode::Random => "Random",
-                            }
-                        ))
-                        .small(),
-                    )
-                    .clicked()
-                    && let Some(track) = self.project.track_mut(track_id)
-                {
-                    let next = match arp_mode {
-                        daw_core::ArpMode::Up => daw_core::ArpMode::Down,
-                        daw_core::ArpMode::Down => daw_core::ArpMode::UpDown,
-                        daw_core::ArpMode::UpDown => daw_core::ArpMode::Random,
-                        daw_core::ArpMode::Random => daw_core::ArpMode::Up,
-                    };
-                    for cfg in &mut track.note_fx {
-                        if let daw_core::NoteFxConfig::Arpeggiator { mode, .. } = cfg {
-                            *mode = next;
-                        }
-                    }
-                    changed = true;
-                    discrete = true;
-                }
                 changed |= toggle(self, ui, "Chord", chord_on, &|enabled| {
                     daw_core::NoteFxConfig::Chord {
                         enabled,
@@ -1558,6 +1588,37 @@ impl DawApp {
                         probability,
                     }
                 });
+                if arp_on
+                    && ui
+                        .add(
+                            Button::new(format!(
+                                "Mode: {}",
+                                match arp_mode {
+                                    daw_core::ArpMode::Up => "Up",
+                                    daw_core::ArpMode::Down => "Down",
+                                    daw_core::ArpMode::UpDown => "UpDown",
+                                    daw_core::ArpMode::Random => "Random",
+                                }
+                            ))
+                            .small(),
+                        )
+                        .clicked()
+                    && let Some(track) = self.project.track_mut(track_id)
+                {
+                    let next = match arp_mode {
+                        daw_core::ArpMode::Up => daw_core::ArpMode::Down,
+                        daw_core::ArpMode::Down => daw_core::ArpMode::UpDown,
+                        daw_core::ArpMode::UpDown => daw_core::ArpMode::Random,
+                        daw_core::ArpMode::Random => daw_core::ArpMode::Up,
+                    };
+                    for cfg in &mut track.note_fx {
+                        if let daw_core::NoteFxConfig::Arpeggiator { mode, .. } = cfg {
+                            *mode = next;
+                        }
+                    }
+                    changed = true;
+                    discrete = true;
+                }
             });
             // Toggles/mode above are discrete edits; the probability slider
             // below tracks gesture vs discrete separately.
@@ -1591,8 +1652,11 @@ impl DawApp {
 
     /// Mini live oscilloscope from selected-track telemetry (flat when the
     /// engine is absent or the last publish was torn).
-    fn paint_telemetry_scope(&self, ui: &mut egui::Ui) {
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(190.0, 36.0), egui::Sense::hover());
+    fn paint_telemetry_scope(&self, ui: &mut egui::Ui, height: f32) {
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), height),
+            egui::Sense::hover(),
+        );
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 3.0, theme::palette::well());
         painter.rect_stroke(
@@ -1627,6 +1691,65 @@ impl DawApp {
         ));
     }
 
+    /// What the track filter does to the sound, and the sound itself.
+    fn synth_scopes(&self, ui: &mut egui::Ui, height: f32, filter: daw_core::FilterParams) {
+        theme::caption(
+            ui,
+            if filter.enabled {
+                "Filter"
+            } else {
+                "Filter (off)"
+            },
+        );
+        // Live track-filter response (flat when bypassed).
+        {
+            let (rect, _) = ui.allocate_exact_size(
+                egui::vec2(ui.available_width(), height),
+                egui::Sense::hover(),
+            );
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, 3.0, theme::palette::well());
+            painter.hline(
+                rect.x_range(),
+                rect.center().y,
+                egui::Stroke::new(0.75, theme::palette::line_soft()),
+            );
+            let mut line: Vec<egui::Pos2> = Vec::with_capacity(49);
+            for i in 0..=48 {
+                let frac = i as f32 / 48.0;
+                let freq = 20.0_f32 * 1000.0_f32.powf(frac);
+                let db = if filter.enabled {
+                    daw_plugins::host_api::filter::response_db(
+                        daw_plugins::host_api::filter::FilterMode::LowPass,
+                        filter.cutoff_hz,
+                        filter.resonance,
+                        freq,
+                        48_000.0,
+                    ) as f32
+                } else {
+                    0.0
+                };
+                line.push(egui::pos2(
+                    rect.left() + frac * rect.width(),
+                    rect.center().y - (db / 24.0).clamp(-1.0, 1.0) * rect.height() * 0.45,
+                ));
+            }
+            painter.add(egui::Shape::line(
+                line,
+                egui::Stroke::new(
+                    1.5,
+                    if filter.enabled {
+                        role::accent()
+                    } else {
+                        theme::palette::text_faint()
+                    },
+                ),
+            ));
+        }
+        theme::caption(ui, "Output");
+        self.paint_telemetry_scope(ui, height);
+    }
+
     /// Built-in synth (track patch) device card: waveform + ADSR mirrored
     /// through the frame undo funnel, live ADSR/filter graphs, mini scope,
     /// and one-click presets (one undo step each via `ChainRequest`).
@@ -1634,6 +1757,7 @@ impl DawApp {
         &mut self,
         ui: &mut egui::Ui,
         track_id: u64,
+        room: egui::Vec2,
         request: &mut Option<ChainRequest>,
         gesture: &mut bool,
         discrete: &mut bool,
@@ -1642,142 +1766,53 @@ impl DawApp {
             return;
         };
         let mut patch = track.patch;
-        let adsr = patch.adsr;
         let filter = track.filter;
         let mut changed = false;
+        // Three columns when the pane has the room, so the whole chain still
+        // shows without scrolling; the same parts stacked when it doesn't.
+        let columns = synth_columns(room.x, track.clap_effects.len());
+        // Side by side, the graphs take the height the controls leave.
+        let envelope = if columns == 3 {
+            (room.y - 240.0).clamp(SYNTH_GRAPH_HEIGHT, 150.0)
+        } else {
+            SYNTH_GRAPH_HEIGHT
+        };
+        // Both graphs on the right end level with the envelope on the left.
+        let scope = if columns == 3 {
+            (envelope + 97.0) / 2.0
+        } else {
+            SYNTH_GRAPH_HEIGHT
+        };
         rack_card(ui, |ui| {
-            ui.set_width(214.0);
+            let gap = ui.spacing().item_spacing.x * 2.0;
+            ui.set_width(SYNTH_COLUMN * columns as f32 + gap * (columns - 1) as f32);
             ui.label(theme::micro_heading("Built-in Synth"));
-            ui.horizontal(|ui| {
-                theme::caption(ui, "Wave");
-                let mut wave = patch.waveform;
-                if theme::segmented(
-                    ui,
-                    "device_waveform",
-                    &mut wave,
-                    &[
-                        (daw_core::Waveform::Sine, daw_core::Waveform::Sine.label()),
-                        (daw_core::Waveform::Saw, daw_core::Waveform::Saw.label()),
-                        (
-                            daw_core::Waveform::Square,
-                            daw_core::Waveform::Square.label(),
-                        ),
-                    ],
-                    theme::Size::Small,
-                ) {
-                    patch.waveform = wave;
-                    changed = true;
-                    *discrete = true;
-                }
-            });
-            // Live ADSR graph.
-            {
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(190.0, 52.0), egui::Sense::hover());
-                let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, 3.0, theme::palette::well());
-                let points = daw_plugins::host_api::envelope::adsr_curve_points(
-                    adsr.attack_secs,
-                    adsr.decay_secs,
-                    adsr.sustain_level,
-                    adsr.release_secs,
-                );
-                let line: Vec<egui::Pos2> = points
-                    .iter()
-                    .map(|&(x, y)| {
-                        egui::pos2(
-                            rect.left() + x * rect.width(),
-                            rect.bottom() - y * rect.height(),
-                        )
-                    })
-                    .collect();
-                painter.add(egui::Shape::line(
-                    line,
-                    egui::Stroke::new(1.5, role::accent()),
-                ));
-                for &(x, y) in &points {
-                    painter.circle_filled(
-                        egui::pos2(
-                            rect.left() + x * rect.width(),
-                            rect.bottom() - y * rect.height(),
-                        ),
-                        2.0,
-                        role::accent(),
-                    );
-                }
-            }
-            let mut adsr = patch.adsr;
-            for (label, value, range) in [
-                ("Attack", &mut adsr.attack_secs, 0.002..=1.0_f32),
-                ("Decay", &mut adsr.decay_secs, 0.005..=2.0_f32),
-                ("Sustain", &mut adsr.sustain_level, 0.0..=1.0_f32),
-                ("Release", &mut adsr.release_secs, 0.005..=2.5_f32),
-            ] {
-                let resp = ui.add(
-                    crate::theme::ValueSlider::new(value, range)
-                        .logarithmic(label != "Sustain")
-                        .suffix(if label == "Sustain" { "" } else { " s" })
-                        .text(label),
-                );
-                changed |= resp.changed();
-                crate::track_slider_undo(&resp, &mut *gesture, &mut *discrete);
-            }
-            patch.adsr = adsr;
-            let mut gain = patch.gain;
-            let resp = ui.add(crate::theme::ValueSlider::new(&mut gain, 0.0..=1.0).text("Level"));
-            changed |= resp.changed();
-            crate::track_slider_undo(&resp, &mut *gesture, &mut *discrete);
-            patch.gain = gain;
-            // Live track-filter response (flat when bypassed).
-            {
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::vec2(190.0, 40.0), egui::Sense::hover());
-                let painter = ui.painter_at(rect);
-                painter.rect_filled(rect, 3.0, theme::palette::well());
-                painter.hline(
-                    rect.x_range(),
-                    rect.center().y,
-                    egui::Stroke::new(0.75, theme::palette::line_soft()),
-                );
-                let mut line: Vec<egui::Pos2> = Vec::with_capacity(49);
-                for i in 0..=48 {
-                    let frac = i as f32 / 48.0;
-                    let freq = 20.0_f32 * 1000.0_f32.powf(frac);
-                    let db = if filter.enabled {
-                        daw_plugins::host_api::filter::response_db(
-                            daw_plugins::host_api::filter::FilterMode::LowPass,
-                            filter.cutoff_hz,
-                            filter.resonance,
-                            freq,
-                            48_000.0,
-                        ) as f32
-                    } else {
-                        0.0
-                    };
-                    line.push(egui::pos2(
-                        rect.left() + frac * rect.width(),
-                        rect.center().y - (db / 24.0).clamp(-1.0, 1.0) * rect.height() * 0.45,
-                    ));
-                }
-                painter.add(egui::Shape::line(
-                    line,
-                    egui::Stroke::new(
-                        1.5,
-                        if filter.enabled {
-                            role::accent()
-                        } else {
-                            theme::palette::text_faint()
-                        },
-                    ),
-                ));
-            }
-            self.paint_telemetry_scope(ui);
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                for (index, preset) in SYNTH_CARD_PRESETS.iter().enumerate() {
-                    if ui.add(Button::new(preset.name).small()).clicked() {
-                        *request = Some(ChainRequest::SynthPreset(index));
+            let column = |ui: &mut egui::Ui, add: &mut dyn FnMut(&mut egui::Ui)| {
+                ui.vertical(|ui| {
+                    ui.set_width(SYNTH_COLUMN);
+                    add(ui);
+                });
+            };
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                column(ui, &mut |ui| {
+                    ui.spacing_mut().item_spacing.x = gap / 2.0;
+                    synth_sound(ui, envelope, &mut patch, &mut changed, discrete, request);
+                    if columns == 1 {
+                        synth_levels(ui, &mut patch, &mut changed, gesture, discrete);
                     }
+                    if columns < 3 {
+                        self.synth_scopes(ui, scope, filter);
+                    }
+                });
+                if columns > 1 {
+                    column(ui, &mut |ui| {
+                        ui.spacing_mut().item_spacing.x = gap / 2.0;
+                        synth_levels(ui, &mut patch, &mut changed, gesture, discrete);
+                    });
+                }
+                if columns > 2 {
+                    column(ui, &mut |ui| self.synth_scopes(ui, scope, filter));
                 }
             });
         });
@@ -1825,21 +1860,25 @@ impl DawApp {
         // detailed view unless the user collapsed it or expanded another one.
         let auto_expand = is_eq
             && ui.clip_rect().width() >= 1300.0
+            && self.device_chain.mix_width.is_none()
             && self.device_chain.expanded_eq.is_none()
             && !self.device_chain.collapsed_eq.contains(&key)
             && !self.device_chain.auto_eq_claimed;
         if auto_expand {
             self.device_chain.auto_eq_claimed = true;
         }
-        let expanded = is_eq && (self.device_chain.expanded_eq == Some(key) || auto_expand);
-        let width = (ui.clip_rect().width() - 270.).clamp(360., 1040.);
+        let mix = self.device_chain.mix_width;
+        // The Mixer's panel has the room for the curve, so it is always there.
+        let expanded =
+            is_eq && (mix.is_some() || self.device_chain.expanded_eq == Some(key) || auto_expand);
+        let width = mix.unwrap_or_else(|| (ui.clip_rect().width() - 270.).clamp(360., 1040.));
         let card = rack_card(ui, |ui| {
             // The drum rack needs the pad grid plus the pad inspector.
             ui.set_width(match crate::clap_ui::builtin_kind(&cfg.plugin_id) {
                 crate::clap_ui::BuiltinKind::Delay => 364.0,
                 crate::clap_ui::BuiltinKind::DrumRack => 520.0,
                 crate::clap_ui::BuiltinKind::Eq if expanded => width,
-                _ => 230.0,
+                _ => mix.unwrap_or(230.0),
             });
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1921,6 +1960,7 @@ impl DawApp {
                     }
                 }
                 if is_eq
+                    && mix.is_none()
                     && ui
                         .add(
                             Button::new(if expanded { "Collapse" } else { "Expand" })
@@ -2167,7 +2207,7 @@ impl DawApp {
                 }
                 crate::clap_ui::BuiltinKind::Sampler => {
                     self.sampler_face(ui, instance_id, cfg, &params);
-                    self.paint_telemetry_scope(ui);
+                    self.paint_telemetry_scope(ui, SYNTH_GRAPH_HEIGHT);
                     self.compact_sliders(ui, track_id, &params, edited, param_held, role_slot);
                 }
                 crate::clap_ui::BuiltinKind::Other => {
@@ -2365,7 +2405,8 @@ impl DawApp {
             .host
             .as_ref()
             .map_or(48_000., |host| host.sample_rate as f32);
-        let expanded = ui.available_width() >= 350.;
+        let mix = self.device_chain.mix_width.is_some();
+        let expanded = mix || ui.available_width() >= 350.;
         // A handle stands for several parameters, so while learning the graph
         // only shows them and the buttons below it choose one.
         let learning = self.midi_learn.mode;
@@ -2373,7 +2414,8 @@ impl DawApp {
             egui::vec2(
                 ui.available_width(),
                 (ui.clip_rect().bottom() - ui.cursor().top() - if learning { 80. } else { 54. })
-                    .clamp(105., 520.),
+                    // Stacked cards leave room for the effects below.
+                    .clamp(105., if mix { 200. } else { 520. }),
             )
         } else {
             egui::vec2(210., 92.)
@@ -2631,7 +2673,12 @@ impl DawApp {
                 .find(|p| p.id == id)
                 .map_or(fallback, |p| p.value)
         };
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(210.0, 80.0), egui::Sense::hover());
+        let width = if self.device_chain.mix_width.is_some() {
+            ui.available_width()
+        } else {
+            210.0
+        };
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 80.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 3.0, theme::palette::well());
         let mut line_points: Vec<egui::Pos2> = Vec::with_capacity(33);
@@ -3658,9 +3705,171 @@ pub(crate) fn eq_response_db(params: &[ClapParamInfo], freq_hz: f32, sample_rate
     daw_plugins::host_api::eq::response_db(&values, freq_hz, sample_rate)
 }
 
+/// A card with nothing switched on is only as wide as its buttons.
+const EMPTY_CARD_WIDTH: f32 = 116.0;
+const SYNTH_COLUMN: f32 = 214.0;
+const SYNTH_GRAPH_HEIGHT: f32 = 56.0;
+
+/// Columns the built-in synth gets in a pane `room` points wide, leaving the
+/// other cards and `effects` insert cards in view.
+fn synth_columns(room: f32, effects: usize) -> usize {
+    // The synth's own margins, modulators, note FX, filter and Add FX.
+    let others = 700.0 + 260.0 * effects as f32;
+    (((room - others) / (SYNTH_COLUMN + 16.0)) as usize).clamp(1, 3)
+}
+
+/// Presets, then the wave and envelope they set.
+fn synth_sound(
+    ui: &mut egui::Ui,
+    height: f32,
+    patch: &mut daw_core::SynthPatch,
+    changed: &mut bool,
+    discrete: &mut bool,
+    request: &mut Option<ChainRequest>,
+) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (index, preset) in SYNTH_CARD_PRESETS.iter().enumerate() {
+            if ui.add(Button::new(preset.name).small()).clicked() {
+                *request = Some(ChainRequest::SynthPreset(index));
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        theme::caption(ui, "Wave");
+        let mut wave = patch.waveform;
+        if theme::segmented(
+            ui,
+            "device_waveform",
+            &mut wave,
+            &[
+                (daw_core::Waveform::Sine, daw_core::Waveform::Sine.label()),
+                (daw_core::Waveform::Saw, daw_core::Waveform::Saw.label()),
+                (
+                    daw_core::Waveform::Square,
+                    daw_core::Waveform::Square.label(),
+                ),
+            ],
+            theme::Size::Small,
+        ) {
+            patch.waveform = wave;
+            *changed = true;
+            *discrete = true;
+        }
+    });
+    theme::caption(ui, "Envelope");
+    let adsr = patch.adsr;
+    // Live ADSR graph.
+    {
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), height),
+            egui::Sense::hover(),
+        );
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 3.0, theme::palette::well());
+        let points = daw_plugins::host_api::envelope::adsr_curve_points(
+            adsr.attack_secs,
+            adsr.decay_secs,
+            adsr.sustain_level,
+            adsr.release_secs,
+        );
+        let line: Vec<egui::Pos2> = points
+            .iter()
+            .map(|&(x, y)| {
+                egui::pos2(
+                    rect.left() + x * rect.width(),
+                    rect.bottom() - y * rect.height(),
+                )
+            })
+            .collect();
+        painter.add(egui::Shape::line(
+            line,
+            egui::Stroke::new(1.5, role::accent()),
+        ));
+        for &(x, y) in &points {
+            painter.circle_filled(
+                egui::pos2(
+                    rect.left() + x * rect.width(),
+                    rect.bottom() - y * rect.height(),
+                ),
+                2.0,
+                role::accent(),
+            );
+        }
+    }
+}
+
+/// Envelope times and the synth's level.
+fn synth_levels(
+    ui: &mut egui::Ui,
+    patch: &mut daw_core::SynthPatch,
+    changed: &mut bool,
+    gesture: &mut bool,
+    discrete: &mut bool,
+) {
+    let mut adsr = patch.adsr;
+    for (label, value, range) in [
+        ("Attack", &mut adsr.attack_secs, 0.002..=1.0_f32),
+        ("Decay", &mut adsr.decay_secs, 0.005..=2.0_f32),
+        ("Sustain", &mut adsr.sustain_level, 0.0..=1.0_f32),
+        ("Release", &mut adsr.release_secs, 0.005..=2.5_f32),
+    ] {
+        let resp = ui.add(
+            crate::theme::ValueSlider::new(value, range)
+                .logarithmic(label != "Sustain")
+                .suffix(if label == "Sustain" { "" } else { " s" })
+                .text(label),
+        );
+        *changed |= resp.changed();
+        crate::track_slider_undo(&resp, &mut *gesture, &mut *discrete);
+    }
+    patch.adsr = adsr;
+    let mut gain = patch.gain;
+    let resp = ui.add(crate::theme::ValueSlider::new(&mut gain, 0.0..=1.0).text("Level"));
+    *changed |= resp.changed();
+    crate::track_slider_undo(&resp, &mut *gesture, &mut *discrete);
+    patch.gain = gain;
+}
+
+#[cfg(test)]
+mod synth_layout_tests {
+    use super::synth_columns;
+
+    #[test]
+    fn the_synth_spreads_out_only_when_the_rest_of_the_chain_still_fits() {
+        assert_eq!(synth_columns(1600.0, 0), 3);
+        assert_eq!(synth_columns(1600.0, 1), 2);
+        assert_eq!(synth_columns(960.0, 0), 1);
+        assert_eq!(synth_columns(960.0, 8), 1);
+    }
+}
+
 /// Min/max peaks per bucket from a sampler state blob.
 fn decode_sampler_peaks(blob: &[u8], buckets: usize) -> Vec<(f32, f32)> {
     daw_plugins::host_api::sampler::peaks(blob, buckets)
+}
+
+/// The scrolling row of cards, or a column of them `mix` points wide.
+fn chain_scroll(
+    ui: &mut egui::Ui,
+    id: impl std::hash::Hash + std::fmt::Debug,
+    mix: Option<f32>,
+    add: impl FnOnce(&mut egui::Ui),
+) {
+    let area = if mix.is_some() {
+        egui::ScrollArea::vertical()
+    } else {
+        egui::ScrollArea::both()
+    };
+    area.id_salt((id, mix.is_some()))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if mix.is_some() {
+                add(ui);
+            } else {
+                ui.horizontal_top(add);
+            }
+        });
 }
 
 /// A device-chain card. Every card in a chain pass is stretched to the tallest
@@ -3672,6 +3881,10 @@ fn rack_card<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> egui
         pass: u64,
         tallest: f32,
         previous: f32,
+    }
+    // Cards stacked in a column keep their own heights.
+    if !ui.layout().main_dir().is_horizontal() {
+        return theme::card(ui, add);
     }
     let id = egui::Id::unique("device_chain_rack");
     let pass = ui.ctx().cumulative_pass_nr();

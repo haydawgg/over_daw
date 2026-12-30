@@ -89,6 +89,7 @@ Click **Mixer** at the top.
 - Drag the faders until you can hear every part. Keep the Master meter out of the red.
 - Raise the **Reverb** bar on a track to put it further back in the room.
 - **+ FX** adds an effect, such as EQ or a compressor. **HPF** clears low rumble.
+- Click a track's name to see its effects. While there is room, they open beside the faders.
 - **M** mutes a track, and **S** plays it alone.
 
 ![The mixer, with a fader and meter for each track and the Master at the right](docs/images/mixer.webp)

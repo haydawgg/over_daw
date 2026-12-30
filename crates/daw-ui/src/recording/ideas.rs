@@ -187,7 +187,7 @@ impl DawApp {
         let busy = self.recording.session.is_some() || self.recording.is_finalizing();
         let screen = ctx.content_rect();
         let width = (screen.width() - 32.0).clamp(300.0, 460.0);
-        egui::Window::new("Idea History")
+        egui::Window::new(crate::theme::window_title("Idea History"))
             .id(crate::modal_focus::Window::Ideas.id())
             .open(&mut open)
             .collapsible(false)

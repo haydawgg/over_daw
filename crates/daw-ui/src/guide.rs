@@ -95,7 +95,7 @@ impl DawApp {
         let mut run = None;
         let width = (ctx.content_rect().width() - 48.0).clamp(360.0, 720.0);
         let height = (ctx.content_rect().height() - 80.0).max(300.0);
-        egui::Window::new("Quick Guide")
+        egui::Window::new(crate::theme::window_title("Quick Guide"))
             .id(crate::modal_focus::Window::Guide.id())
             .open(&mut open)
             .collapsible(false)

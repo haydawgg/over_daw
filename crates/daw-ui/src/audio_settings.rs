@@ -674,11 +674,11 @@ impl DawApp {
             let locked = self.recording.session.is_some() || self.recording.is_finalizing();
             let mut apply = false;
             let mut reconnect = false;
-            egui::Window::new(if first {
+            egui::Window::new(crate::theme::window_title(if first {
                 "Set up audio"
             } else {
                 "Audio & MIDI Settings"
-            })
+            }))
             .id(crate::modal_focus::Window::Settings.id())
             .open(&mut open)
             .default_pos(ctx.content_rect().center() - egui::vec2(width, height) * 0.5)
@@ -752,11 +752,12 @@ impl DawApp {
                     });
                 let overflow = ui.available_width() < 460.;
                 ui.horizontal_wrapped(|ui| {
-                    if theme::segmented(
+                    if theme::tabs(
                         ui,
                         "settings_tabs",
                         &mut d.midi_tab,
                         &[(false, "Audio"), (true, "MIDI")],
+                        &[],
                         theme::Size::Medium,
                     ) && d.midi_tab
                     {

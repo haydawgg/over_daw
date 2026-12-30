@@ -138,7 +138,7 @@ impl DawApp {
         if self.layout.show_compact_inspector && compact {
             let ctx = ui.ctx();
             let mut open = true;
-            egui::Window::new("Track Inspector")
+            egui::Window::new(crate::theme::window_title("Track Inspector"))
                 .id(crate::modal_focus::Window::Inspector.id())
                 .open(&mut open)
                 .collapsible(false)

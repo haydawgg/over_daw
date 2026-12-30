@@ -921,7 +921,9 @@ impl DawApp {
                 .unwrap_or_default()
         };
 
-        egui::Window::new(format!("{plugin_name} ({track_name} · {role_label})"))
+        egui::Window::new(crate::theme::window_title(format!(
+            "{plugin_name} ({track_name} · {role_label})"
+        )))
             .id(crate::modal_focus::Window::Plugin.id())
             .open(&mut open)
             .collapsible(false)

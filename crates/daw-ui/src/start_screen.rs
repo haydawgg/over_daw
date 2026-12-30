@@ -333,11 +333,12 @@ impl DawApp {
                 compact && ui.data(|d| d.get_temp::<bool>(tab_id).unwrap_or(false));
             ui.horizontal(|ui| {
                 if compact {
-                    if theme::segmented(
+                    if theme::tabs(
                         ui,
                         "start_view",
                         &mut show_recent,
                         &[(false, "New"), (true, "Recent")],
+                        &[],
                         theme::Size::Large,
                     ) {
                         ui.data_mut(|d| d.insert_temp(tab_id, show_recent));

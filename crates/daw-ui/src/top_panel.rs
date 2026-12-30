@@ -10,6 +10,19 @@ enum Workspace {
 }
 
 impl DawApp {
+    /// The workspace on screen.
+    fn workspace(&self) -> Workspace {
+        if self.bottom_tab == BottomTab::Mixer {
+            Workspace::Mix
+        } else if self.desk.open {
+            Workspace::Patterns
+        } else if self.performing() {
+            Workspace::Perform
+        } else {
+            Workspace::Arrange
+        }
+    }
+
     fn switch_workspace(&mut self, workspace: Workspace) {
         if self.bottom_tab != BottomTab::Mixer {
             self.last_pane_tab = self.bottom_tab;
@@ -175,54 +188,61 @@ impl DawApp {
                     ui.menu_button("View", |ui| {
                         ui.set_min_width(240.0);
                         let ctx = ui.ctx().clone();
-                        let zoom = ctx.zoom_factor();
-                        ui.label(
-                            egui::RichText::new(format!("Interface size: {:.0}%", zoom * 100.0))
-                                .size(12.0)
-                                .color(theme::palette::text_faint()),
-                        );
-                        for id in [Id::ZoomIn, Id::ZoomOut, Id::ActualSize] {
-                            self.command_item(ui, id, ui_time);
-                        }
-                        ui.separator();
-                        for id in [Id::Arrangement, Id::Mixer] {
-                            self.command_item(ui, id, ui_time);
-                        }
-                        ui.separator();
-                        let inspector_open = *self.inspector_open_mut(compact);
-                        self.command_toggle(ui, Id::Inspector, inspector_open, ui_time);
-                        if ui.selectable_label(self.coproducer.visible(), "Co-Producer").clicked() {
-                            self.coproducer.toggle_panel();
-                            ui.close();
-                        }
-                        for (arrange, label) in [(false, "Co-Producer clip ideas"), (true, "Co-Producer arrangement")] {
-                            let active = self.coproducer.ideas_open && self.coproducer.arrangement_open == arrange;
-                            if ui.selectable_label(active, label).clicked() {
-                                self.coproducer.ideas_open = !active;
-                                self.coproducer.arrangement_open = arrange;
-                                if !active {
-                                    self.coproducer.panel_open = false;
+                        // The four workspaces, in the header's order.
+                        let current = self.workspace();
+                        for (workspace, id, label) in [
+                            (Workspace::Arrange, Some(Id::Arrangement), ""),
+                            (Workspace::Patterns, None, "Patterns"),
+                            (Workspace::Mix, Some(Id::Mixer), ""),
+                            (Workspace::Perform, None, "Perform"),
+                        ] {
+                            let button = id.map_or_else(|| egui::Button::new(label), |id| id.button(&ctx));
+                            let enabled = match id {
+                                Some(id) => self.command_enabled(id, &ctx),
+                                // Perform fills a wide window; smaller ones open
+                                // the Cue Desk from the Sections lane instead.
+                                None => workspace != Workspace::Perform || self.layout.wide_nav,
+                            };
+                            if ui
+                                .add_enabled(enabled, button.selected(current == workspace))
+                                .on_disabled_hover_text("Widen the window to use Perform. Cue in the Sections lane works at any size.")
+                                .clicked()
+                            {
+                                match id {
+                                    Some(id) => self.run_command(id, &ctx, ui_time),
+                                    None => self.switch_workspace(workspace),
                                 }
                                 ui.close();
                             }
                         }
-                        self.command_toggle(ui, Id::Overview, self.transport.show_overview, ui_time);
-                        self.command_toggle(ui, Id::ClockTime, self.transport.show_clock, ui_time);
+                        ui.separator();
+                        // Panels to show or hide.
+                        let inspector_open = *self.inspector_open_mut(compact);
+                        self.command_toggle(ui, Id::Inspector, inspector_open, ui_time);
                         self.command_toggle(ui, Id::SampleBrowser, self.samples.open, ui_time);
                         self.command_toggle(ui, Id::KeyboardPanel, self.layout.show_keyboard_panel, ui_time);
                         self.command_toggle(ui, Id::DevicesUnderEditor, self.layout.devices_under, ui_time);
-                        self.command_toggle(ui, Id::Tips, !self.layout.tips_dismissed, ui_time);
-                        self.command_toggle(ui, Id::ReduceMotion, self.layout.reduce_motion, ui_time);
-                        self.command_item(ui, Id::Appearance, ui_time);
-                        let full = crate::commands::is_full_screen(&ctx);
-                        self.command_toggle(ui, Id::FullScreen, full, ui_time);
+                        self.command_toggle(ui, Id::Overview, self.transport.show_overview, ui_time);
+                        ui.menu_button("Co-Producer", |ui| {
+                            ui.set_min_width(200.0);
+                            if ui.selectable_label(self.coproducer.visible(), "Co-Producer panel").clicked() {
+                                self.coproducer.toggle_panel();
+                                ui.close();
+                            }
+                            for (arrange, label) in [(false, "Clip ideas"), (true, "Arrangement ideas")] {
+                                let active = self.coproducer.ideas_open && self.coproducer.arrangement_open == arrange;
+                                if ui.selectable_label(active, label).clicked() {
+                                    self.coproducer.ideas_open = !active;
+                                    self.coproducer.arrangement_open = arrange;
+                                    if !active {
+                                        self.coproducer.panel_open = false;
+                                    }
+                                    ui.close();
+                                }
+                            }
+                        });
                         ui.separator();
                         self.folders_menu(ui);
-                        if ui.selectable_label(self.desk.open, "Patterns").clicked() {
-                            self.set_desk_open(!self.desk.open);
-                            ui.close();
-                        }
-                        // A submenu, so the menu still fits a laptop screen.
                         ui.menu_button("Layouts", |ui| {
                             ui.set_min_width(200.0);
                             for id in [Id::WorkspaceArrange, Id::WorkspaceEdit, Id::WorkspaceMix, Id::WorkspaceFocus] {
@@ -232,6 +252,21 @@ impl DawApp {
                             ui.label(theme::micro_heading("Saved layouts"));
                             self.saved_layouts_menu(ui);
                         });
+                        ui.separator();
+                        // How everything looks.
+                        self.command_item(ui, Id::Appearance, ui_time);
+                        let zoom = ctx.zoom_factor();
+                        ui.menu_button(format!("Interface Size: {:.0}%", zoom * 100.0), |ui| {
+                            ui.set_min_width(200.0);
+                            for id in [Id::ZoomIn, Id::ZoomOut, Id::ActualSize] {
+                                self.command_item(ui, id, ui_time);
+                            }
+                        });
+                        self.command_toggle(ui, Id::ClockTime, self.transport.show_clock, ui_time);
+                        self.command_toggle(ui, Id::ReduceMotion, self.layout.reduce_motion, ui_time);
+                        self.command_toggle(ui, Id::Tips, !self.layout.tips_dismissed, ui_time);
+                        let full = crate::commands::is_full_screen(&ctx);
+                        self.command_toggle(ui, Id::FullScreen, full, ui_time);
                     });
                     ui.menu_button("Track", |ui| {
                         ui.set_min_width(220.0);
@@ -536,14 +571,10 @@ impl DawApp {
                     };
                     ui.add_space((view_left - left_end).max(8.0));
                     use Workspace::*;
-                    let mut view = if self.bottom_tab == BottomTab::Mixer {
-                        Mix
-                    } else if wide_nav && self.desk.open {
-                        Patterns
-                    } else if self.performing() {
-                        Perform
-                    } else {
-                        Arrange
+                    let mut view = match self.workspace() {
+                        // The two-way switch shows Patterns as part of Arrange.
+                        Patterns if !wide_nav => Arrange,
+                        view => view,
                     };
                     let arrange_tip = Id::Arrangement.hint(&ctx, "Arrangement and clip editor");
                     let mix_tip = Id::Mixer.hint(&ctx, "Mixing console");
@@ -1066,7 +1097,8 @@ mod tests {
         header.app.selected_track_id = Some(43);
         header.app.selected_clip = Some(SelectedClip::Midi(44));
         header.click("View");
-        header.click("Co-Producer clip ideas");
+        header.click("Co-Producer");
+        header.click("Clip ideas");
         assert!(header.app.coproducer.ideas_open);
         header.frame(vec![]);
         let count = |h: &Header| {
@@ -1091,7 +1123,8 @@ mod tests {
         let song = crate::demo::Starter::Song.project();
         header.app.project = song.clone();
         header.click("View");
-        header.click("Co-Producer arrangement");
+        header.click("Co-Producer");
+        header.click("Arrangement ideas");
         assert!(header.app.coproducer.arrangement_open);
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !header.labels().contains(&"Try variation") {
@@ -1127,7 +1160,8 @@ mod tests {
         .unwrap();
         header.app.project = song.clone();
         header.click("View");
-        header.click("Co-Producer arrangement");
+        header.click("Co-Producer");
+        header.click("Arrangement ideas");
         header.click("Energy");
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !header.labels().contains(&"Compare lifts") {
@@ -1159,7 +1193,8 @@ mod tests {
         let song = crate::demo::Starter::Song.project();
         header.app.project = song.clone();
         header.click("View");
-        header.click("Co-Producer arrangement");
+        header.click("Co-Producer");
+        header.click("Arrangement ideas");
         header.click("Transitions");
         let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !header.labels().contains(&"Compare transitions") {
@@ -1183,6 +1218,7 @@ mod tests {
         let mut compact = Header::new(960.);
         compact.click("View");
         compact.click("Co-Producer");
+        compact.click("Co-Producer panel");
         assert!(compact.app.coproducer.panel_open);
         for (width, label) in [(1280., "AI"), (1920., "Co-Producer")] {
             let mut header = Header::new(width);
@@ -1513,5 +1549,45 @@ mod tests {
         assert!(header.labels().contains(&"Overdub"));
         header.click("Monitor input");
         assert!(header.app.recording.monitor_audio);
+    }
+
+    #[test]
+    fn the_view_menu_reaches_all_four_workspaces() {
+        let mut header = Header::new(1440.);
+        for (label, workspace) in [
+            ("Patterns", Workspace::Patterns),
+            ("Mixer", Workspace::Mix),
+            ("Perform", Workspace::Perform),
+            ("Arrangement", Workspace::Arrange),
+        ] {
+            header.click("View");
+            // The header has tabs with the same names, all to the right.
+            let at = header
+                .nodes
+                .iter()
+                .filter(|(text, ..)| text == label || text.starts_with(&format!("{label} Ctrl")))
+                .min_by(|a, b| a.2.left().total_cmp(&b.2.left()))
+                .unwrap_or_else(|| panic!("no {label} in {:?}", header.labels()))
+                .2
+                .center();
+            for event in [
+                egui::Event::PointerMoved(at),
+                press_at(at, true),
+                press_at(at, false),
+            ] {
+                header.frame(vec![event]);
+            }
+            header.frame(vec![]);
+            assert!(header.app.workspace() == workspace, "{label}");
+        }
+    }
+
+    fn press_at(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }
     }
 }

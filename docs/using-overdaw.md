@@ -19,6 +19,8 @@ you see. Double-click a MIDI clip below its title to reveal that point in the
 piano roll. **Link** follows arrangement and cue seeks inside the selected clip.
 The fit button sizes the clip to the available width. Click again to reset zoom.
 In Mixer, the channel width menu offers **Compact**, **Standard** and **Expanded**.
+When the strips leave room, the selected channel's filter and effects open beside
+them, with **EQ** and **Compressor** one click away.
 See the [desktop walkthrough](studio-workflow/README.md) for full-size examples.
 
 ## Start a new song from an existing setup
@@ -114,6 +116,11 @@ and removes the bus together. Stop playback or recording before creating it.
 - Recording over a clip replaces it for that stretch. A clip with the same
   start becomes an earlier take you can switch back to; anything else covered
   is cut or muted, not deleted. MIDI **Overdub** still merges instead.
+- With an audio track selected and no clip, the editor shows the take while you
+  record: its time, input level, loudest point and waveform.
+- Select an audio clip to edit it. Drag the flags at the ends of the waveform for
+  fades. **Strip Silence**, **Normalize** and **Reverse** are above it. **Fit
+  Height** draws a quiet take taller without changing its sound.
 - **Alt+M**, **Alt+S** and **Alt+R** mute, solo and arm the selected track.
   **Ctrl+1** and **Ctrl+2** switch between Arrangement and Mixer, **Ctrl+B**
   opens the Browser and **Ctrl+Shift+E** opens Export.

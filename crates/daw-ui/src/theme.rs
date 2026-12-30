@@ -448,7 +448,7 @@ pub mod role {
     /// The playhead line across the editors and the overview needle.
     pub const PLAYHEAD_LINE: Color32 = Color32::from_rgb(110, 232, 255);
     /// A take being recorded: fill, outline and live waveform.
-    pub const REC_FILL: Color32 = Color32::from_rgb(150, 38, 46);
+    pub const REC_FILL: Color32 = Color32::from_rgb(96, 30, 38);
     pub const REC_EDGE: Color32 = Color32::from_rgb(255, 118, 118);
     pub const REC_WAVE: Color32 = Color32::from_rgb(255, 214, 214);
     /// A clip whose audio file is missing: fill and outline.
@@ -468,12 +468,10 @@ pub mod role {
     pub const OVERVIEW_WINDOW: Color32 = Color32::from_rgb(136, 178, 205);
     /// Drop preview when placing a file in the arrangement (used translucent).
     pub const PLACEMENT: Color32 = Color32::from_rgb(90, 180, 214);
-    /// Audio clip editor: waveform, its well and its outline.
-    pub const WAVEFORM: Color32 = Color32::from_rgb(116, 210, 190);
+    /// The well behind the audio clip editor's waveform.
     pub fn wave_well() -> Color32 {
         super::themes::colors().wave_well
     }
-    pub const WAVE_EDGE: Color32 = Color32::from_rgb(56, 84, 92);
     /// Warp markers.
     pub const WARP: Color32 = Color32::from_rgb(255, 196, 96);
 }
@@ -2198,6 +2196,29 @@ impl Dropdown {
             .map(|inner| inner.inner);
         (response, inner)
     }
+}
+
+/// A window title at the left edge, like every other dialog's. egui centers
+/// title text and has no setting for it, so the text it lays out (which still
+/// names the window for screen readers) is invisible and drawn again here.
+pub fn window_title<'a>(text: impl Into<String>) -> egui::Atoms<'a> {
+    let text = text.into();
+    let shown = text.clone();
+    egui::IntoAtoms::into_atoms((
+        egui::RichText::new(text).color(Color32::TRANSPARENT),
+        egui::Atom::paint(Vec2::ZERO, move |ui, args| {
+            let margin = f32::from(ui.spacing().window_margin.left);
+            let font = egui::TextStyle::Heading.resolve(ui.style());
+            let color = ui.visuals().widgets.active.text_color();
+            let area = ui.max_rect().shrink2(vec2(margin, 0.0));
+            // Leave the close button clear.
+            let mut job = egui::text::LayoutJob::simple_singleline(shown.clone(), font, color);
+            job.wrap = egui::text::TextWrapping::truncate_at_width((area.width() - 28.0).max(40.0));
+            let galley = ui.painter().layout_job(job);
+            let at = pos2(area.left(), args.rect.center().y - galley.size().y * 0.5);
+            ui.painter().galley(at, galley, color);
+        }),
+    ))
 }
 
 /// Clean Material 3 dialog sheet frame (`BG2`, `16 px` radius, `16 px` padding).
