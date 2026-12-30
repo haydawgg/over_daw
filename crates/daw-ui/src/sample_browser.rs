@@ -1,6 +1,7 @@
 //! Docked sample browser: browse configured folders, audition files through
 //! the engine preview path, insert at the playhead, or drag onto the timeline.
 
+pub(crate) mod facts;
 mod presets;
 pub(crate) use presets::PresetSettings;
 
@@ -36,6 +37,9 @@ pub(crate) struct SampleBrowser {
     /// Audition gain for sample previews (0.5 = -6 dB), sent to the engine
     /// as [`Command::SetPreviewGain`].
     pub(crate) preview_gain: f32,
+    /// Audition and add loops at the song's tempo.
+    pub(crate) match_tempo: bool,
+    facts: facts::FactReader,
     pub(crate) open: bool,
     pub(crate) folders: Vec<PathBuf>,
     /// Audio files found under `folders` by the last refresh (sorted).
@@ -91,6 +95,8 @@ impl Default for SampleBrowser {
             preset_settings: Default::default(),
             presets: Default::default(),
             preview_gain: 0.5,
+            match_tempo: true,
+            facts: Default::default(),
             open: false,
             folders: Vec::new(),
             files: Vec::new(),
@@ -154,6 +160,7 @@ impl SampleBrowser {
         let (tx, rx) = mpsc::channel::<(u64, Vec<PathBuf>)>();
         self.scan_rx = Some(rx);
         self.is_scanning = true;
+        self.facts.clear();
         std::thread::spawn(move || {
             let mut files = Vec::new();
             let starter = crate::starter_sounds::folder();
@@ -230,6 +237,13 @@ impl SampleBrowser {
     pub(crate) fn remove_folder(&mut self, folder: &Path) {
         self.folders.retain(|existing| existing != folder);
         self.refresh();
+    }
+
+    /// What fits `path` to the song when it is added, if asked to.
+    pub(crate) fn fit_for(&self, path: &Path) -> Option<daw_transcribe::sample_facts::SampleFacts> {
+        self.match_tempo
+            .then(|| self.facts.get(path).copied())
+            .flatten()
     }
 
     fn filtered(&mut self) -> Arc<[PathBuf]> {
@@ -949,10 +963,15 @@ impl DawApp {
         }
         self.stop_sample_preview();
         self.samples.selected = Some(path.clone());
-        if self
-            .media_loader
-            .request(path.clone(), crate::media::MediaUse::Preview)
-        {
+        let tick = self.transport.playhead_tick;
+        let fit = self.samples.match_tempo.then(|| {
+            let bpm = self.project.tempo_map().bpm_at_tick(tick);
+            (bpm, self.samples.fit_for(&path))
+        });
+        if self.media_loader.request(
+            path.clone(),
+            crate::media::MediaUse::Preview { fit, on_bar: false },
+        ) {
             self.samples.preview_pending = Some(path);
         }
     }
@@ -960,7 +979,8 @@ impl DawApp {
     /// Inserts `path` as a new audio clip at the playhead on the active track.
     fn insert_sample(&mut self, path: PathBuf, ui_time: f64) {
         self.stop_sample_preview();
-        self.import_audio(path, ui_time);
+        let fit = self.samples.fit_for(&path);
+        self.import_sample(path, fit, ui_time);
     }
 
     /// Opens or closes the docked browser, rescanning folders when it opens.
@@ -1191,6 +1211,25 @@ ui.horizontal(|ui| {
                     {
                         self.samples.show_favorites_only = !self.samples.show_favorites_only;
                     }
+                    if ui
+                        .add(
+                            theme::Button::new("Match tempo")
+                                .small()
+                                .toggled(
+                                    self.samples.match_tempo,
+                                    theme::role::ACCENT,
+                                    theme::OnStyle::Tint,
+                                )
+                                .tooltip(
+                                    "Play and add loops at the song's tempo. While the song \
+                                     plays, a loop starts on the next bar",
+                                ),
+                        )
+                        .clicked()
+                    {
+                        self.samples.match_tempo = !self.samples.match_tempo;
+                        self.stop_sample_preview();
+                    }
                     if self.samples.is_scanning {
                         ui.spinner();
                         ui.label(
@@ -1326,6 +1365,10 @@ BrowserTab::Templates => {
                             return;
                         }
                         drawn = rows.start..rows.end.min(files.len());
+                        if self.samples.facts.poll(&files[drawn.clone()]) {
+                            ui.ctx()
+                                .request_repaint_after(std::time::Duration::from_millis(60));
+                        }
                         for path in &files[drawn.clone()] {
                             let is_previewing = self.samples.previewing.as_deref()
                                 == Some(path.as_path())
@@ -1358,12 +1401,46 @@ BrowserTab::Templates => {
                                 {
                                     self.samples.toggle_favorite(path);
                                 }
-                                ui.add(
-                                    egui::Button::selectable(is_selected, label)
-                                        .truncate()
-                                        .sense(egui::Sense::click_and_drag()),
-                                )
-                                .on_hover_text(path.display().to_string())
+                                let facts = self.samples.facts.get(path);
+                                let known = facts
+                                    .map(|f| facts::label(f.bpm, f.key))
+                                    .unwrap_or_default();
+                                let mut room = ui.available_width();
+                                if !known.is_empty() {
+                                    // Right-aligned, with the name in what is left.
+                                    let font = egui::FontId::monospace(10.5);
+                                    let text = ui.painter().layout_no_wrap(
+                                        known,
+                                        font,
+                                        theme::palette::TEXT_MUTED,
+                                    );
+                                    let right = ui.max_rect().right() - 4.0;
+                                    let at = egui::pos2(
+                                        right - text.size().x,
+                                        ui.max_rect().center().y - text.size().y / 2.0,
+                                    );
+                                    ui.painter().galley(at, text, theme::palette::TEXT_MUTED);
+                                    room = at.x - 8.0 - ui.cursor().left();
+                                }
+                                let mut hover = path.display().to_string();
+                                if let Some(facts) = facts {
+                                    if let Some(bpm) = facts.bpm {
+                                        hover += &format!("\n{bpm:.1} BPM");
+                                    }
+                                    if let Some(key) = facts.key {
+                                        hover += &format!("\nKey: {}", key.long());
+                                    }
+                                }
+                                ui.scope(|ui| {
+                                    ui.set_max_width(room);
+                                    ui.add(
+                                        egui::Button::selectable(is_selected, label)
+                                            .truncate()
+                                            .sense(egui::Sense::click_and_drag()),
+                                    )
+                                })
+                                .inner
+                                .on_hover_text(hover)
                             }).inner;
                             if resp.drag_started() || resp.dragged() {
                                 self.samples.selected = Some(path.clone());

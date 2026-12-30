@@ -545,6 +545,12 @@ impl AudioEngine {
         let mut finished = false;
         let (left, right) = (buffer.left_slice(), buffer.right_slice());
         for i in 0..frames {
+            // Waiting for the bar.
+            if self.preview_pos < 0.0 {
+                let next = self.preview_pos + step;
+                self.preview_pos = if next > -0.5 * step { 0.0 } else { next };
+                continue;
+            }
             let index = self.preview_pos.floor() as usize;
             if index + 1 >= total {
                 finished = true;

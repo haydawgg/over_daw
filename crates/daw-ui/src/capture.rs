@@ -86,6 +86,8 @@ pub(crate) enum Scenario {
     /// the strip below, and the library's instruments (one starred, one
     /// recent) docked beside it; the inspector's Instrument tab links there.
     DevicesUnder,
+    /// The browser listing loops with their tempo and key.
+    Loops,
     /// Sound Field with the demo playing, its tracks spread out.
     FieldClash,
     /// The piano roll with its Shape row open.
@@ -142,6 +144,7 @@ impl Capture {
             Ok("tuner") => Scenario::Tuner,
             Ok("vocal-take") => Scenario::VocalTake,
             Ok("devices-under") => Scenario::DevicesUnder,
+            Ok("loops") => Scenario::Loops,
             Ok("field-clash") => Scenario::FieldClash,
             Ok("shape") => Scenario::Shape,
             _ => Scenario::Demo,
@@ -210,6 +213,7 @@ impl Capture {
             Scenario::Recording => 150,
             Scenario::Recorded => 190,
             Scenario::Stretch | Scenario::VocalTake => 90,
+            Scenario::Loops => 200,
             Scenario::Spectrum | Scenario::ExpandedEq | Scenario::Tuner | Scenario::SoundField => {
                 120
             }
@@ -672,6 +676,33 @@ impl DawApp {
                 self.samples.tab = crate::sample_browser::BrowserTab::Instruments;
                 self.samples.favorite_plugins = vec![daw_plugins::DRUMS_ID.to_owned()];
                 self.samples.recent_plugins = vec!["org.overdaw.fm-keys".to_owned()];
+            }
+            Scenario::Loops => {
+                let folder = std::env::temp_dir().join("overdaw-capture-loops");
+                let _ = std::fs::create_dir_all(&folder);
+                let rate = 22_050_u32;
+                for (name, bpm) in [
+                    ("Dusty Break 87bpm", 87.0),
+                    ("Warm Keys 124 BPM Am", 124.0),
+                    ("House Top Loop With A Very Long Name 128bpm F#min", 128.0),
+                    ("Kick 808", 480.0),
+                    ("Unlabelled Beat", 110.0),
+                ] {
+                    let beats = if name.starts_with("Kick") { 1.0 } else { 8.0 };
+                    let samples: Vec<f32> = (0..(beats * 60.0 / bpm * f64::from(rate)) as usize)
+                        .flat_map(|i| {
+                            let beat = f64::from(i as u32) / f64::from(rate) * bpm / 60.0;
+                            let since = beat.fract() * 60.0 / bpm;
+                            let hit = (since * 350.0).sin() * (-since * 18.0).exp();
+                            [0.7 * hit as f32; 2]
+                        })
+                        .collect();
+                    let path = folder.join(format!("{name}.wav"));
+                    let _ = daw_engine::write_recording_wav(&path, rate, &samples);
+                }
+                self.samples.folders = vec![folder.clone()];
+                self.samples.selected = Some(folder.join("Dusty Break 87bpm.wav"));
+                self.set_sample_browser_open(true);
             }
             Scenario::FieldClash => {
                 let places = [(-0.5, 0.6), (0.0, 0.9), (0.25, 1.1)];

@@ -431,6 +431,16 @@ impl AudioEngine {
                     }
                     self.preview_active = true;
                 }
+                Command::PreviewOnBar(audio) => {
+                    if let Some(old) = self.preview.take() {
+                        self.retire_garbage(Garbage::PreviewAudio(old));
+                    }
+                    let step =
+                        f64::from(audio.sample_rate.max(1)) / f64::from(self.sample_rate.max(1));
+                    self.preview_pos = -(self.frames_to_next_bar() as f64) * step;
+                    self.preview_active = true;
+                    self.preview = Some(audio);
+                }
                 Command::PreviewAudio(audio) => {
                     if let Some(old) = self.preview.take() {
                         self.retire_garbage(Garbage::PreviewAudio(old));
@@ -442,6 +452,30 @@ impl AudioEngine {
             }
         }
         self.mixer.refresh_hardware_gates();
+    }
+
+    /// Frames until a new bar of the playing song is heard; `0` when stopped.
+    fn frames_to_next_bar(&self) -> u64 {
+        let song = self.sequencer.render_context();
+        if !song.playing {
+            return 0;
+        }
+        let bars = &self.mixer.signature;
+        let bar = bars.bar_index(self.sequencer.playhead_tick());
+        // The current bar's own start still counts on its first sample.
+        let mut next = [bar, bar + 1]
+            .map(|bar| song.tick_to_sample(bars.bar_tick(bar)))
+            .into_iter()
+            .find(|&at| at >= song.start_sample)
+            .unwrap_or(song.start_sample);
+        if let Some((_, end)) = song
+            .loop_samples()
+            .filter(|&(_, end)| song.start_sample < end)
+        {
+            next = next.min(end);
+        }
+        // The song leaves the mixer this much after its playhead.
+        next - song.start_sample + self.output_latency_frames() as u64
     }
 
     pub(super) fn drain_clap_commands(&mut self) {
