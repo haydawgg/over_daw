@@ -101,6 +101,29 @@ fn a_short_window_keeps_a_visible_track_row_with_or_without_the_cue_desk() {
     }
 }
 
+/// The ruler, sections and tempo rows are laid out apart from the lanes, after
+/// buttons placed by hand in the header column. Bar 1 has to land on the same
+/// pixel in all of them, or every clip looks early or late.
+#[test]
+fn the_ruler_sections_and_tempo_rows_start_exactly_above_the_lanes() {
+    for (width, height) in [(1440., 900.), (1280., 800.), (900., 600.), (600., 480.)] {
+        for tempo in [false, true] {
+            let mut w = Window::new(width, height);
+            w.view(false);
+            w.app.timeline.tempo_lane.visible = tempo;
+            w.settle();
+            let rows = &w.app.timeline.last_bar_one;
+            assert_eq!(rows.len(), if tempo { 4 } else { 2 });
+            for (row, (left, lanes)) in rows.iter().enumerate() {
+                assert!(
+                    (left - lanes).abs() < 0.1,
+                    "{width}x{height} tempo={tempo}: row {row} starts at {left}, the lanes at {lanes}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn release_regression_cue_desk_command_reveals_the_dock() {
     for pattern in [false, true] {

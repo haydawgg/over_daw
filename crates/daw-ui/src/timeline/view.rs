@@ -541,6 +541,9 @@ impl TimelineView {
             if ui.put(tempo_button, tempo).clicked() {
                 self.tempo_lane.visible = !self.tempo_lane.visible;
             }
+            // `put` leaves the cursor at the last button. The ruler starts where
+            // the header column ends, exactly above the lanes.
+            ui.advance_cursor_after_rect(spacer_rect);
 
             let ruler_w = ui.available_width().max(120.0);
             let (r_rect, r_resp) = ui.allocate_exact_size(
@@ -646,6 +649,7 @@ Right-click: set a punch locator or add a marker",
                     self.add_song_section(project, tick, &mut out);
                     *editor_focus = EditorFocus::Timeline;
                 }
+                ui.advance_cursor_after_rect(header);
                 ui.allocate_exact_size(
                     egui::vec2(ruler_viewport_rect.width(), sections_h),
                     // Keyboard targets belong to the sections, not this pointer surface.
@@ -783,6 +787,16 @@ Right-click: set a punch locator or add a marker",
         #[cfg(test)]
         {
             self.last_tracks_viewport = (_tracks.inner_rect, given_bottom);
+            self.last_bar_one = [
+                Some(ruler_viewport_rect),
+                Some(section_response.rect),
+                tempo_response.as_ref().map(|r| r.rect),
+                meter_response.as_ref().map(|r| r.rect),
+            ]
+            .into_iter()
+            .flatten()
+            .map(|row| (row.left(), lanes_viewport.left()))
+            .collect();
         }
         // Scrolled down, the top edge cuts through a track row. A short shade
         // there says "more above" instead of leaving a stray sliver of buttons.

@@ -632,7 +632,7 @@ impl TimelineView {
                     frame.rename_rect = Some(header_rect.intersect(lp.clip_rect()));
                 }
                 lp.with_clip_rect(header_rect).text(
-                    egui::pos2(cr.left() + 6.0, cr.top() + 2.0),
+                    egui::pos2(cr.left() + 6.0, cr.top() + 1.0),
                     egui::Align2::LEFT_TOP,
                     // The note preview already says "MIDI"; the header is for the name.
                     format!("{}{}", if clip.muted { "[Muted] " } else { "" }, clip.name),
@@ -788,7 +788,7 @@ impl TimelineView {
                     });
                 }
                 lp.with_clip_rect(header_rect).text(
-                    egui::pos2(cr.left() + 6.0, cr.top() + 2.0),
+                    egui::pos2(cr.left() + 6.0, cr.top() + 1.0),
                     egui::Align2::LEFT_TOP,
                     title_label,
                     egui::FontId::proportional(12.0),

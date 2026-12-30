@@ -284,6 +284,10 @@ pub struct TimelineView {
     /// arrangement was given, from the last frame (layout tests).
     #[cfg(test)]
     pub(crate) last_tracks_viewport: (egui::Rect, f32),
+    /// Left edge of the ruler, sections and tempo rows, each beside the left
+    /// edge of the lanes they sit above (layout tests).
+    #[cfg(test)]
+    pub(crate) last_bar_one: Vec<(f32, f32)>,
     /// Visible track headers drawn this frame: drop targets for browser
     /// plug-ins and templates. The app clears these each frame.
     pub(crate) header_drop_rects: Vec<(u64, egui::Rect)>,
@@ -366,6 +370,8 @@ impl Default for TimelineView {
             last_lane_rects: Vec::new(),
             #[cfg(test)]
             last_tracks_viewport: (egui::Rect::NOTHING, 0.0),
+            #[cfg(test)]
+            last_bar_one: Vec::new(),
             header_drop_rects: Vec::new(),
             add_track_drop_rect: None,
         }
