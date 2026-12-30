@@ -9,8 +9,11 @@ mod expression;
 pub mod ingest;
 pub mod multi_instrument;
 pub mod musical;
+#[cfg(feature = "neural")]
+pub mod neural;
 pub mod profile;
 pub mod review;
+pub mod sample_facts;
 pub mod soundfont;
 pub mod stems;
 #[cfg(feature = "onnx")]
@@ -24,6 +27,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use daw_core::{ClapPluginConfig, LoopRegion, MidiControlKind, Project, clamp_bpm};
+
+/// File name and SHA-256 of the pitch-tracking model.
+#[must_use]
+pub const fn expression_model() -> (&'static str, &'static str) {
+    (expression::CREPE_MODEL_FILE, expression::CREPE_MODEL_SHA256)
+}
 
 pub use drum_kit::{ExtractedDrumKit, extract_song_drum_kit};
 pub use ingest::{

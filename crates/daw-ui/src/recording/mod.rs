@@ -20,6 +20,7 @@ use crate::recording_journal::{
 use crate::{DawApp, SelectedClip, app_settings};
 
 mod finalize;
+mod ideas;
 mod live_input;
 mod mcp_status;
 mod poll;
@@ -33,6 +34,7 @@ use take_io::*;
 pub(crate) mod tests;
 
 mod phrase_buffer;
+pub(crate) use ideas::IdeaPanel;
 pub(crate) use phrase_buffer::{RetroEvent, RetrospectiveMidiBuffer};
 
 /// Hardware notes from different sources may share a pitch. Local keys

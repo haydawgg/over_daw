@@ -5,7 +5,7 @@ use daw_core::{TempoPoint, clamp_bpm, normalize_tempo_points};
 use super::review::SourceAudio;
 use super::{AudioBuffer, StemKind, StemTranscription, TranscribedNote};
 
-const NOTE_NAMES: [&str; 12] = [
+pub(crate) const NOTE_NAMES: [&str; 12] = [
     "C", "C♯", "D", "E♭", "E", "F", "F♯", "G", "A♭", "A", "B♭", "B",
 ];
 
@@ -80,7 +80,11 @@ pub fn detect_key(stems: &[StemTranscription]) -> Option<KeyEstimate> {
     if total < 0.5 {
         return None;
     }
+    key_of_pitch_classes(&hist)
+}
 
+/// The key whose profile best fits how much of each pitch class sounds.
+pub(crate) fn key_of_pitch_classes(hist: &[f64; 12]) -> Option<KeyEstimate> {
     let corr = |profile: &[f64; 12], root: usize| -> f64 {
         let mean_x = hist.iter().sum::<f64>() / 12.0;
         let mean_y = profile.iter().sum::<f64>() / 12.0;

@@ -148,6 +148,28 @@ impl BatchPreview {
     pub fn changes(&self) -> &[PreviewChange] {
         &self.changes
     }
+    /// A clip-specific approval label is a promise about the entire batch,
+    /// not merely the number of clip rectangles marked on the timeline. Be
+    /// conservative for unfamiliar actions and combined/refined proposals.
+    pub fn exclusively_clip_edits(&self) -> bool {
+        self.combined_range.is_none()
+            && self.original_proposal.is_none()
+            && !self.actions.is_empty()
+            && self.actions.iter().all(|a| match a["tool"].as_str() {
+                Some(
+                    "edit_midi_notes"
+                    | "quantize_notes"
+                    | "transform_notes"
+                    | "edit_midi_expression"
+                    | "write_pitch_glide",
+                ) => true,
+                // Only the local clip fade is guaranteed not to restructure
+                // the timeline, change sources, or extend another clip.
+                Some("edit_audio_clips") => a["args"]["operation"] == "fade",
+                _ => false,
+            })
+    }
+
     pub fn skipped(&self) -> &[String] {
         &self.skipped
     }

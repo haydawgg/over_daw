@@ -129,6 +129,10 @@ jobs:
           test -x squashfs-root/usr/bin/overdaw
           test -x squashfs-root/usr/bin/overdaw-plugin-host
           test -f squashfs-root/usr/share/mime/packages/overdaw.xml
+          # Audio to MIDI with the runtime and models each package installs.
+          dpkg-deb -x "$deb" deb-root
+          python scripts/smoke-neural.py --target ${{ matrix.target }} --exe-dir deb-root/usr/bin
+          python scripts/smoke-neural.py --target ${{ matrix.target }} --exe-dir squashfs-root/usr/bin
 
       - name: Smoke-test the macOS app
         if: runner.os == 'macOS'
@@ -140,6 +144,24 @@ jobs:
           test -x "$app/Contents/MacOS/overdaw-plugin-host"
           lipo -archs "$app/Contents/MacOS/overdaw"
           hdiutil verify dist/${{ matrix.target }}/*.dmg
+          if [ "${{ matrix.target }}" = aarch64-apple-darwin ]; then
+            # A copy: adding the test program breaks the signature's seal.
+            ditto "$app" "$RUNNER_TEMP/OverDAW.app"
+            python scripts/smoke-neural.py --target ${{ matrix.target }} --exe-dir "$RUNNER_TEMP/OverDAW.app/Contents/MacOS"
+          else
+            test ! -e "$app/Contents/Resources/neural"
+          fi
+
+      - name: Smoke-test the Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = Get-Item "dist/${{ matrix.target }}/*-setup.exe"
+          $dir = Join-Path $env:RUNNER_TEMP 'OverDAW'
+          $p = Start-Process $setup.FullName -ArgumentList '/S', "/D=$dir" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "installer exited with $($p.ExitCode)" }
+          python scripts/smoke-neural.py --target ${{ matrix.target }} --exe-dir $dir
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - uses: actions/upload-artifact@v4
         with:

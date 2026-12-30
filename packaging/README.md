@@ -48,8 +48,15 @@ Intel version on an Apple Silicon Mac.
   Steinberg's own license (proprietary or GPLv3), which needs a decision
   before an ASIO build is distributed. Build with `--features daw-ui/asio`
   once that is settled.
-- **Not included anywhere:** the ONNX Runtime audio-to-MIDI backends (the
-  built-in DSP fallbacks are used).
+- **Neural Audio to MIDI** (all but Intel Macs, which ONNX Runtime no longer
+  supports): ONNX Runtime plus three small models, Basic Pitch (notes), OaF
+  Drums and CREPE Tiny (pitch), in a `neural` folder with their licenses.
+  `packaging/neural/manifest.json` pins every file by SHA-256. The runtime is
+  opened on first use; where it cannot load, the built-in detectors are used.
+  `scripts/smoke-neural.py` checks it inside a built package.
+- **Not included anywhere:** HTDemucs stem separation (258 MB, several GB of
+  memory) and the noncommercial MuScriptor and guitar models. Splitting a full
+  song uses the built-in filters. Build with `--features daw-ui/onnx` for these.
 
 ## Opening songs
 

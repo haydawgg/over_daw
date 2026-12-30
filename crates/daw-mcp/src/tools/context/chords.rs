@@ -128,11 +128,14 @@ fn audible_tracks(
     eligible: &[&Track],
     during: [u64; 2],
     include_external: bool,
+    delayed_sinks: &[u64],
+    delayed_master: bool,
 ) -> HashSet<u64> {
     let mut sources = HashMap::<u64, Vec<u64>>::new();
-    let mut sinks = Vec::new();
+    let mut sinks = delayed_sinks.to_vec();
     let mut external_midi = Vec::new();
-    let master_open = level_may_open(&p.master_volume_automation, p.master_volume, Some(during));
+    let master_open = delayed_master
+        || level_may_open(&p.master_volume_automation, p.master_volume, Some(during));
     for &t in eligible {
         // Hardware MIDI uses mute/VCA-mute/solo gates, not the audio fader.
         if include_external && t.midi_output_port.is_some() {
@@ -183,10 +186,9 @@ pub(crate) fn master_route_spans(p: &Project, start: u64, end: u64) -> (RouteSpa
 /// ramp to zero closes at its zero endpoint. Held zero spans stay closed.
 /// Evaluate every gain gate in the same interval (including VCA, return,
 /// send and master), rather than connecting individually open disjoint times.
-fn route_spans(p: &Project, start: u64, end: u64, include_external: bool) -> (RouteSpans, bool) {
+fn route_cuts(p: &Project, start: u64, end: u64) -> (Vec<u64>, bool) {
     const MAX_ROUTE_CUTS: usize = 256;
     const MAX_ROUTE_WORK: usize = 2_000_000;
-    let eligible = eligible_tracks(p);
     let mut cuts = BTreeSet::from([start, end]);
     let mut point_count = 0usize;
     let lanes = std::iter::once(&p.master_volume_automation).chain(p.tracks.iter().flat_map(|t| {
@@ -224,10 +226,16 @@ fn route_spans(p: &Project, start: u64, end: u64, include_external: bool) -> (Ro
     } else {
         cuts.into_iter().collect()
     };
+    (cuts, partial)
+}
+
+fn route_spans(p: &Project, start: u64, end: u64, include_external: bool) -> (RouteSpans, bool) {
+    let (cuts, partial) = route_cuts(p, start, end);
+    let eligible = eligible_tracks(p);
     let mut routes = RouteSpans::new();
     for pair in cuts.windows(2) {
         let (from, to) = (pair[0], pair[1]);
-        for id in audible_tracks(p, &eligible, [from, to - 1], include_external) {
+        for id in audible_tracks(p, &eligible, [from, to - 1], include_external, &[], false) {
             let spans = routes.entry(id).or_default();
             if let Some(last) = spans.last_mut().filter(|last| last.1 == from) {
                 last.1 = to;
@@ -237,6 +245,42 @@ fn route_spans(p: &Project, start: u64, end: u64, include_external: bool) -> (Ro
         }
     }
     (routes, partial)
+}
+
+/// Score evidence needs only a set of possible sources, not a schedule of when
+/// a listener hears them. Walk the bounded gain intervals backwards. An active
+/// bus insert can store input from an earlier interval if that bus could reach
+/// Master later. Only its *input* becomes a possible sink; upstream fader/send
+/// gates must still make a path to it at the same time. Master inserts precede
+/// the Master fader. No assumption is made about a device's actual tail length.
+pub(in crate::tools) fn score_route_ids(p: &Project, start: u64, end: u64) -> Option<HashSet<u64>> {
+    let (cuts, partial) = route_cuts(p, start, end);
+    if partial {
+        return None;
+    }
+    let eligible = eligible_tracks(p);
+    let holders: Vec<_> = eligible
+        .iter()
+        .filter(|t| (t.is_group() || t.is_return()) && t.clap_effects.iter().any(|fx| !fx.bypassed))
+        .map(|t| t.id)
+        .collect();
+    let master_fx = p.master_effects.iter().any(|fx| !fx.bypassed);
+    let mut ids = HashSet::new();
+    let mut delayed_sinks = Vec::new();
+    let mut delayed_master = false;
+    for pair in cuts.windows(2).rev() {
+        let during = [pair[0], pair[1] - 1];
+        let reachable = audible_tracks(p, &eligible, during, false, &delayed_sinks, delayed_master);
+        delayed_sinks = holders
+            .iter()
+            .copied()
+            .filter(|id| reachable.contains(id))
+            .collect();
+        delayed_master |=
+            master_fx && level_may_open(&p.master_volume_automation, p.master_volume, Some(during));
+        ids.extend(reachable);
+    }
+    Some(ids)
 }
 
 pub(in crate::tools) fn harmony(p: &Project, a: &Map<String, Value>) -> Result<Value, String> {

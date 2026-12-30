@@ -292,39 +292,85 @@ fn owned_pressure<'a>(
         .collect()
 }
 
-/// Move key pressure belonging unambiguously to accepted quantized notes,
-/// resolving ownership against the immutable original note gates before any
-/// note moves.
-pub(super) fn move_quantized_pressure(
-    clip: &mut Clip,
+/// Pair each uniquely owned pressure point with its move slot and original
+/// tick offset, before mutating ANY of the original note gates.
+fn start_pressure_pairs(
+    clip: &Clip,
     accepted: &[(usize, u64)],
     track_channel: u8,
-) {
-    let moved: Vec<MovedNote> = accepted
+) -> Vec<(usize, usize, u64)> {
+    let moved: Vec<_> = accepted
         .iter()
         .map(|&(index, _)| MovedNote {
             old: clip.notes[index],
             index,
         })
         .collect();
-    let targets: HashMap<usize, u64> = accepted.iter().copied().collect();
-    let pairs: Vec<(usize, u64)> = owned_pressure(clip, &moved, track_channel)
-        .into_iter()
-        .filter_map(|(point_index, note)| {
-            let new_start = *targets.get(&note.index)?;
-            let offset = clip.control_events[point_index]
-                .tick
-                .saturating_sub(note.old.start_tick);
-            Some((point_index, new_start.saturating_add(offset)))
-        })
+    let slots: HashMap<_, _> = accepted
+        .iter()
+        .enumerate()
+        .map(|(slot, &(note, _))| (note, slot))
         .collect();
-    if pairs.is_empty() {
-        return;
+    owned_pressure(clip, &moved, track_channel)
+        .into_iter()
+        .map(|(point, note)| {
+            (
+                point,
+                slots[&note.index],
+                clip.control_events[point].tick - note.old.start_tick,
+            )
+        })
+        .collect()
+}
+
+fn place_start_pressure(
+    clip: &mut Clip,
+    accepted: &[(usize, u64)],
+    pairs: Vec<(usize, usize, u64)>,
+) {
+    let mut changed = false;
+    for (point, slot, offset) in pairs {
+        let target = accepted[slot].1.saturating_add(offset);
+        if clip.control_events[point].tick != target {
+            clip.control_events[point].tick = target;
+            changed = true;
+        }
     }
-    for (point_index, new_tick) in pairs {
-        clip.control_events[point_index].tick = new_tick;
+    if changed {
+        sort(clip);
     }
-    sort(clip);
+}
+
+pub(super) fn move_start_pressure(clip: &mut Clip, accepted: &[(usize, u64)], ch: u8) {
+    let pairs = start_pressure_pairs(clip, accepted, ch);
+    place_start_pressure(clip, accepted, pairs);
+}
+
+/// Humanize may delay a note that rings past the cycle end, or advance a
+/// note across a partial last repeat. Keep each *played* pressure occurrence
+/// with it: constrain that note's random start rather than losing an event or
+/// inventing another repetition. Already-hidden events remain untouched.
+pub(super) fn humanize_start_pressure(clip: &mut Clip, accepted: &mut [(usize, u64)], ch: u8) {
+    let end = clip.editable_midi_ticks();
+    let tail = if clip.looped {
+        clip.length_ticks % clip.loop_cycle_ticks()
+    } else {
+        0
+    };
+    let mut pairs = start_pressure_pairs(clip, accepted, ch);
+    pairs.retain(|&(point, _, _)| clip.control_events[point].tick < end);
+    for &(point, slot, offset) in &pairs {
+        let target = &mut accepted[slot].1;
+        *target = (*target).min(end.saturating_sub(1).saturating_sub(offset));
+        if tail > 0 && tail < end {
+            if clip.control_events[point].tick < tail {
+                *target = (*target).min(tail.saturating_sub(1).saturating_sub(offset));
+            } else {
+                *target = (*target).max(tail.saturating_sub(offset));
+            }
+        }
+    }
+    place_start_pressure(clip, accepted, pairs);
 }
 
 fn sort(clip: &mut Clip) {
@@ -626,6 +672,107 @@ pub(super) fn copy_time_setups(
         &resume_channels,
     );
     (entry, resume)
+}
+
+/// Move rotates two adjacent spans. At ALL THREE joins, the incoming music
+/// must hear its own channel setup, even when it lived in another clip. Use
+/// the draft *after* splitting so a generated split chase or a user's point
+/// at the seam takes precedence over any additional inferred setup.
+pub(super) fn move_time_setups(
+    original: &Track,
+    moved: &Track,
+    a: u64,
+    b: u64,
+    c: u64,
+) -> Vec<(u64, Vec<MidiControlPoint>)> {
+    let eligible = |p: &MidiControlPoint| p.kind.is_bank_program() || safe_expression(p.kind);
+    if !original
+        .clips
+        .iter()
+        .any(|clip| !clip.muted && clip.start_tick <= c && clip.control_events.iter().any(eligible))
+    {
+        return Vec::new();
+    }
+    // The caller validates the original and rotated project event budgets
+    // before enumeration. Read effective occurrences, not hidden takes or
+    // trimmed/muted points. Stable sort preserves bank/program wire order.
+    let history = |track: &Track| {
+        let mut points = Vec::new();
+        for clip in track
+            .clips
+            .iter()
+            .filter(|clip| !clip.muted && clip.start_tick <= c)
+        {
+            for (point, local) in clip.iter_control_occurrences() {
+                let tick = clip.start_tick.saturating_add(local);
+                if tick <= c && eligible(point) {
+                    points.push(MidiControlPoint { tick, ..*point });
+                }
+            }
+        }
+        points.sort_by_key(|p| p.dispatch_key());
+        points
+    };
+    let before = history(original);
+    if before.is_empty() {
+        return Vec::new();
+    }
+    let after = history(moved);
+    let chan = original.midi_output_channel;
+    let old_starts = [b, a, c];
+    let starts = [a, a + (c - b), c];
+    let mut channels: [BTreeSet<u8>; 3] = Default::default();
+    let mut observe = |t, ch| {
+        if let Some(i) = starts.partition_point(|&start| start <= t).checked_sub(1) {
+            channels[i].insert(ch);
+        }
+    };
+    for clip in moved.clips.iter().filter(|c| !c.muted) {
+        if clip.start_tick.saturating_add(clip.length_ticks) <= a {
+            continue;
+        }
+        for (note, _, t, _) in clip.iter_note_occurrences() {
+            observe(
+                clip.start_tick.saturating_add(t),
+                note.channel.unwrap_or(chan),
+            );
+        }
+        for (p, t) in clip.iter_control_occurrences() {
+            if eligible(p) {
+                observe(clip.start_tick.saturating_add(t), p.channel.unwrap_or(chan));
+            }
+        }
+    }
+    let desired = old_starts.map(|tick| &before[..before.partition_point(|p| p.tick < tick)]);
+    let edge = starts.map(|tick| {
+        &after[after.partition_point(|p| p.tick < tick)..after.partition_point(|p| p.tick <= tick)]
+    });
+    let mut projected = Vec::new();
+    let mut read = 0;
+    let mut joins = Vec::new();
+    for i in 0..3 {
+        let at = after.partition_point(|p| p.tick < starts[i]);
+        projected.extend_from_slice(&after[read..at]);
+        read = at;
+        let mut setup = copy_join_setup(chan, &projected, desired[i], edge[i], &channels[i]);
+        // Never inject setup on an in-use channel if a later seam has no
+        // observed context to restore. In particular don't manufacture bank
+        // zero, program zero, or arbitrary CC defaults at a former song start.
+        for later in i + 1..3 {
+            protect_unknown_resume(
+                chan,
+                &mut setup,
+                desired[later],
+                edge[later],
+                &channels[later],
+            );
+        }
+        if !setup.is_empty() {
+            projected.extend_from_slice(&setup);
+            joins.push((starts[i], setup));
+        }
+    }
+    joins
 }
 
 /// Known channel-wide state which must survive a destructive ripple cut.

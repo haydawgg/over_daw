@@ -4,13 +4,13 @@ For a dry track, choose **Single instrument**, **Vocals / solo melody** or **Dru
 
 ## Beatboxing
 
-Choose **Beatboxing** and record in one go: four kicks, a pause, four snares, a pause, four hi-hats, a pause, then your beat. Pause for at least a second each time. OverDAW compares every later hit with your own sounds instead of with real drums, cuts the examples away and keeps only the beat. It remembers the sounds, so the next recording can go straight to the beat. Teach it again for another person or microphone.
+Choose **Beatboxing (experimental)** and record in one go: four kicks, a pause, four snares, a pause, four hi-hats, a pause, then your beat. Pause for at least a second each time. OverDAW compares every later hit with your own sounds instead of with real drums, cuts the examples away and keeps only the beat. It remembers the sounds, so the next recording can go straight to the beat. Teach it again for another person or microphone.
 
 It names each hit kick, snare or closed hi-hat, one at a time. If two of your sounds are too alike, it says which. So far this is tested on generated sounds only, not measured on real recordings.
 
 ## Quality
 
-- **Standard** uses the built-in detector in a default build. In an ONNX build the default is **Neural**, with **Fast DSP** available to skip neural inference and model downloads.
+- **Standard** uses the built-in detector in a default build. Installed versions (except on Intel Macs) and ONNX builds default to **Neural**, with **Fast DSP** available to skip neural inference. Installers include the models, so nothing is downloaded. Splitting a full song into stems still uses the built-in filters there.
 - **Cross-check** matches attacks one to one with a second, shifted DSP pass. Agreement on timing and duration influences confidence. It blends velocities, checks piano releases and reduces duplicate notes shared across three or more stems. Use **Next low confidence** to inspect uncertain passages. Strength is a ranking signal. Even many flagged notes can be correct.
 - MuScriptor is a separate full-mix mode. It has no isolated instrument audio. Arranged clip transcription uses local DSP.
 

@@ -139,6 +139,7 @@ pub(super) fn inspect(project: &Project, args: &Map<String, Value>) -> Result<Va
         "recording_errors":clip.recording_errors,
         "source_recording_gap_count":clip.recording_gaps.len(),
         "recording_gap_ticks":gaps.iter().take(64).collect::<Vec<_>>(),
+        "recording_gap_ticks_approximate":clip.recording_gap_projection_approximate(&tempo),
         "recording_gap_ticks_more":gaps.len()>64,
         "visible_recording_gap_count":gaps.len(),
         "visible_recording_gap_count_capped":gaps.len()>=4096}),

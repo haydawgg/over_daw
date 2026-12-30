@@ -695,6 +695,9 @@ pub enum Command {
     /// `Some` starts playback from the first frame, `None` stops. A replaced
     /// buffer is retired through [`Garbage::PreviewAudio`].
     PreviewAudio(Option<Arc<DecodedAudio>>),
+    /// Like [`Self::PreviewAudio`], but while the song plays the audition
+    /// waits for the next bar, so a loop lines up with it.
+    PreviewOnBar(Arc<DecodedAudio>),
     /// Switch aligned audition buffers at the current sample, or start if idle.
     SwitchPreview(Arc<DecodedAudio>),
     /// Audition (sample-preview) gain, linear `0.0..=1.5` (UX Batch 2).
@@ -830,6 +833,19 @@ pub const SCOPE_SAMPLES: usize = 128;
 /// low bass note, which at 192 kHz takes all of it.
 pub const ANALYZER_SAMPLES: usize = 16_384;
 
+/// Sound Field's bands and where they meet, in Hz: sub, bass, low mids, mids
+/// and highs.
+pub const FIELD_BANDS: usize = 5;
+pub const FIELD_BAND_EDGES: [f32; FIELD_BANDS + 1] = [30.0, 90.0, 200.0, 500.0, 2_000.0, 8_000.0];
+
+/// One track's loudest mean power per band since the UI last looked,
+/// 0 when nothing was measured.
+#[derive(Debug)]
+struct AtomicFieldBands {
+    track_id: AtomicU64,
+    power_bits: [AtomicU32; FIELD_BANDS],
+}
+
 /// One writer (the audio callback). The UI may see the newest slot
 /// replaced while copying a full history. Timing is advisory and never
 /// used to drive transport or DSP.
@@ -881,6 +897,9 @@ pub struct SharedTelemetry {
     leaked_garbage_count: AtomicU64,
     applied_seek_generation: AtomicU64,
     track_peaks: [AtomicTrackPeak; MAX_TRACKS],
+    /// Sound Field is on screen and wants [`Self::take_field_bands`] fed.
+    field_bands_wanted: AtomicBool,
+    field_bands: [AtomicFieldBands; MAX_TRACKS],
     count_in_beats_left: AtomicU32,
     published_at_ns: AtomicU64,
     block_frames: AtomicU32,
@@ -958,6 +977,11 @@ impl SharedTelemetry {
             leaked_garbage_count: AtomicU64::new(0),
             applied_seek_generation: AtomicU64::new(0),
             track_peaks: std::array::from_fn(|_| AtomicTrackPeak::new()),
+            field_bands_wanted: AtomicBool::new(false),
+            field_bands: std::array::from_fn(|_| AtomicFieldBands {
+                track_id: AtomicU64::new(0),
+                power_bits: std::array::from_fn(|_| AtomicU32::new(0)),
+            }),
             count_in_beats_left: AtomicU32::new(0),
             published_at_ns: AtomicU64::new(0),
             block_frames: AtomicU32::new(0),
@@ -1181,6 +1205,45 @@ impl SharedTelemetry {
         }
         std::sync::atomic::fence(Ordering::Acquire);
         self.scope_seq.load(Ordering::Relaxed) == before
+    }
+
+    /// Turns the per-track band meters on while Sound Field is showing.
+    pub fn set_field_bands_wanted(&self, wanted: bool) {
+        self.field_bands_wanted.store(wanted, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    pub fn field_bands_wanted(&self) -> bool {
+        self.field_bands_wanted.load(Ordering::Relaxed)
+    }
+
+    /// Audio thread: raises `slot`'s band levels to at least `power`.
+    pub fn publish_field_bands(&self, slot: usize, track_id: u64, power: &[f32; FIELD_BANDS]) {
+        let Some(bands) = self.field_bands.get(slot) else {
+            return;
+        };
+        let same = bands.track_id.swap(track_id, Ordering::Relaxed) == track_id;
+        for (bits, power) in bands.power_bits.iter().zip(power) {
+            // Above zero even in silence, so the UI can tell it from no news.
+            // Positive floats sort like their bits.
+            let new = power.clamp(f32::MIN_POSITIVE, 1.0e6).to_bits();
+            if same {
+                bits.fetch_max(new, Ordering::Relaxed);
+            } else {
+                bits.store(new, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// The loudest mean power in each band of `track_id` since the last call,
+    /// or `None` when nothing has been measured since.
+    #[must_use]
+    pub fn take_field_bands(&self, track_id: u64) -> Option<[f32; FIELD_BANDS]> {
+        let bands = (self.field_bands.iter())
+            .find(|b| track_id != 0 && b.track_id.load(Ordering::Relaxed) == track_id)?;
+        let taken: [u32; FIELD_BANDS] =
+            std::array::from_fn(|i| bands.power_bits[i].swap(0, Ordering::Relaxed));
+        (taken.iter().any(|&bits| bits != 0)).then(|| taken.map(f32::from_bits))
     }
 
     /// Appends the selected track's mono post-fader samples to the analyzer

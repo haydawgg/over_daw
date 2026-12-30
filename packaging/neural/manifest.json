@@ -1,0 +1,39 @@
+{
+  "models": [
+    {
+      "file": "nmp.onnx",
+      "url": "https://raw.githubusercontent.com/spotify/basic-pitch/v0.4.0/basic_pitch/saved_models/icassp_2022/nmp.onnx",
+      "sha256": "2c3c1d144bfa61ad236e92e169c13535c880469a12a047d4e73451f2c059a0ec"
+    },
+    {
+      "file": "oaf_drums.onnx",
+      "url": "https://huggingface.co/thebluescreen/oaf-drums-onnx/resolve/771fd5529062b9f6f0b58f01cc4b9819db046f4a/oaf_drums.onnx",
+      "sha256": "23d4b05ce7e9715bdb4396823d68bc886e8a958fa9f6266c0f7132b78098b521"
+    },
+    {
+      "file": "crepe_onnx_tiny.onnx",
+      "url": "https://huggingface.co/UAI-Software/crepe-onnx/resolve/a2ccd23b44e63c48c645c4039c95210dd1dea4d6/crepe_onnx_tiny.onnx",
+      "sha256": "91fc2a0fd10f965dbf7775995daf50e99273caedd7efd00001f23be649da1bc3"
+    }
+  ],
+  "runtime": {
+    "x86_64-pc-windows-msvc": {
+      "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.31.1/onnxruntime-win-x64-1.31.1.zip",
+      "sha256": "5869e26bb25314375f2d5ef1877e3ea06b1543d6c710e6e4a1ec2f7177ab4b2c",
+      "library": "lib/onnxruntime.dll",
+      "installed": "onnxruntime.dll"
+    },
+    "x86_64-unknown-linux-gnu": {
+      "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.31.1/onnxruntime-linux-x64-1.31.1.tgz",
+      "sha256": "c849e36a1ef3e22d4ff217b9d1ce4a3cf5b9467b975610913ae959ad5b16bdc9",
+      "library": "lib/libonnxruntime.so.1.31.1",
+      "installed": "libonnxruntime.so"
+    },
+    "aarch64-apple-darwin": {
+      "url": "https://github.com/microsoft/onnxruntime/releases/download/v1.31.1/onnxruntime-osx-arm64-1.31.1.tgz",
+      "sha256": "2e1344a1926ee50eb25b38153cb6992c3567515aef0e677a1a520a1798896d6f",
+      "library": "lib/libonnxruntime.1.31.1.dylib",
+      "installed": "libonnxruntime.dylib"
+    }
+  }
+}

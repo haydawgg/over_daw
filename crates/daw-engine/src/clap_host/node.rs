@@ -197,7 +197,7 @@ impl ClapAudioNode {
 
     /// Tail of the actual local processor after automation has run. An isolated
     /// shadow has not rendered this audio, so let its controller report instead.
-    pub(super) fn processed_local_tail(&mut self) -> Option<u32> {
+    pub(crate) fn processed_local_tail(&mut self) -> Option<u32> {
         if self.is_isolated() {
             return None;
         }

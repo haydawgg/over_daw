@@ -290,6 +290,7 @@ fn write_snapshot(path: &Path, project: Project) {
     let snapshot = RecoverySnapshot {
         origin: None,
         origin_modified: None,
+        origin_stamp: None,
         project,
     };
     std::fs::write(path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
@@ -411,6 +412,7 @@ fn recovering_a_snapshot_older_than_its_saved_song_restores_an_untitled_copy() {
     let snapshot = RecoverySnapshot {
         origin: Some(song.clone()),
         origin_modified: Some(recorded),
+        origin_stamp: None,
         project: recovered,
     };
     std::fs::write(&old_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
@@ -2001,4 +2003,67 @@ fn partial_export_repair_and_new_complete_render_keep_strict_permissions() {
             .iter()
             .all(|m| !m.starts_with("Exported with gaps"))
     );
+}
+
+#[test]
+fn recovery_preserves_another_writers_same_size_same_time_song_and_allows_a_pure_touch() {
+    let dir = tempfile::tempdir().unwrap();
+    for content_changed in [true, false] {
+        let folder = dir.path().join(if content_changed {
+            "new-content"
+        } else {
+            "touch"
+        });
+        std::fs::create_dir(&folder).unwrap();
+        let song = folder.join("Lantern.overdaw.json");
+        let mut original = Project::demo_4bar();
+        original.name = "Low Lantern".into();
+        original.save_to_file(&song).unwrap();
+        let modified = std::fs::metadata(&song).unwrap().modified().unwrap();
+        let opened = daw_save::FileStamp::read(&song).unwrap();
+        let mut in_memory = original.clone();
+        in_memory.name = "My unsaved strings".into();
+        let old_path = folder.join("session-crash.json");
+        let mut editor = DawApp::new();
+        editor.replace_project(in_memory, Some(song.clone()), true, 0.);
+        editor.doc.on_disk = Some(opened);
+        editor.files.recovery = Some(RecoveryStore::unlocked(old_path.clone(), None));
+        // A sync client publishes another edit before autosave, copying its original mtime.
+        let before = std::fs::read(&song).unwrap();
+        let disk = if content_changed {
+            original.name = "Sky Lantern".into();
+            original.save_to_file(&song).unwrap();
+            let after = std::fs::read(&song).unwrap();
+            assert_eq!(after.len(), before.len());
+            assert_ne!(after, before);
+            after
+        } else {
+            before
+        };
+        let touch_time = if content_changed {
+            modified
+        } else {
+            modified + std::time::Duration::from_secs(5)
+        };
+        std::fs::File::options()
+            .write(true)
+            .open(&song)
+            .unwrap()
+            .set_modified(touch_time)
+            .unwrap();
+        assert!(editor.write_recovery_now(1.));
+        let mut restored = DawApp::new();
+        restored.files.recovery = Some(recovery_with_previous(
+            folder.join("session-next.json"),
+            old_path.clone(),
+        ));
+        restored.restore_recovery_snapshot(&old_path, 0.);
+        assert_eq!(restored.project.name, "My unsaved strings");
+        assert_eq!(
+            restored.doc.path,
+            (!content_changed).then_some(song.clone()),
+            "only changed contents should force Save As, regardless of mtime"
+        );
+        assert_eq!(std::fs::read(&song).unwrap(), disk);
+    }
 }

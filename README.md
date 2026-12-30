@@ -80,6 +80,8 @@ Optional features, passed to `daw-ui`:
 
 - `jack`, `pipewire`, `asio`: extra audio backends.
 - `onnx`: neural stem separation and transcription through ONNX Runtime.
+  Installers use `bundled-neural`: transcription only, with ONNX Runtime and
+  small models as files that `scripts/package.py` adds beside the app.
   `cuda`, `directml`, `coreml`, `rocm` and `migraphx` add GPU providers.
 - `youtube`: import audio from a YouTube or other video URL through `yt-dlp`
   and `ffmpeg`. Off by default; check the site's terms before downloading.
@@ -460,6 +462,10 @@ and removes the bus together. Stop playback or recording before creating it.
   opens the Browser and **Ctrl+Shift+E** opens Export.
 - Window layouts are under **View → Layouts**. Automation write modes and
   MIDI Learn are under **Transport**.
+- The Browser shows each sample's tempo and key where it is sure of them,
+  read from the file name or the sound. With **Match tempo** on, loops play
+  and are added at the song's tempo, and start on the next bar while the
+  song plays.
 - The Browser starts with **Starter Sounds**, drum one-shots rendered by
   OverDAW's own drum synth and yours to use. Remove the folder like any other.
 

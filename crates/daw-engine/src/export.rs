@@ -222,8 +222,8 @@ pub struct ExportConfig {
     /// Container override. `None` keeps the legacy `format` (WAV) behavior.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub container: Option<ExportFormat>,
-    /// When true, extend the export tail to at least the longest CLAP
-    /// `PluginTail` reported by active plug-ins in the rendered graph
+    /// When true, extend the export tail for sounding native synth releases
+    /// and CLAP `PluginTail` reports along the rendered signal paths
     /// (capped at `MAX_AUTO_TAIL_SECS`).
     #[serde(default)]
     pub auto_plugin_tail: bool,
@@ -318,12 +318,16 @@ fn mounted_tail_frames(
     tracks: &[daw_core::Shared<daw_core::Track>],
     plugins: &mut [(u64, Option<u64>, LoadedClapPlugin)],
     cap: u64,
-    mut reported: impl FnMut(u64, &mut LoadedClapPlugin) -> u32,
-) -> u64 {
-    let mut chains = std::collections::HashMap::new();
+    mut chains: std::collections::HashMap<u64, u64>,
+    mut reported: impl FnMut(u64, &mut LoadedClapPlugin) -> Result<u32, ClapHostError>,
+) -> Result<u64, ExportError> {
     let mut master = 0;
     for (id, _, plugin) in plugins {
-        let amount = reported(*id, plugin);
+        let amount = reported(*id, plugin).map_err(|source| ExportError::Clap {
+            track_id: *id,
+            plugin_id: plugin.plugin_id.clone(),
+            source,
+        })?;
         let chain = if *id == daw_core::MASTER_BUS_ID {
             &mut master
         } else {
@@ -331,9 +335,9 @@ fn mounted_tail_frames(
         };
         *chain = add_plugin_tail(*chain, amount, cap);
     }
-    serial_tail_frames(tracks, &chains, cap)
+    Ok(serial_tail_frames(tracks, &chains, cap)
         .saturating_add(master)
-        .min(cap)
+        .min(cap))
 }
 
 impl Default for ExportConfig {
@@ -1633,8 +1637,9 @@ fn render_to_wav_inner(
             &render_project.tracks,
             offline.plugins,
             max_auto_tail_frames,
-            |_, plugin| plugin.tail_frames(),
-        ));
+            Default::default(),
+            |_, plugin| Ok(plugin.tail_frames()),
+        )?);
     }
     if song_frames.saturating_add(tail_frames) > max_wav_frames {
         return Err(ExportError::RangeTooLarge);
@@ -1698,16 +1703,26 @@ fn render_to_wav_inner(
                     end_sample
                 } else {
                     if config.auto_plugin_tail {
+                        // The fallback synth continues feeding its inserts and buses
+                        // after Stop. Count only voices sounding at the range boundary,
+                        // and only on tracks involved in this Master or stem render.
+                        let ids = if rendering_stems {
+                            track_flags.audible_ids
+                        } else {
+                            &master_ids
+                        };
+                        let sources = engine.pending_synth_tails(ids);
                         let actual = mounted_tail_frames(
                             &render_project.tracks,
                             mounted_claps,
                             max_auto_tail_frames,
+                            sources,
                             |id, plugin| {
                                 engine
                                     .processed_local_tail(id, plugin.role)
-                                    .unwrap_or_else(|| plugin.tail_frames())
+                                    .map_or_else(|| plugin.processed_controller_tail(), Ok)
                             },
-                        );
+                        )?;
                         tail_frames = tail_frames.max(actual);
                         let total_frames = song_frames.saturating_add(tail_frames);
                         if total_frames > max_wav_frames {

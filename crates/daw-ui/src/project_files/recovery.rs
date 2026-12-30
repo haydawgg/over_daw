@@ -78,11 +78,11 @@ impl DawApp {
             return true;
         }
         let origin = self.doc.path.clone();
-        let origin_modified = self.doc.on_disk.and_then(|stamp| stamp.modified());
+        let origin_stamp = self.doc.on_disk;
         let Some(recovery) = self.files.recovery.as_mut() else {
             return false;
         };
-        match recovery.start_write(origin, origin_modified, &self.project) {
+        match recovery.start_write(origin, origin_stamp, &self.project) {
             Ok(()) if wait => self.reap_recovery_writer(true, ui_time),
             // Started, but not yet confirmed on disk.
             Ok(()) => false,
@@ -254,7 +254,13 @@ impl DawApp {
         // lands them in safe mode (editing/saving work,
         // playback preparation is withheld).
         let recovered_with_repairs = !repair_notes.is_empty();
-        let on_disk = origin.as_deref().and_then(daw_save::FileStamp::read);
+        // Keep the baseline we actually checked. Re-reading after the check could
+        // bless an intervening write and let the next Save silently replace it.
+        let on_disk = origin.as_deref().and_then(|path| {
+            snapshot
+                .origin_stamp
+                .or_else(|| daw_save::FileStamp::read(path))
+        });
         self.replace_project(sanitized, origin, true, ui_time);
         self.doc.on_disk = on_disk;
         // Clear `previous` *now*: `write_recovery` early-returns while a

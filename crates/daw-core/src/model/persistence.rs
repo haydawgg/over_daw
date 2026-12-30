@@ -143,12 +143,14 @@ impl Project {
         {
             return Vec::new();
         }
-        // Existing audio is musical content too: adopting the imported tempo
-        // would retime its clips and fades even when there are no MIDI notes.
+        // Notes are not the only timed content. Adopting a new conductor
+        // would retime audio and MIDI controller-only performances alike.
         let has_musical_content = self.tracks.iter().any(|t| {
             t.frozen.is_some()
                 || !t.audio_clips.is_empty()
-                || t.clips.iter().any(|c| !c.notes.is_empty())
+                || t.clips
+                    .iter()
+                    .any(|c| !c.notes.is_empty() || !c.control_events.is_empty())
         });
         if !has_musical_content
             && self.signature_points.is_empty()

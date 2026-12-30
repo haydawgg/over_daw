@@ -1006,7 +1006,8 @@ impl DawApp {
         self.files.media_scan = None;
         self.clear_recovery();
         self.release_all_live_inputs();
-        self.retro.clear(); // Track IDs and played positions belong to the old song.
+        self.stop_idea();
+        self.retro.reset(); // Track IDs and played positions belong to the old song.
         self.doc.title_draft = None;
         self.project = project;
         crate::recording::normalize_armed_tracks(&mut self.project);
@@ -2355,17 +2356,17 @@ impl DawApp {
                                 settings_changed |= slider_resp.changed() || field_resp.changed();
                             });
                             ui.horizontal(|ui| {
-                                crate::theme::caption_fixed(ui, "Plugin tail");
+                                crate::theme::caption_fixed(ui, "Auto tail");
                                 settings_changed |= ui
                                     .add(
                                         crate::theme::Switch::new(
                                             &mut export.config.auto_plugin_tail,
                                         )
-                                        .text("Extend for plug-in tails"),
+                                        .text("Include instrument and effect tails"),
                                     )
                                     .on_hover_text(
-                                        "Extend the export to at least the longest tail reported \
-                                         by active plug-ins (capped at 30 s)",
+                                        "Allow ringing instruments and effects to finish: count native synth \
+                                         releases and active plug-in tails along each route (up to 30 s)",
                                     )
                                     .changed();
                             });

@@ -34,8 +34,26 @@ pub(crate) struct RetroEvent {
     pub(super) linear: Option<u64>,
 }
 
+/// A finished phrase, kept so an earlier idea survives the next one.
+#[derive(Debug, Clone)]
+pub(crate) struct Idea {
+    pub(crate) id: u64,
+    /// Notes and controllers in playing order.
+    pub(crate) events: Arc<[RetroEvent]>,
+}
+
+impl Idea {
+    /// When it was last played, on the monotonic input clock.
+    pub(crate) fn ended_ns(&self) -> u64 {
+        self.events.last().map_or(0, |e| e.at_ns)
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct RetrospectiveMidiBuffer {
+    /// Oldest first, at most [`MAX_IDEAS`].
+    ideas: VecDeque<Idea>,
+    next_idea: u64,
     events: VecDeque<RetroEvent>,
     domain: Option<Domain>,
     note_ons: usize,
@@ -46,6 +64,9 @@ pub(crate) struct RetrospectiveMidiBuffer {
 const MAX_EVENTS: usize = 4_096;
 const MAX_AGE_NS: u64 = 60_000_000_000;
 const PHRASE_GAP_NS: u64 = 4_000_000_000;
+const MAX_IDEAS: usize = 24;
+/// Fewer notes than this is a stray key, not an idea.
+const MIN_IDEA_NOTES: usize = 3;
 
 impl RetroEvent {
     fn playable_onset(&self) -> bool {
@@ -86,7 +107,7 @@ impl RetrospectiveMidiBuffer {
             }
         } else {
             if changed {
-                self.clear();
+                self.finish_idea();
             }
             self.domain = Some(pos.domain);
             e.song_tick = pos.song;
@@ -105,7 +126,59 @@ impl RetrospectiveMidiBuffer {
         }
         self.note_ons += usize::from(e.playable_onset());
         self.routed_ons += usize::from(e.routed_onset());
+        let onset = e.playable_onset();
         self.events.push_back(e);
+        // Once a new phrase starts, everything before it is a finished idea.
+        if onset {
+            let start = self.phrase_start(None);
+            if start > 0 {
+                let rest = self.events.split_off(start);
+                let domain = self.domain;
+                self.finish_idea();
+                self.domain = domain;
+                self.note_ons = rest.iter().filter(|e| e.playable_onset()).count();
+                self.routed_ons = rest.iter().filter(|e| e.routed_onset()).count();
+                self.events = rest;
+            }
+        }
+    }
+
+    /// Moves the buffered phrase into the history and starts an empty one.
+    pub(crate) fn finish_idea(&mut self) {
+        if self.note_ons >= MIN_IDEA_NOTES {
+            let idea = self.latest_idea();
+            if self.ideas.len() == MAX_IDEAS {
+                self.ideas.pop_front();
+            }
+            self.next_idea = idea.id;
+            self.ideas.push_back(idea);
+        }
+        self.clear();
+    }
+
+    /// Every idea, newest first, starting with the phrase in the buffer.
+    pub(crate) fn all_ideas(&self) -> Vec<Idea> {
+        let latest = (self.note_ons >= MIN_IDEA_NOTES).then(|| self.latest_idea());
+        latest
+            .into_iter()
+            .chain(self.ideas.iter().rev().cloned())
+            .collect()
+    }
+
+    fn latest_idea(&self) -> Idea {
+        let mut events: Vec<_> = self.events.iter().cloned().collect();
+        unfold(&mut events);
+        Idea {
+            // The id it keeps once it is finished.
+            id: self.next_idea + 1,
+            events: events.into(),
+        }
+    }
+
+    /// Forgets everything, for a different song.
+    pub(crate) fn reset(&mut self) {
+        self.clear();
+        self.ideas.clear();
     }
 
     #[cfg(test)]
@@ -167,6 +240,18 @@ impl RetrospectiveMidiBuffer {
         let floor = last
             .linear
             .map(|t| t.saturating_sub(ticks_per_bar.max(1).saturating_mul(8)));
+        let mut events: Vec<_> = self
+            .events
+            .range(self.phrase_start(floor)..)
+            .cloned()
+            .collect();
+        unfold(&mut events);
+        events
+    }
+
+    /// Index of the first event of the latest phrase, dropping everything
+    /// before `floor` on the unfolded song clock.
+    fn phrase_start(&self, floor: Option<u64>) -> usize {
         // A controller can lead a new phrase. Commit the split only once
         // a playable note follows, and never split across a held key.
         let mut first = 0;
@@ -202,19 +287,16 @@ impl RetrospectiveMidiBuffer {
                 candidate = first;
             }
         }
-        let base = self
-            .events
-            .get(first)
-            .and_then(|e| e.song_tick.zip(e.linear));
-        self.events
-            .range(first..)
-            .cloned()
-            .map(|mut e| {
-                if let Some(((song, linear), t)) = base.zip(e.linear) {
-                    e.song_tick = Some(song.saturating_add(t.saturating_sub(linear)));
-                }
-                e
-            })
-            .collect()
+        first
+    }
+}
+
+/// Lays loop passes out one after another from the first event's position.
+fn unfold(events: &mut [RetroEvent]) {
+    let base = events.first().and_then(|e| e.song_tick.zip(e.linear));
+    for e in events {
+        if let Some(((song, linear), t)) = base.zip(e.linear) {
+            e.song_tick = Some(song.saturating_add(t.saturating_sub(linear)));
+        }
     }
 }

@@ -137,6 +137,12 @@ impl Smoothed {
         self.value = f32::NAN;
     }
 
+    /// Upper bound while this monotonic smoother settles to a fixed target.
+    /// Before the first sample (or after reset), the target is the initial value.
+    pub(crate) fn upper_bound(&self, target: f32) -> f32 {
+        self.value.max(target)
+    }
+
     /// Whether [`Self::next`] with `target` would return the current value
     /// unchanged (the smoother sits at its fixed point), so a whole block
     /// can use that value without stepping per sample.

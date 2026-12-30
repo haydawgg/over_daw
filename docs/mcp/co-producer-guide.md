@@ -49,6 +49,15 @@ can't see what an agent is doing outside the app.
    under the same render rules. Recheck full-mix auditions separately. Access to editing tools is not approval to
    change the song.
 
+**A lost reply does not mean an edit failed.** The live stdio bridge returns
+`outcome_unknown` with `retry_safe: false` if an established connection loses
+or corrupts the completion reply. The operation may have already executed;
+never replay a mutation, Apply, Undo or render solely because that reply was
+lost. Inspect `get_overdaw_context` and `get_session_overview` in the same
+project and reconcile the result; for a bounce inspect `get_last_bounce`.
+`request_not_sent` means the current connection attempt failed before it
+could submit the request, not that an earlier attempt was cancelled.
+
 **Check access first.** Read `access.mode` from `get_overdaw_context` along
 with the current write blocker. In `read_only`, inspect the song. In
 `propose_only`, use `batch` with `dry_run:true` and `keep_previous:true`.
@@ -514,7 +523,13 @@ For `edit_audio_clips`, resize or trim on a warped clip keeps the remaining
 source-to-tick mapping rather than re-stretching its retained performance.
 Pins outside the new window are removed (Undo restores them); when no interior
 pins remain, the resulting linear stretch is represented by Follow Tempo.
-Use the explicit `stretch` operation for intentional new stretch on unwarped clips.
+Use the explicit `stretch` operation for intentional new stretch on unwarped clips. A right-edge resize restores a retained sliced fade toward its original anchor; ordinary unsliced fades remain attached to the edge.
+For linked microphone recordings, inspect `get_clip_edit_scope` first.
+`edit_audio_clips` can split, trim the start, resize, move or mute the entire
+aligned group. Edge edits return every affected track and its resulting clip
+IDs; they reject insufficient alternate-take source, incompatible loop
+pieces, incomplete groups and ambiguous replacements instead of changing
+only one microphone. Other linked clip edits still require the timeline.
 `bounce_and_analyze` writes a new audio file and measures it. It isn't needed
 to inspect the song or list its devices, but run it on every finished beat:
 it carries the `beat_report` of the version it rendered, and its `loudness`

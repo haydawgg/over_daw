@@ -257,6 +257,14 @@ pub const LOOP_BRACKET_H: f32 = 10.0;
 pub mod role {
     use eframe::egui::Color32;
 
+    /// Low to high frequencies. No red: that marks a problem.
+    pub const FREQUENCY_BANDS: [Color32; 5] = [
+        Color32::from_rgb(166, 138, 244),
+        Color32::from_rgb(112, 168, 250),
+        Color32::from_rgb(106, 206, 190),
+        Color32::from_rgb(186, 214, 120),
+        Color32::from_rgb(236, 200, 108),
+    ];
     /// Primary M3 Dark accent (`#8AB4F8` Google Dark Blue).
     pub const ACCENT: Color32 = Color32::from_rgb(138, 180, 248);
     /// Ink on filled Primary buttons (`#062E6F`, WCAG AA/AAA on `ACCENT`).

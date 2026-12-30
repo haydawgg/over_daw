@@ -1,6 +1,7 @@
 //! Optional, user-installed becruily Mel-Band RoFormer guitar checkpoint.
 //! See scripts/prepare-guitar.py for provenance, terms and shape conversion.
-use super::stems::{file_sha256, onnx_impl::ort_environment};
+use super::neural::ort_environment;
+use super::stems::file_sha256;
 use super::{AudioBuffer, Result, check_cancelled, model_cache_dir, msg};
 use rustfft::{FftPlanner, num_complex::Complex32};
 use std::sync::atomic::AtomicBool;

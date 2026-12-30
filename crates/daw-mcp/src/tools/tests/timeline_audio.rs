@@ -846,3 +846,374 @@ fn repitched_audio_edit_keeps_the_original_audio_at_the_cut() {
         }
     }
 }
+
+#[test]
+fn splitting_warped_print_at_pin_keeps_its_audible_timing_through_a_tempo_change() {
+    let tmp = tempfile::tempdir().unwrap();
+    let wav = tmp.path().join("Printed phrase.wav");
+    let sr = 8000;
+    let phrase: Vec<_> = (0..4 * sr)
+        .map(|i| {
+            let t = f64::from(i) / f64::from(sr);
+            (0.3 * (std::f64::consts::TAU * (155. * t + 33. * t * t)).sin()) as f32
+        })
+        .collect();
+    write_test_stereo_wav(&wav, sr, &phrase, &phrase);
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    h.project.transport.bpm = 120.;
+    h.project.tempo_points = vec![daw_core::TempoPoint {
+        tick: 1920,
+        bpm: 60.,
+    }];
+    let t = h.project.add_track("Phrase print").unwrap();
+    let id = h
+        .project
+        .add_audio_clip(t, "Pinned performance", wav.to_string_lossy(), 0, 5760)
+        .unwrap();
+    let clip = h.project.audio_clip_mut(t, id).unwrap();
+    clip.stretch_mode = daw_core::StretchMode::Repitch;
+    clip.source_window_secs = Some(4.);
+    clip.warp_markers = vec![daw_core::WarpMarker {
+        offset_ticks: 3840,
+        source_secs: 3.,
+    }];
+    let original = h.project.clone();
+    let render = |h: &mut TestHost, name: &str| {
+        let out = tmp.path().join(name);
+        call(
+            h,
+            "bounce_and_analyze",
+            json!({"output_path":out,"format":"float32","sample_rate":48000,
+            "range":"song","tail_secs":0,"analyze_tracks":false}),
+        )
+        .unwrap();
+        daw_engine::decode_audio_file(&out)
+            .unwrap()
+            .left_slice()
+            .to_vec()
+    };
+    let before = render(&mut h, "before.wav");
+    let preview = call(
+        &mut h,
+        "batch",
+        json!({"dry_run":true,"actions":[{"tool":"edit_audio_clips",
+        "args":{"operation":"split","track":t,"clip_id":id,"position":"3840t"}}]}),
+    )
+    .unwrap();
+    assert_eq!(h.project, original);
+    call(
+        &mut h,
+        "apply_preview",
+        json!({"preview_id":preview["preview_id"]}),
+    )
+    .unwrap();
+    let after = render(&mut h, "after.wav");
+    // Compare both sides of the tempo boundary, without testing the intentional
+    // edge taper at the split (frame 144,000).
+    assert!(before[1000..142000].iter().any(|s| s.abs() > 0.05));
+    assert_eq!(before.len(), after.len());
+    assert!(
+        before[1000..142000]
+            .iter()
+            .zip(&after[1000..142000])
+            .all(|(a, b)| (a - b).abs() < 2e-5),
+        "split changed audio inside the retained phrase"
+    );
+    call(&mut h, "undo", json!({})).unwrap();
+    assert_eq!(h.project, original);
+}
+
+#[test]
+fn linked_audio_edges_are_atomic_and_return_each_microphones_pieces() {
+    let mut h = TestHost {
+        project: Project::default(),
+        ..TestHost::default()
+    };
+    let pair = ["Close", "Room"].map(|name| {
+        let t = h.project.add_track(name).unwrap();
+        h.project.track_mut(t).unwrap().edit_group = 1;
+        let c = h
+            .project
+            .add_audio_clip(t, name, "print.wav", 1920, 3840)
+            .unwrap();
+        h.project.audio_clip_mut(t, c).unwrap().offset_secs = 1.0;
+        (t, c)
+    });
+    let (t, c) = pair[0];
+    let before = h.project.clone();
+    let split = json!({"track":t,"clip_id":c,"operation":"split","position":{"ticks":2880}});
+    let preview = call(
+        &mut h,
+        "batch",
+        json!({"actions":[{"tool":"edit_audio_clips","args":split}],"dry_run":true}),
+    )
+    .unwrap();
+    assert_eq!(h.project, before);
+    call(
+        &mut h,
+        "apply_preview",
+        json!({"preview_id":preview["preview_id"]}),
+    )
+    .unwrap();
+    for (track, _) in pair {
+        let row = h.project.track(track).unwrap();
+        assert_eq!(row.audio_clips.len(), 2);
+        for clip in &row.audio_clips {
+            assert_eq!(
+                h.project
+                    .linked_audio_members(track, clip.id)
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+    }
+    assert_eq!(h.edits.history().undo_len(), 1);
+    call(&mut h, "undo", json!({})).unwrap();
+    assert_eq!(h.project, before);
+    let result = call(
+        &mut h,
+        "edit_audio_clips",
+        json!({"track":t,"clip_id":c,"operation":"trim_start","position":{"ticks":2880}}),
+    )
+    .unwrap();
+    assert_eq!(result["affected"].as_array().unwrap().len(), 2);
+    for (track, id) in pair {
+        let clip = h.project.audio_clip(track, id).unwrap();
+        assert_eq!((clip.start_tick, clip.length_ticks), (2880, 2880));
+    }
+    call(&mut h, "undo", json!({})).unwrap();
+    assert_eq!(h.project, before);
+    let x = h.project.audio_clip_mut(t, c).unwrap();
+    x.looped = true;
+    x.loop_length_ticks = Some(1920);
+    let mismatched = h.project.clone();
+    assert!(
+        call(
+            &mut h,
+            "batch",
+            json!({"actions":[{"tool":"edit_audio_clips","args":split}],"dry_run":true})
+        )
+        .is_err()
+    );
+    assert!(call(&mut h, "edit_audio_clips", split).is_err());
+    assert_eq!(h.project, mismatched);
+}
+
+#[test]
+fn tempo_edit_cannot_manufacture_a_microphone_link_from_unpaired_prints() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    h.project.transport.bpm = 120.0;
+    let close = h.project.add_track("Near").unwrap();
+    let room = h.project.add_track("Far").unwrap();
+    for id in [close, room] {
+        h.project.track_mut(id).unwrap().edit_group = 1;
+    }
+    let mut add = |track, name, ticks: u64, follow| {
+        let id = h
+            .project
+            .add_audio_clip(track, name, "original.wav", 1920, ticks)
+            .unwrap();
+        let c = h.project.audio_clip_mut(track, id).unwrap();
+        c.follow_tempo = follow;
+        c.source_window_secs = Some(ticks as f64 / 1920.0);
+        id
+    };
+    let a = add(close, "Near performance", 5760, false);
+    let b = add(room, "Not the same performance", 4320, true);
+    let original = h.project.clone();
+    assert!(original.linked_audio_members(close, a).is_none());
+    assert!(original.linked_audio_members(room, b).is_none());
+    for dry in [true, false] {
+        let err = call(
+            &mut h,
+            "batch",
+            json!({"dry_run":dry,"actions":[
+                {"tool":"set_tempo_meter_loop","args":{"bpm":90}}
+            ]}),
+        )
+        .unwrap_err();
+        assert!(err.contains("linked microphones"), "{err}");
+        assert_eq!(h.project, original);
+        assert_eq!(h.edits.history().undo_len(), 0);
+    }
+    assert!(call(&mut h, "set_tempo_meter_loop", json!({"bpm":90})).is_err());
+    assert_eq!(h.project, original);
+    call(&mut h, "set_tempo_meter_loop", json!({"bpm":100})).unwrap();
+    assert!(h.project.linked_audio_members(close, a).is_none());
+    call(&mut h, "undo", json!({})).unwrap();
+    assert_eq!(h.project, original);
+    call(&mut h, "redo", json!({})).unwrap();
+    assert_eq!(h.project.transport.bpm, 100.0);
+}
+
+/// A tempo-split offline repitch must agree with edits and direct playback,
+/// including the silence after the physical recording is exhausted.
+#[test]
+fn repitch_terminal_tempo_span_preview_split_and_eof_match_direct_audio() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("Repitch phrase.wav");
+    let tone: Vec<_> = (0..8 * 48000)
+        .map(|i| {
+            let t = f64::from(i) / 48000.;
+            (0.33 * (std::f64::consts::TAU * (112. * t + 16.5 * t * t)).sin()) as f32
+        })
+        .collect();
+    write_test_stereo_wav(&path, 48000, &tone, &tone);
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    h.project.transport.bpm = 120.;
+    h.project.tempo_points = vec![daw_core::TempoPoint {
+        tick: 1920,
+        bpm: 60.,
+    }];
+    let track = h.project.add_track("Print").unwrap();
+    let id = h
+        .project
+        .add_audio_clip(
+            track,
+            "Tempo-changing phrase",
+            path.to_string_lossy(),
+            0,
+            5760,
+        )
+        .unwrap();
+    let c = h.project.audio_clip_mut(track, id).unwrap();
+    c.follow_tempo = true;
+    c.source_window_secs = Some(3.);
+    c.stretch_mode = daw_core::StretchMode::Repitch;
+    c.offset_secs = 0.25;
+    let bounce = |h: &mut TestHost, label: &str| {
+        let out = tmp.path().join(format!("{label}.wav"));
+        call(h,"bounce_and_analyze",json!({"output_path":out,"format":"float32","sample_rate":48000,"range":"song","tail_secs":0.,"analyze_tracks":false})).unwrap();
+        daw_engine::decode_audio_file(&out)
+            .unwrap()
+            .left_slice()
+            .to_vec()
+    };
+    let compare = |a: &[f32], b: &[f32], lo: usize, hi: usize| {
+        assert_eq!(a.len(), b.len());
+        let max = a[lo..hi]
+            .iter()
+            .zip(&b[lo..hi])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0., f32::max);
+        assert!(
+            max < 2e-5,
+            "retained source has changed: {lo}..{hi}, peak {max}"
+        );
+    };
+    for pitch in [12, -12, 0] {
+        h.project.audio_clip_mut(track, id).unwrap().pitch_semitones = pitch;
+        let original = h.project.clone();
+        let before = bounce(&mut h, &format!("before-{pitch}"));
+        for operation in ["trim_start", "split"] {
+            let preview=call(&mut h,"batch",json!({"dry_run":true,"actions":[{"tool":"edit_audio_clips","args":{"operation":operation,"track":track,"clip_id":id,"position":"3840t"}}]})).unwrap();
+            assert_eq!(h.project, original);
+            call(
+                &mut h,
+                "apply_preview",
+                json!({"preview_id":preview["preview_id"]}),
+            )
+            .unwrap();
+            let after = bounce(&mut h, &format!("{pitch}-{operation}"));
+            compare(&before, &after, 145000, 239000);
+            if operation == "split" {
+                compare(&before, &after, 1000, 143000);
+            }
+            let approved = h.project.clone();
+            call(&mut h, "undo", json!({})).unwrap();
+            assert_eq!(h.project, original);
+            call(&mut h, "redo", json!({})).unwrap();
+            assert_eq!(h.project, approved);
+            h.project = Project::from_json(&h.project.to_json_pretty().unwrap()).unwrap();
+            assert_eq!(
+                bounce(&mut h, &format!("{pitch}-{operation}-reopen")),
+                after
+            );
+            call(&mut h, "undo", json!({})).unwrap();
+            assert_eq!(h.project, original);
+        }
+    }
+    let c = h.project.audio_clip_mut(track, id).unwrap();
+    c.pitch_semitones = 12;
+    c.offset_secs = 5.5;
+    let full = bounce(&mut h, "full-eof");
+    let c = h.project.audio_clip_mut(track, id).unwrap();
+    c.start_tick = 1920;
+    c.length_ticks = 3840;
+    c.offset_secs = 6.5;
+    c.source_window_secs = Some(2.);
+    let reference = bounce(&mut h, "direct-reference");
+    compare(&full, &reference, 49000, 239000);
+    assert!(reference[132000..239000].iter().all(|x| *x == 0.));
+}
+
+#[test]
+fn restoring_a_split_prints_right_edge_restores_its_fade_in_mcp() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    h.project.transport.bpm = 120.0;
+    let track = h.project.add_track("Print").unwrap();
+    let clip = h
+        .project
+        .add_audio_clip(track, "Print", "print.wav", 1920, 7680)
+        .unwrap();
+    h.project
+        .audio_clip_mut(track, clip)
+        .unwrap()
+        .fade_out_ticks = 3840;
+
+    let result = call(
+        &mut h,
+        "edit_audio_clips",
+        json!({
+            "track":track,"clip_id":clip,"operation":"split","position":{"ticks":7680}
+        }),
+    )
+    .unwrap();
+    let right = result["clip_id"].as_u64().unwrap();
+    let left = h.project.audio_clip(track, clip).unwrap();
+    assert_eq!(left.fade_out_offset_ticks, 1920);
+    assert!(left.fade_out_sliced);
+    call(
+        &mut h,
+        "edit_audio_clips",
+        json!({"track":track,"clip_id":right,"operation":"delete"}),
+    )
+    .unwrap();
+    let before = h.project.clone();
+    let preview = call(
+        &mut h,
+        "batch",
+        json!({
+            "dry_run":true,"actions":[{"tool":"edit_audio_clips","args":{
+                "track":track,"clip_id":clip,"operation":"resize","length":{"ticks":7680}
+            }}]
+        }),
+    )
+    .unwrap();
+    assert_eq!(h.project, before);
+    call(
+        &mut h,
+        "apply_preview",
+        json!({"preview_id":preview["preview_id"]}),
+    )
+    .unwrap();
+    let left = h.project.audio_clip(track, clip).unwrap();
+    assert_eq!(left.fade_out_ticks, 3840);
+    assert_eq!(left.fade_out_offset_ticks, 0);
+    assert!(!left.fade_out_sliced);
+    call(&mut h, "undo", json!({})).unwrap();
+    assert_eq!(h.project, before);
+    call(&mut h, "redo", json!({})).unwrap();
+    assert_eq!(
+        h.project
+            .audio_clip(track, clip)
+            .unwrap()
+            .fade_out_offset_ticks,
+        0
+    );
+}
