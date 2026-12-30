@@ -24,6 +24,19 @@ pub struct ImportedMidiTrack {
     pub length_ticks: u64,
 }
 
+impl ImportedMidiTrack {
+    /// Whether the file's EndOfTrack leaves a rest after the last note or
+    /// controller. One MIDI clock (24 per quarter) of slack covers writers
+    /// that put EndOfTrack one tick of their own resolution past that event.
+    pub(crate) fn has_trailing_rest(&self) -> bool {
+        const SLACK: u64 = PPQ as u64 / 24;
+        let last_note = self.notes.iter().map(|n| n.end_tick()).max();
+        let last_control = self.control_events.iter().map(|p| p.tick).max();
+        let content_end = last_note.max(last_control).unwrap_or(0);
+        self.length_ticks > content_end.saturating_add(SLACK)
+    }
+}
+
 /// Parsed contents of a Standard MIDI File rescaled to OverDAW's `960` PPQ.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImportedMidi {
