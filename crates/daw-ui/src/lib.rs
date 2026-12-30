@@ -876,6 +876,7 @@ impl eframe::App for DawApp {
         edits.discrete |= self.accept_browser_drops(&ctx, ui_time);
 
         self.sync_cue_panel();
+        self.sync_sound_field(ui_time);
         let frame_before = self.commit_frame_edits(edits.gesture, edits.discrete);
         self.flush_queued_sync();
         self.apply_mixer_requests(&ctx, ui_time);

@@ -18,9 +18,19 @@ pub(super) struct Source {
     pub(super) vca: bool,
     /// The VCA this track follows, by name.
     pub(super) under_vca: Option<String>,
+    /// Stereo width, `0.0` mono to `2.0`.
+    pub(super) width: f32,
+    /// Plays its own sound, so it can clash and be soloed: not a return, VCA
+    /// or group.
+    pub(super) sounds: bool,
 }
 
-pub(super) const FIELD_HINT: &str = "Left–right: pan · height: level · click overlaps to cycle · drag or use arrows · Shift for fine steps";
+/// Width handles sit this far from the dot at 0%, and this much further for
+/// each 100%.
+const WIDTH_START: f32 = 24.;
+const WIDTH_SPAN: f32 = 22.;
+
+pub(super) const FIELD_HINT: &str = "Left–right: pan · height: level · click overlaps to cycle · drag or use arrows · Shift for fine steps · drag a side handle for width";
 
 impl DawApp {
     pub(super) fn field_sources(&self) -> Vec<Source> {
@@ -61,6 +71,8 @@ impl DawApp {
                     level_read,
                     peak: l.max(r),
                     vca,
+                    width: t.stereo_width,
+                    sounds: t.accepts_clips() || t.is_frozen(),
                     under_vca: t
                         .vca
                         .and_then(|id| self.project.track(id))
@@ -140,11 +152,37 @@ impl DawApp {
         }
     }
 
+    /// Stereo width, kept live like the inspector's slider.
+    pub(super) fn set_field_width(&mut self, id: u64, width: f32) {
+        let Some(t) = self
+            .project
+            .track_mut(id)
+            .filter(|t| !t.is_vca() && !t.is_frozen())
+        else {
+            return;
+        };
+        t.stereo_width = width.clamp(0., 2.);
+        let command = Command::SetTrackUtility {
+            track_id: id,
+            trim_db: t.input_trim_db,
+            phase_invert: t.phase_invert,
+            stereo_width: t.stereo_width,
+        };
+        self.send_command(command);
+    }
+
     pub(super) fn sound_field(&mut self, ui: &mut egui::Ui, time: f64, edits: &mut FrameEdits) {
         let sources = self.field_sources();
         if sources.is_empty() {
             ui.label("Add a track to place it in the stereo field.");
             return;
+        }
+        self.live_views.field_drawn = true;
+        if let Some(channels) = &self.audio.engine {
+            let ids: Vec<_> = sources.iter().filter(|s| s.sounds).map(|s| s.id).collect();
+            self.live_views
+                .clash
+                .update(&channels.telemetry, &ids, time);
         }
         let selected = self.field_source(&sources);
         let reveal = self.live_views.field_selection != selected;
@@ -239,6 +277,25 @@ impl DawApp {
             );
         }
         let dots = dot_positions(plot, sources);
+        let clashes = self.field_clashes(sources);
+        for clash in &clashes {
+            let at = |id| sources.iter().position(|s| s.id == id).map(|i| dots[i]);
+            if let (Some(a), Some(b)) = (at(clash.tracks.0), at(clash.tracks.1)) {
+                let color = theme::role::DANGER;
+                let glow = 0.10 + 0.16 * clash.strength;
+                for p in [a, b] {
+                    painter.circle_filled(
+                        p,
+                        30. + 12. * clash.strength,
+                        color.gamma_multiply(glow),
+                    );
+                }
+                painter.line_segment(
+                    [a, b],
+                    (1.5 + 2. * clash.strength, color.gamma_multiply(0.7)),
+                );
+            }
+        }
         field_labels(&painter, plot, sources, &dots, source);
         for selected in [false, true] {
             for (n, s) in sources
@@ -280,6 +337,19 @@ impl DawApp {
                         (1., c.gamma_multiply(0.65)),
                     );
                 }
+                if s.sounds && !s.muted {
+                    self.band_halo(&painter, p, r + 8., s.id);
+                }
+                if selected && !s.fixed {
+                    for handle in width_handles(p, s.width) {
+                        painter.line_segment([p, handle], (2., FIELD.gamma_multiply(0.6)));
+                        painter.rect_filled(
+                            Rect::from_center_size(handle, vec2(5., 16.)),
+                            2.,
+                            FIELD,
+                        );
+                    }
+                }
                 painter.circle(p, r, bg, Stroke::new(if selected { 2. } else { 1. }, c));
                 painter.text(
                     p,
@@ -290,7 +360,56 @@ impl DawApp {
                 );
             }
         }
-        if response.clicked() || response.drag_started() {
+        // The selected source's width handles, ahead of the dots.
+        let width_id = response.id.with("width");
+        let handles = (sources.iter().zip(&dots))
+            .find(|(s, _)| Some(s.id) == source && !s.vca && !s.fixed)
+            .map(|(s, p)| (s, *p, width_handles(*p, s.width)));
+        let on_handle = |pos: Pos2| {
+            handles.as_ref().is_some_and(|(_, _, ends)| {
+                ends.iter()
+                    .any(|h| (h.x - pos.x).abs() <= 6. && (h.y - pos.y).abs() <= 11.)
+            })
+        };
+        let pointer = ui.input(|i| i.pointer.press_origin());
+        let mut sizing = ui.ctx().data(|d| d.get_temp::<u64>(width_id));
+        if response.drag_started()
+            && pointer.is_some_and(on_handle)
+            && let Some((s, ..)) = &handles
+        {
+            sizing = Some(s.id);
+            ui.ctx().data_mut(|d| d.insert_temp(width_id, s.id));
+        }
+        if let (Some(id), Some((s, p, _)), Some(pos)) =
+            (sizing, &handles, response.interact_pointer_pos())
+            && s.id == id
+            && response.dragged()
+        {
+            self.set_field_width(id, width_at(*p, pos));
+            edits.gesture = true;
+        }
+        if response.drag_stopped() {
+            ui.ctx().data_mut(|d| d.remove::<u64>(width_id));
+        }
+        let pointed = response.hover_pos().filter(|_| !response.dragged());
+        if pointed.is_some_and(on_handle) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        let under = pointed
+            .and_then(|p| hit_source(sources, &dots, p, source, false))
+            .map(|i| &sources[i])
+            .filter(|s| s.sounds);
+        self.live_views.hovered = under.map(|s| match self.live_views.hovered {
+            Some((id, since)) if id == s.id => (id, since),
+            _ => (s.id, time),
+        });
+        if under.is_some() && self.live_views.solo_on_hover {
+            ui.request_repaint();
+        }
+        if sizing.is_none()
+            && !pointer.is_some_and(on_handle)
+            && (response.clicked() || response.drag_started())
+        {
             let hit = ui
                 .input(|i| i.pointer.press_origin())
                 .or(response.interact_pointer_pos());
@@ -364,6 +483,44 @@ impl DawApp {
         ui.label(hint);
     }
 
+    /// The worst clashes now, between sources that can be told apart.
+    fn field_clashes(&self, sources: &[Source]) -> Vec<super::clash::Clash> {
+        self.live_views
+            .clash
+            .clashes(|id| sources.iter().find(|s| s.id == id).map_or(0., |s| s.pan))
+    }
+
+    /// Five arcs round a dot, low to high from the left: brighter is louder.
+    fn band_halo(&self, painter: &egui::Painter, centre: Pos2, radius: f32, id: u64) {
+        let Some(levels) = self.live_views.clash.levels(id) else {
+            return;
+        };
+        for (band, (power, color)) in levels
+            .iter()
+            .zip(crate::theme::role::FREQUENCY_BANDS)
+            .enumerate()
+        {
+            let strength = ((super::clash::db(*power) + 55.) / 40.).clamp(0., 1.);
+            if strength <= 0. {
+                continue;
+            }
+            let start = std::f32::consts::PI * (1. + band as f32 / 5.) + 0.05;
+            let points = (0..=8)
+                .map(|i| {
+                    let angle = start + (std::f32::consts::PI / 5. - 0.1) * i as f32 / 8.;
+                    centre + radius * vec2(angle.cos(), angle.sin())
+                })
+                .collect();
+            painter.add(egui::Shape::line(
+                points,
+                Stroke::new(
+                    1.5 + 2.5 * strength,
+                    color.gamma_multiply(0.25 + 0.75 * strength),
+                ),
+            ));
+        }
+    }
+
     fn field_controls(
         &mut self,
         ui: &mut egui::Ui,
@@ -393,6 +550,31 @@ impl DawApp {
                     }
                 });
             });
+        let clashes = self.field_clashes(sources);
+        if !clashes.is_empty() {
+            ui.separator();
+            eyebrow(ui, "SHARING SPACE", theme::role::DANGER);
+            let name = |id| {
+                let found = sources.iter().find(|s| s.id == id);
+                found.map_or("", |s| s.name.as_str())
+            };
+            for clash in &clashes {
+                ui.add(
+                    egui::Label::new(format!(
+                        "{} + {} · {}",
+                        name(clash.tracks.0),
+                        name(clash.tracks.1),
+                        super::clash::band_name(clash.band)
+                    ))
+                    .truncate(),
+                )
+                .on_hover_text(if clash.band < 2 {
+                    "Both are loud here at once. Lower one, cut it here with EQ, or give them different beats"
+                } else {
+                    "Both are loud here at once. Pan them apart, lower one, or cut one here with EQ"
+                });
+            }
+        }
         let Some(s) = sources.iter().find(|s| Some(s.id) == source) else {
             ui.label("Select a track to place it.");
             return;
@@ -468,7 +650,31 @@ impl DawApp {
                 self.set_field_mix(s.id, None, Some(mixer::db_to_gain(db)), time);
             }
             track_slider_undo(&r, &mut edits.gesture, &mut edits.discrete);
+            if !s.vca {
+                let width_label = ui.label("Width");
+                let mut width = s.width * 100.;
+                let (exact, shown) = (f64::from(width), format!("{width:.0} %"));
+                let r = ui
+                    .add_enabled(
+                        !s.fixed,
+                        crate::theme::ValueSlider::new(&mut width, 0.0..=200.)
+                            .step_by(1.)
+                            .custom_formatter(|v, _| format!("{v:.0} %"))
+                            .custom_parser(theme::keep_unedited(exact, shown, |text| {
+                                text.trim().trim_end_matches('%').trim().parse().ok()
+                            })),
+                    )
+                    .labelled_by(width_label.id);
+                if r.changed() {
+                    self.set_field_width(s.id, width / 100.);
+                }
+                track_slider_undo(&r, &mut edits.gesture, &mut edits.discrete);
+            }
             ui.horizontal_wrapped(|ui| {
+                ui.toggle_value(&mut self.live_views.solo_on_hover, "Solo on hover")
+                    .on_hover_text(
+                        "Point at a source to hear it alone. Your solo buttons don't change",
+                    );
                 if ui
                     .button(if s.muted {
                         "Unmute source"
@@ -542,6 +748,11 @@ fn field_labels(
             )
         })
         .collect();
+    // The selected source's width handles need their room too.
+    if let Some((s, p)) = (sources.iter().zip(dots)).find(|(s, _)| Some(s.id) == selected && !s.vca)
+    {
+        used.push(Rect::from_points(&width_handles(*p, s.width)).expand2(vec2(5., 9.)));
+    }
     for priority in [true, false] {
         for (s, p) in sources
             .iter()
@@ -626,6 +837,15 @@ pub(super) fn hit_source(
         current = next;
     }
     Some(nearest)
+}
+
+fn width_handles(dot: Pos2, width: f32) -> [Pos2; 2] {
+    let reach = vec2(WIDTH_START + WIDTH_SPAN * width, 0.);
+    [dot - reach, dot + reach]
+}
+
+fn width_at(dot: Pos2, pointer: Pos2) -> f32 {
+    (((pointer.x - dot.x).abs() - WIDTH_START) / WIDTH_SPAN).clamp(0., 2.)
 }
 
 fn point(r: Rect, pan: f32, gain: f32) -> Pos2 {

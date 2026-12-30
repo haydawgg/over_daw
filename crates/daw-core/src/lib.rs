@@ -25,11 +25,11 @@ pub mod voice;
 
 pub use command::{
     ANALYZER_SAMPLES, AudioClipSchedule, CHASE_CHECKPOINT_EVENTS, Command, ControlChaseIndex,
-    ControlEvent, DecodedAudio, Garbage, LiveMidiEvent, MappedChannels, MidiOutPacket, NoteEvent,
-    NoteEventKind, ParamAutomation, PreparedAudioClips, PreparedSequence, SCOPE_SAMPLES,
-    ScheduledAudioClip, SendAutomation, SequenceData, SequenceNoteIndex, SharedTelemetry,
-    TaggedMidiEvent, TelemetryBlockExtras, TelemetrySnapshot, TrackAutomation, TrackModulatorSet,
-    TrackPeakSnapshot, TrackSendTable, monotonic_ns,
+    ControlEvent, DecodedAudio, FIELD_BAND_EDGES, FIELD_BANDS, Garbage, LiveMidiEvent,
+    MappedChannels, MidiOutPacket, NoteEvent, NoteEventKind, ParamAutomation, PreparedAudioClips,
+    PreparedSequence, SCOPE_SAMPLES, ScheduledAudioClip, SendAutomation, SequenceData,
+    SequenceNoteIndex, SharedTelemetry, TaggedMidiEvent, TelemetryBlockExtras, TelemetrySnapshot,
+    TrackAutomation, TrackModulatorSet, TrackPeakSnapshot, TrackSendTable, monotonic_ns,
 };
 /// The undo stack moved under [`edit`]; this path stays for existing users.
 pub use edit::history;

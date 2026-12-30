@@ -27,6 +27,7 @@ use crate::sequencer::{AudioRenderContext, NoteSink, Sequencer};
 use crate::synth::{NoteSource, Synth};
 
 mod automation;
+mod bands;
 mod channel;
 mod chunk;
 mod clip_render;
@@ -509,6 +510,7 @@ struct TrackMixer {
     /// starts a new one). See [`CONTROL_BLOCK_FRAMES`].
     control_frames_left: usize,
     telemetry: Arc<SharedTelemetry>,
+    field_bands: bands::BandMeters,
     scope_scratch: [f32; SCOPE_SAMPLES],
     /// Samples accumulated into `scope_scratch` for the current outer chunk
     /// (sequencer sub-slices append at this offset; see `publish_scope_chunk`).
