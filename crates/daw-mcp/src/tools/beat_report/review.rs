@@ -15,7 +15,18 @@ fn cue(
 }
 
 /// Evidence must belong to the bounce (including a loop that starts mid-bar), not the whole project.
+#[cfg(test)]
 pub(crate) fn score_cues(p: &Project, start: u64, end: u64) -> (Vec<Value>, bool) {
+    review_events(p, start, end, &Value::Null, None, &mut Value::Null)
+}
+pub(crate) fn review_events(
+    p: &Project,
+    start: u64,
+    end: u64,
+    intent: &Value,
+    reference: Option<u64>,
+    details: &mut Value,
+) -> (Vec<Value>, bool) {
     if start >= end {
         return (vec![], false);
     }
@@ -38,6 +49,7 @@ pub(crate) fn score_cues(p: &Project, start: u64, end: u64) -> (Vec<Value>, bool
         .take(128)
         .flat_map(|t| collect(t, &g, &mut budget))
         .collect();
+    *details = musicianship(p, &g, &parts, intent, reference);
     let mut out = vec![];
     let (section_cues, section_limit) = crate::tools::arrangement::review(p, start, end);
     let mut kicks: Vec<_> = parts
@@ -197,4 +209,199 @@ pub(crate) fn score_cues(p: &Project, start: u64, end: u64) -> (Vec<Value>, bool
                 .iter()
                 .any(|(r, n)| parts.iter().filter(|p| p.role == *r).count() > *n),
     )
+}
+
+fn musicianship(
+    p: &Project,
+    g: &Grid,
+    parts: &[Part<'_>],
+    intent: &Value,
+    reference: Option<u64>,
+) -> Value {
+    let tempo = p.tempo_map();
+    let meter = p.signature_map();
+    let offset = |t: u64| {
+        let begin = meter.bar_tick(meter.bar_index(t));
+        let step = (t - begin + STEP / 2) / STEP;
+        let snapped = begin + step * STEP;
+        ((tempo.tick_to_seconds(t) - tempo.tick_to_seconds(snapped)) * 10000.).round() / 10.
+    };
+    let mean = |values: &[f64]| {
+        (!values.is_empty())
+            .then(|| (values.iter().sum::<f64>() * 10. / values.len() as f64).round() / 10.)
+    };
+    let baseline = mean(
+        &parts
+            .iter()
+            .filter(|t| Some(t.track.id) == reference)
+            .flat_map(|t| t.events.iter())
+            .filter(|e| e.attack)
+            .map(|e| offset(e.start))
+            .collect::<Vec<_>>(),
+    );
+    let mut groove = vec![];
+    let mut textures = vec![];
+    let mut drumming = BTreeMap::new();
+    let mut bars = vec![BTreeSet::new(); g.count()];
+    let mut section_offsets = vec![vec![]; g.count()];
+    let mut focus = vec![];
+    for t in parts {
+        let mut by_instrument: BTreeMap<&str, Vec<&Ev>> = BTreeMap::new();
+        let mut repeats = 0;
+        let mut longest = 0;
+        let mut previous = 0;
+        for (i, &code) in t.bars.iter().enumerate() {
+            if code != 0 {
+                bars[i].insert(t.track.id);
+                repeats = if code == previous { repeats + 1 } else { 1 };
+                longest = longest.max(repeats);
+            }
+            previous = code;
+        }
+        let mut hits = BTreeMap::<(u8, u8), usize>::new();
+        for e in t.events.iter().filter(|e| e.attack) {
+            let class = if t.role == Role::Drums {
+                e.drum()
+            } else {
+                t.role.label()
+            };
+            by_instrument.entry(class).or_default().push(e);
+            *hits.entry((e.pitch, e.velocity)).or_default() += 1;
+            if t.role == Role::Drums {
+                drumming.entry(class).or_insert_with(Vec::new).push(e.start);
+            }
+            section_offsets[g.index(e.start)].push(offset(e.start));
+        }
+        textures.push(json!({"track_id":t.track.id,"role":t.role.label(),"longest_identical_active_bars":longest,
+            "unique_active_bars":t.bars.iter().filter(|&&b|b!=0).collect::<BTreeSet<_>>().len(),
+            "most_repeated_key_velocity_count":hits.values().max(),
+            "interpretation":"Repeated MIDI triggers can still use different samples, automation or processing."}));
+        for (class, events) in by_instrument {
+            let mut offsets = events.iter().map(|e| offset(e.start)).collect::<Vec<_>>();
+            let offbeats = events
+                .iter()
+                .filter(|e| {
+                    ((e.start - meter.bar_tick(meter.bar_index(e.start)) + STEP / 2) / STEP) % 2
+                        == 1
+                })
+                .map(|e| offset(e.start))
+                .collect::<Vec<_>>();
+            let mut bar_times = BTreeMap::<u64, Vec<u64>>::new();
+            for ev in &events {
+                let bar = meter.bar_index(ev.start);
+                bar_times
+                    .entry(bar)
+                    .or_default()
+                    .push(ev.start - meter.bar_tick(bar));
+            }
+            let mut patterns = BTreeMap::new();
+            for times in bar_times.values_mut() {
+                times.sort_unstable();
+                *patterns.entry(times.as_slice()).or_insert(0usize) += 1;
+            }
+            let mut velocities = events.iter().map(|e| e.velocity).collect::<Vec<_>>();
+            velocities.sort_unstable();
+            offsets.sort_by(f64::total_cmp);
+            let quantized = offsets.iter().filter(|&&o| o == 0.).count();
+            if events.len() >= 8
+                && quantized == events.len()
+                && intent["groove"]
+                    .as_str()
+                    .is_some_and(|s| s.to_lowercase().contains("loose"))
+            {
+                focus.push(json!({"category":"groove","track_id":t.track.id,"instrument":class,"on_grid":quantized,"listen_for":"Compare the exact grid against the requested loose pocket. Preserve intentional anchors."}));
+            }
+            let center = mean(&offsets);
+            groove.push(json!({"track_id":t.track.id,"instrument":class,"attacks":events.len(),"grid_hits":quantized,
+                "offset_ms_p10_median_p90":[offsets[offsets.len()/10],offsets[offsets.len()/2],offsets[offsets.len()*9/10]],
+                "unique_active_bar_rhythms":patterns.len(),"most_repeated_bar_rhythm_count":patterns.values().max(),
+                "mean_offset_ms":center,"off_sixteenth_mean_ms":mean(&offbeats),"reference_difference_ms":center.zip(baseline).map(|(a,b)|a-b),
+                "velocity_min_median_max":[velocities[0],velocities[velocities.len()/2],velocities.last()],
+                "quiet_attack_examples_ticks":events.iter().filter(|e|u16::from(e.velocity)*2<u16::from(velocities[velocities.len()/2])).take(8).map(|e|e.start).collect::<Vec<_>>()}));
+        }
+    }
+    for times in drumming.values_mut() {
+        times.sort_unstable();
+    }
+    let mut gaps = vec![];
+    if let (Some(k), Some(s)) = (drumming.get("kick"), drumming.get("snare")) {
+        for &snare in s {
+            if let Some(i) = k.partition_point(|&t| t <= snare).checked_sub(1) {
+                gaps.push((tempo.tick_to_seconds(snare) - tempo.tick_to_seconds(k[i])) * 1000.);
+            }
+        }
+    }
+    let mut transitions = vec![];
+    let mut prev = BTreeSet::new();
+    for (i, active) in bars.iter().enumerate() {
+        if *active != prev {
+            transitions.push(json!({"tick":g.starts[i],"active":active.len(),"enter":active.difference(&prev).collect::<Vec<_>>(),"exit":prev.difference(active).collect::<Vec<_>>()}));
+            prev = active.clone();
+        }
+    }
+    let mut sections = vec![];
+    let mut entries = vec![];
+    for s in p
+        .sections()
+        .into_iter()
+        .filter(|s| s.start_tick < g.end() && s.end_tick > g.begin())
+        .take(64)
+    {
+        let x = s.start_tick.max(g.begin());
+        let y = s.end_tick.min(g.end());
+        let i = g.index(x);
+        let j = g.index(y - 1) + 1;
+        let offsets = section_offsets[i..j]
+            .iter()
+            .flatten()
+            .copied()
+            .collect::<Vec<_>>();
+        let density = bars[i..j].iter().map(BTreeSet::len).sum::<usize>() as f64 / (j - i) as f64;
+        let peak = bars[i..j].iter().map(BTreeSet::len).max();
+        let melodic = parts
+            .iter()
+            .filter(|t| t.role == Role::Melodic && t.bars[i..j].iter().any(|&b| b != 0))
+            .map(|t| t.track.id)
+            .collect::<BTreeSet<_>>();
+        sections.push(json!({"name":s.name,"range_ticks":[x,y],"mean_active_tracks":density,"peak_tracks":peak,"mean_offset_ms":mean(&offsets),"attacks":offsets.len(),
+            "melodic_track_ids":melodic,"empty_bars":bars[i..j].iter().filter(|v|v.is_empty()).count()}));
+        if s.name.to_lowercase().contains("verse") || intent["vocal_style"].is_string() {
+            entries.push(json!({"section":s.name,"tick":x,"active_at_entry_bar":bars[i],"melodic_parts":melodic.len()}));
+        }
+    }
+    if intent["desired_density"] == "sparse"
+        && let Some(top) = sections.iter().max_by(|a, b| {
+            a["mean_active_tracks"]
+                .as_f64()
+                .partial_cmp(&b["mean_active_tracks"].as_f64())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+    {
+        focus.push(json!({"category":"arrangement","section":top["name"],"mean_active_tracks":top["mean_active_tracks"],"listen_for":"Check breathing room in the busiest section against the sparse brief."}));
+    }
+    json!({"intent":intent,"priorities":focus,"groove":{"instruments":groove,"reference_track":reference,"reference_mean_ms":baseline,"mean_snare_after_kick_ms":mean(&gaps)},
+    "arrangement":{"sections":sections,"activity_changes":transitions},"sound_design":textures,
+    "vocal_readiness":{"entry_windows":entries,"scope":"Section entries are proxies. Check center-band profiles with the intended voice."},
+    "limits":"Written attack times against straight sixteenths. Section counts use intersecting bars and include audio placements. Roles and quiet accents are inferred. Repetition and syncopation are descriptive."})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn intent_and_reference_change_focus_without_grading() {
+        let p = Project::demo_4bar();
+        let mut details = Value::Null;
+        review_events(
+            &p,
+            0,
+            p.content_end_tick(),
+            &json!({"groove":"loose","vocal_style":"rap","desired_density":"sparse"}),
+            Some(p.tracks[0].id),
+            &mut details,
+        );
+        assert_eq!(details["groove"]["reference_mean_ms"], 0.);
+        assert!(!details["priorities"].as_array().unwrap().is_empty());
+        assert!(details.get("score").is_none());
+    }
 }

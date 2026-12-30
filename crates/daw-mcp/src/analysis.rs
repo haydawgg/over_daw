@@ -1,6 +1,9 @@
 //! Offline audio rendering, BS.1770-4 loudness measurement, FFT spectral
 //! balance, and per-track sanity diagnostics for `bounce_and_analyze`.
 
+pub mod comparison;
+mod diagnostics;
+pub mod jobs;
 mod review;
 mod stems;
 use std::path::{Path, PathBuf};
@@ -10,12 +13,12 @@ use std::time::Duration;
 
 use daw_core::{DecodedAudio, Project};
 use daw_engine::export::validate_export_destination;
-use daw_engine::fft::fft_magnitudes;
 use daw_engine::loudness::LoudnessMeter;
 use daw_engine::{
     ExportConfig, ExportError, ExportOptions, ExportRange, ExportSummary, WavFormat,
     decode_audio_file, export_project_to_wav_with_options, export_tracks_to_wav,
 };
+use rustfft::{FftPlanner, num_complex::Complex32};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
@@ -191,6 +194,7 @@ pub fn bounce_and_analyze_project(
         project_path,
         args,
         None,
+        None,
         export_tracks_to_wav,
         daw_engine::export_diagnostic_tracks_to_wav,
     )
@@ -208,6 +212,7 @@ pub fn bounce_in_worker(
         project_path,
         args,
         Some(workspace),
+        None,
         export_tracks_to_wav,
         daw_engine::export_diagnostic_tracks_to_wav,
     )
@@ -232,6 +237,7 @@ fn bounce_with_stem_renderer(
         project_path,
         args,
         workspace,
+        None,
         &render_stem,
         &render_stem,
     )
@@ -242,6 +248,7 @@ fn bounce_with_stem_renderers(
     project_path: Option<&Path>,
     args: &Map<String, Value>,
     workspace: Option<&Path>,
+    job: Option<&jobs::Worker>,
     render_stem: impl Fn(
         &Project,
         &Path,
@@ -263,6 +270,11 @@ fn bounce_with_stem_renderers(
         .validate_loop_budgets()
         .map_err(|err| format!("project cannot be rendered: {err}"))?;
 
+    if let Some(id) = args.get("groove_reference_track").and_then(Value::as_u64)
+        && project.track(id).is_none()
+    {
+        return Err("Unknown groove reference track".into());
+    }
     let ceiling = args
         .get("true_peak_ceiling_dbtp")
         .map(|v| {
@@ -321,7 +333,11 @@ fn bounce_with_stem_renderers(
         .get("analyze_tracks")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let stem_settings = stems::Settings::parse(project, args, analyze_tracks)?;
+    let mut stem_settings = stems::Settings::parse(project, args, analyze_tracks)?;
+    if job.is_some() {
+        // One Master and one aggregate across all pages, including cross-page pairs.
+        stem_settings.limit = daw_core::MAX_TRACKS;
+    }
     let custom_output = custom_wav_path(project, project_path, args)?;
     let format = match args.get("format").and_then(Value::as_str) {
         Some(f) if f.eq_ignore_ascii_case("pcm16") => WavFormat::Pcm16,
@@ -367,18 +383,20 @@ fn bounce_with_stem_renderers(
             .unwrap_or(false),
     };
 
-    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel = job.map(|j| j.cancel.clone()).unwrap_or_default();
     let cancel_watchdog = Arc::clone(&cancel);
     // Every exit drops the sender and wakes the watchdog, including errors.
     let (_done, timeout) = mpsc::channel::<()>();
-    std::thread::spawn(move || {
-        if matches!(
-            timeout.recv_timeout(Duration::from_secs(BOUNCE_TIMEOUT_SECS)),
-            Err(mpsc::RecvTimeoutError::Timeout)
-        ) {
-            cancel_watchdog.store(true, Ordering::Release);
-        }
-    });
+    if job.is_none() {
+        std::thread::spawn(move || {
+            if matches!(
+                timeout.recv_timeout(Duration::from_secs(BOUNCE_TIMEOUT_SECS)),
+                Err(mpsc::RecvTimeoutError::Timeout)
+            ) {
+                cancel_watchdog.store(true, Ordering::Release);
+            }
+        });
+    }
     let check_cancelled = || {
         if cancel.load(Ordering::Acquire) {
             Err(timed_out(range, analyze_tracks))
@@ -398,19 +416,32 @@ fn bounce_with_stem_renderers(
         cancel: Some(&cancel),
         ..Default::default()
     };
-    let summary = export_project_to_wav_with_options(project, &staged_mix, config, options)
-        .map_err(|err| {
-            if cancel.load(Ordering::Acquire) {
-                timed_out(range, analyze_tracks)
-            } else {
-                format!("bounce failed: {err}")
-            }
-        })?;
-    check_cancelled()?;
-    let decoded = decode_audio_file(&staged_mix)
-        .map_err(|err| format!("failed to decode bounced WAV: {err}"))?;
-    let mix = analyze_decoded_audio(&decoded, Some(summary.peak_amplitude));
-    drop(decoded);
+    let (summary, mix, sections) = if let Some(saved) = job.and_then(|j| j.master()) {
+        saved
+    } else {
+        let summary = export_project_to_wav_with_options(project, &staged_mix, config, options)
+            .map_err(|err| {
+                if cancel.load(Ordering::Acquire) {
+                    timed_out(range, analyze_tracks)
+                } else {
+                    format!("bounce failed: {err}")
+                }
+            })?;
+        check_cancelled()?;
+        let decoded = decode_audio_file(&staged_mix)
+            .map_err(|err| format!("failed to decode bounced WAV: {err}"))?;
+        let mix = analyze_decoded_audio(&decoded, Some(summary.peak_amplitude));
+        let sections = if args.get("musical_review") == Some(&Value::Bool(true)) {
+            diagnostics::sections(project, range.bounds(project), &decoded)
+        } else {
+            Value::Null
+        };
+        drop(decoded);
+        if let Some(j) = job {
+            j.save_master(summary.clone(), mix.clone(), sections.clone());
+        }
+        (summary, mix, sections)
+    };
 
     let (start_tick, end_tick) = range.bounds(project);
     let tempo = project.tempo_map();
@@ -509,12 +540,44 @@ fn bounce_with_stem_renderers(
             format: WavFormat::Float32,
             ..config
         };
-        for &track in &selected {
+        if let Some(j) = job {
+            j.plan(selected.iter().map(|t| t.id).collect());
+        }
+        // Limit parallelism and temporary disk usage. Each worker gets its own
+        // engine instance and file, with identical bounds and DSP history.
+        let parallel = job.is_some()
+            && mix.frames <= 10_000_000
+            && project.tracks.len() <= 32
+            && (stem_settings.full_graph || project.tracks.len() <= MAX_STEM_ANALYSIS_TRACKS)
+            && std::thread::available_parallelism().is_ok_and(|n| n.get() >= 6);
+        let mut prepared = std::collections::BTreeMap::new();
+        for (index, &track) in selected.iter().enumerate() {
             if cancel.load(Ordering::Acquire) {
                 stem_budget_exhausted = true;
                 break;
             }
             let is_bus = track.is_group() || track.is_return();
+            if let Some(j) = job {
+                j.begin(track.id);
+                if let Some(saved) = j.stem(track.id) {
+                    attempted_ids.push(track.id);
+                    if let Some(stem) = saved.review {
+                        review_stems.push(stem);
+                    }
+                    if let Some(w) = saved.windows {
+                        local_spectra.insert(track.id, w);
+                    }
+                    if !is_bus && musical_review && !saved.row.audible_in_mix {
+                        inaudible_skipped.push(track.id);
+                    }
+                    if is_bus {
+                        bus_reports.push(saved.row);
+                    } else {
+                        track_reports.push(saved.row);
+                    }
+                    continue;
+                }
+            }
             let stem_path = scratch.join(format!("track-{}.wav", track.id));
             let failure = |stage: &str, error: String| {
                 json!({
@@ -534,7 +597,21 @@ fn bounce_with_stem_renderers(
                 allow_missing_media: false,
                 ..options
             };
-            let stem_result = if is_bus {
+            let stem_result = if parallel {
+                if prepared.is_empty() {
+                    prepared = jobs::render_batch(
+                        &stem_project,
+                        scratch,
+                        stem_cfg,
+                        stem_opts,
+                        &selected[index..],
+                        job.unwrap(),
+                    );
+                }
+                prepared
+                    .remove(&track.id)
+                    .ok_or("Missing parallel stem result")?
+            } else if is_bus {
                 render_bus(
                     render_project.as_ref(),
                     &stem_path,
@@ -632,13 +709,15 @@ fn bounce_with_stem_renderers(
             // local spectra only over aligned, musical-range FFT windows.
             // Reuse the existing spectrum pass for the normal no-tail case.
             let local_frames = (review_frames as usize).min(stem_audio.frame_count());
-            let compare = !is_bus && is_audible && has_content_in_range && !dry_silent;
+            let compare =
+                (!is_bus || musical_review) && is_audible && has_content_in_range && !dry_silent;
+            let count = if musical_review { 4096 } else { 96 };
             let reuse = compare && local_frames == stem_audio.frame_count();
             let (spectral_balance, windows) = measure_spectrum(
                 stem_audio.sample_rate,
                 stem_audio.left_slice(),
                 stem_audio.right_slice(),
-                Some(96),
+                Some(if reuse { count } else { 96 }),
                 reuse,
             );
             if compare {
@@ -649,12 +728,12 @@ fn bounce_with_stem_renderers(
                         stem_audio.sample_rate,
                         &stem_audio.left_slice()[..local_frames],
                         &stem_audio.right_slice()[..local_frames],
-                        Some(96),
+                        Some(count),
                         true,
                     )
                     .1
                 };
-                if let Some(routes) = &cue_routes {
+                if !is_bus && let Some(routes) = &cue_routes {
                     let spans = routes.get(&track.id).map(Vec::as_slice).unwrap_or_default();
                     for window in &mut windows {
                         if !window_inside_route(spans, window.start, window.len) {
@@ -682,6 +761,17 @@ fn bounce_with_stem_renderers(
                     && dry_silent
                     && !wet_only,
             };
+            if let Some(j) = job {
+                j.save_stem(jobs::Measured {
+                    row: report.clone(),
+                    review: if !is_bus && musical_review && is_audible {
+                        review_stems.last().cloned()
+                    } else {
+                        None
+                    },
+                    windows: local_spectra.get(&track.id).cloned(),
+                });
+            }
             if is_bus {
                 bus_reports.push(report);
             } else {
@@ -897,7 +987,15 @@ fn bounce_with_stem_renderers(
             &review_stems,
             eligible_source_tracks,
             !summary.omissions.is_empty(),
+            args,
         );
+        report["musicianship"]["vocal_readiness"]["master_peak_headroom_db"] =
+            json!(mix.true_peak_dbtp.map(|v| -v));
+        report["musicianship"]["vocal_readiness"]["headroom_scope"] =
+            json!("Rendered output only. Check recording input gain separately.");
+        report["sections"] = sections;
+        report["production"] =
+            diagnostics::inspect(project, (start_tick, end_tick), sample_rate, &local_spectra);
         report["audio_coverage"]["inaudible_tracks_skipped"] = json!(inaudible_skipped);
         report["audio_coverage"]["route_filter_mode"] = json!(route_filter_mode);
         report
@@ -908,10 +1006,12 @@ fn bounce_with_stem_renderers(
     if !analyze_tracks || selected.is_empty() {
         check_cancelled()?;
     }
-    tempfile::TempPath::try_from_path(staged_mix)
-        .and_then(|path| path.persist_noclobber(wav_path).map_err(|err| err.error))
-        .map_err(|err| format!("failed to publish bounce: {err}"))?;
-    daw_core::file_io::sync_parent_dir(Path::new(wav_path));
+    if job.is_none() {
+        tempfile::TempPath::try_from_path(staged_mix)
+            .and_then(|path| path.persist_noclobber(wav_path).map_err(|err| err.error))
+            .map_err(|err| format!("failed to publish bounce: {err}"))?;
+        daw_core::file_io::sync_parent_dir(Path::new(wav_path));
+    }
 
     let mut out = json!({
         "wav_path": wav_path,
@@ -964,6 +1064,9 @@ fn bounce_with_stem_renderers(
         "stem_failures": stem_failures,
         "diagnostics": diagnostics,"spectral_overlap":overlap,
     });
+    if job.is_some() {
+        out.as_object_mut().unwrap().remove("wav_path");
+    }
     if let Some(review) = review {
         out["musical_review"] = review;
     }
@@ -1146,12 +1249,17 @@ fn window_inside_route(spans: &[(u64, u64)], start: usize, len: usize) -> bool {
 /// One sampled FFT window. Small, bounded and aligned across stems, without
 /// holding decoded stems in memory. Activity uses ~20ms peak blocks; a
 /// shared active block and similar local energy are necessary for a cue.
+#[derive(Clone)]
 struct SpectrumWindow {
     start: usize,
     len: usize,
     bands: [f64; 6],
     power: f64,
     activity: u64,
+    narrow: [f32; diagnostics::N],
+    peak: f32,
+    mid_ratio: f32,
+    attack: Option<(usize, u64)>,
 }
 
 fn strongest_overlap<'a>(
@@ -1227,8 +1335,9 @@ fn measure_spectrum(
             0.5 * (1.0 - phase.cos())
         })
         .collect();
-    let mut window = vec![0.0_f32; FFT_SIZE];
-    let mut mags = vec![0.0_f32; FFT_SIZE / 2];
+    let fft = FftPlanner::<f32>::new().plan_fft_forward(FFT_SIZE);
+    let mut window = vec![Complex32::default(); FFT_SIZE];
+    let mut scratch = vec![Complex32::default(); fft.get_inplace_scratch_len()];
     let mut bands = [0.0_f64; 6];
     let bin_hz = f64::from(sample_rate) / FFT_SIZE as f64;
 
@@ -1238,15 +1347,17 @@ fn measure_spectrum(
             break;
         }
         let mut local = [0.0_f64; 6];
+        let mut narrow = [0f64; diagnostics::N];
         // Sum the independent channel powers, never a phase-sensitive mono fold-down.
         for channel in [left, right] {
             for i in 0..FFT_SIZE {
-                window[i] = channel.get(pos + i).copied().unwrap_or(0.0) * hann[i];
+                window[i] =
+                    Complex32::new(channel.get(pos + i).copied().unwrap_or(0.0) * hann[i], 0.);
             }
-            fft_magnitudes(&window, &mut mags);
-            for (bin, &mag) in mags.iter().enumerate().skip(1) {
+            fft.process_with_scratch(&mut window, &mut scratch);
+            for (bin, mag) in window[..FFT_SIZE / 2].iter().enumerate().skip(1) {
                 let hz = bin as f64 * bin_hz;
-                let energy = f64::from(mag) * f64::from(mag);
+                let energy = f64::from(mag.norm_sqr());
                 let band_idx = if (20.0..60.0).contains(&hz) {
                     Some(0)
                 } else if (60.0..250.0).contains(&hz) {
@@ -1266,6 +1377,8 @@ fn measure_spectrum(
                     bands[idx] += energy;
                     if capture_windows {
                         local[idx] += energy;
+                        let k = diagnostics::EDGES.partition_point(|&f| f as f64 <= hz);
+                        narrow[k.saturating_sub(1).min(diagnostics::N - 1)] += energy;
                     }
                 }
             }
@@ -1279,6 +1392,8 @@ fn measure_spectrum(
                 }
                 let block = (sample_rate as usize / 50).max(FFT_SIZE.div_ceil(64));
                 let mut activity = 0_u64;
+                let mut peak = 0f32;
+                let mut mid = 0f64;
                 let mut sum = 0.0;
                 for (i, (l, r)) in left[pos..pos + len]
                     .chunks(block)
@@ -1288,18 +1403,44 @@ fn measure_spectrum(
                     for (&x, &y) in l.iter().zip(r) {
                         if x.is_finite() && y.is_finite() {
                             sum += (f64::from(x).powi(2) + f64::from(y).powi(2)) * 0.5;
+                            peak = peak.max(x.abs()).max(y.abs());
+                            mid += f64::from((x + y) * 0.5).powi(2);
                             if x.abs().max(y.abs()) > 0.00178 {
                                 activity |= 1 << i;
                             }
                         }
                     }
                 }
+                // Compare exact 5 ms stereo segments from high-crest peaks.
+                // Keep only a fingerprint, and deduplicate overlapping windows later.
+                let attack = if peak > 0.01 && f64::from(peak).powi(2) * len as f64 > sum * 6.3 {
+                    use std::hash::{DefaultHasher, Hasher};
+                    let at = (pos..pos + len).find(|&i| left[i].abs().max(right[i].abs()) == peak);
+                    at.and_then(|i| {
+                        let end = i + (sample_rate as usize / 200).max(1);
+                        if end > left.len().min(right.len()) {
+                            return None;
+                        }
+                        let mut h = DefaultHasher::new();
+                        for (&x, &y) in left[i..end].iter().zip(&right[i..end]) {
+                            h.write_u32(x.to_bits());
+                            h.write_u32(y.to_bits());
+                        }
+                        Some((i, h.finish()))
+                    })
+                } else {
+                    None
+                };
                 captured.push(SpectrumWindow {
+                    attack,
                     start: pos,
                     len,
                     bands: local,
                     power: sum / len as f64,
                     activity,
+                    narrow: narrow.map(|v| (v / total.max(1e-30)) as f32),
+                    peak,
+                    mid_ratio: (mid / sum.max(1e-30)) as f32,
                 });
             }
         }

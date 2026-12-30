@@ -1034,10 +1034,11 @@ fn list_plugins_starts_one_scan_pages_and_filters_by_format() {
     assert_eq!(first["scan"], "running");
     assert!(first["note"].is_string(), "{first}");
     assert_eq!(host.scans_started, 1);
-    assert_eq!(first["count"], 162, "12 built-ins and 150 installed");
+    let builtins = crate::plugins::all_builtin_infos().len();
+    assert_eq!(first["count"], builtins + 150);
     assert_eq!(first["returned"], 100);
     assert_eq!(first["next_offset"], 100);
-    let entry = &first["plugins"][12];
+    let entry = &first["plugins"][builtins];
     assert_eq!(entry["format"], "CLAP", "{entry}");
     assert!(entry.get("bundle_path").is_none() && entry.get("vendor").is_none());
 
@@ -1047,7 +1048,7 @@ fn list_plugins_starts_one_scan_pages_and_filters_by_format() {
 
     host.scan = PluginScanStatus::Done;
     let rest = call_tool(&mut host, "list_plugins", &json!({ "offset": 100 })).unwrap();
-    assert_eq!(rest["returned"], 62);
+    assert_eq!(rest["returned"], builtins + 50);
     assert!(rest.get("next_offset").is_none() && rest.get("note").is_none());
     assert_eq!(rest["scan"], "done");
 

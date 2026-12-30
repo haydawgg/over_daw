@@ -737,6 +737,8 @@ pub fn tool_definitions() -> Vec<Value> {
                     "overwrite": { "type": "boolean", "description": "Only false is accepted: a bounce never replaces an existing file." },
                     "true_peak_ceiling_dbtp":{"type":"number","minimum":-24,"maximum":0,"default":0,"description":"Report headroom against this reconstruction ceiling. Does not apply limiting or change audio."},
                     "allow_missing_media": { "type":"boolean", "default": false, "description": "Explicitly allow an incomplete mix. Inspect partial, omissions and stem_coverage; by default missing media aborts without publishing a WAV." },
+                    "groove_reference_track":{"type":"integer","minimum":1,"description":"Compare sixteenth-grid offsets to a selected MIDI track."},
+                    "intent":{"type":"object","additionalProperties":false,"properties":{"genre":{"type":"string"},"vocal_style":{"type":"string"},"desired_density":{"type":"string"},"groove":{"type":"string"},"texture":{"type":"string"}}},
                     "musical_review": { "type": "boolean", "default": false, "description": "Return bounded, timecoded listening cues (score timing, chokes, phrase returns and measured stem competition/mono translation). These are hypotheses for preview, not an automatic judgment; raw audio stays local." },
                     "analyze_tracks": { "type": "boolean", "default": true, "description": "Measure a bounded diagnostic page. Large grouped sessions default to top-level buses; request tracks or explicit IDs to inspect individual sources." },
                     "stem_scope": { "type": "string", "enum": ["auto","tracks","buses"], "default": "auto", "description": "Auto uses top-level group/return taps on large grouped projects, otherwise source tracks. Bus taps omit Master processing." },
@@ -870,10 +872,55 @@ fn extend_tools(tools: &mut Vec<Value>) {
     bounce["description"] = json!(
         "Bounce to a new WAV and analyze level, spectrum, quiet tracks and possible masking. Requires write access. Keep analyze_tracks enabled for track comparisons."
     );
+    let mut job = bounce.clone();
+    job["name"] = json!("analysis_job");
+    job["description"] = json!(
+        "Background native analysis. Start measures all source stems across pages by default, with no exported WAV. Poll status, then result for verified measurements. Cancel and resume use the same job_id. Optional [start_tick,end_tick) uses full DSP pre-roll. Only start accepts settings."
+    );
+    job["inputSchema"]["required"] = json!(["action"]);
+    let props = &mut job["inputSchema"]["properties"];
+    for key in ["overwrite", "output_path", "stem_offset", "stem_limit"] {
+        props.as_object_mut().unwrap().remove(key);
+    }
+    props["action"] = json!({"type":"string","enum":["start","status","result","cancel","resume"]});
+    props["job_id"] = json!({"type":"string"});
+    props["fresh"] = json!({"type":"boolean"});
+    for k in ["start_tick", "end_tick"] {
+        props[k] = json!({"type":"integer","minimum":0});
+    }
+    props["musical_review"]["default"] = json!(true);
+    props["stem_scope"]["default"] = json!("tracks");
+    props["analyze_tracks"]["description"] = json!(
+        "Automatically continue through the entire selected scope. Omit for all source tracks."
+    );
+    props["format"]["description"] = json!("Temporary analysis render format, default float32.");
+    tools.push(job);
     tools.push(bounce);
     let mut add = |name: &str, description: &str, required: &[&str], properties: Value| {
         tools.push(json!({"name":name,"description":description,"inputSchema":{"type":"object","required":required,"properties":properties}}))
     };
+    add(
+        "sound_design",
+        "Create a new project-local WAV and JSON recipe from 1–8 search results or an isolated native track/bus range. Start, then poll status with job_id. Returns exact sample paths accepted by the sampler and Drum Rack. No clip, source, plugin or song is replaced.",
+        &["action"],
+        crate::tools::sound_design_schema(),
+    );
+    add(
+        "stage_mix",
+        "Stage one native mix edit for review. Applies only after apply_preview. A room requires an existing reverb return as trigger_track. Kick separation and duck require a trigger track. Frequencies are Hz, times ms. Lookahead is 0 or 5 ms.",
+        &["workflow", "target_track"],
+        json!({
+            "workflow":{"type":"string","enum":["kick_bass","vocal_space","harshness","duck","bus_compression","shared_room","transient"]},
+            "target_track":{"type":"integer","minimum":1},"trigger_track":{"type":"integer","minimum":1},
+            "frequency_hz":{"type":"array","items":{"type":"number","minimum":20,"maximum":18000},"minItems":2,"maxItems":2},
+            "key_hz":{"type":"number","minimum":20,"maximum":18000},
+            "maximum_reduction_db":{"type":"number","minimum":0,"maximum":24},"threshold_db":{"type":"number","minimum":-80,"maximum":0},
+            "attack_ms":{"type":"number","minimum":0.1,"maximum":200},"hold_ms":{"type":"number","minimum":0,"maximum":500},"release_ms":{"type":"number","minimum":5,"maximum":2000},
+            "lookahead_ms":{"type":"integer","enum":[0,5]},"send":{"type":"number","minimum":0,"maximum":1},
+            "attack_db":{"type":"number","minimum":-18,"maximum":18},"sustain_db":{"type":"number","minimum":-18,"maximum":18},
+            "sensitivity":{"type":"number","minimum":0,"maximum":1},"output_db":{"type":"number","minimum":-24,"maximum":12}
+        }),
+    );
     add(
         "place_audio_sample",
         "Place an audio sample onto an unfrozen source track at an exact timeline tick. First search_samples for the absolute path. No new track is implied; use batch dry_run to preview. Links to the file, does not copy it. Within the first 24 hours, max 4,000,000 decoded frames per request.",
@@ -1075,9 +1122,9 @@ fn extend_tools(tools: &mut Vec<Value>) {
     );
     add(
         "compare_reference",
-        "Desktop monitor-only A/B. Prepare the current song versus an existing export using the exact sample_path from search_samples. Choose start and 1–8 bars (max 30 seconds). Reference starts at the same song time unless reference_start_seconds is given. Poll status for the original metrics and attenuation on both sides. Switch current/reference at the same playback position; stop_playback retains the pair, stop discards it. Neither file nor mix is changed.",
+        "Desktop A/B. Explicit save_report writes a new comparison JSON beside the project after reveal. Use revision_file for a saved project. With blind:true switch a/b and use reveal for measurements. Prepare the current song versus an existing export using the exact sample_path from search_samples. Choose start and 1–8 bars (max 30 seconds). Reference starts at the same song time unless reference_start_seconds is given. Poll status for the original metrics and attenuation on both sides. Switch current/reference at the same playback position; stop_playback retains the pair, stop discards it. Neither file nor mix is changed.",
         &["action"],
-        json!({"action":{"type":"string","enum":["prepare","status","current","reference","stop","stop_playback"]},"sample_path":string,"start":position,"bars":{"type":"integer","minimum":1,"maximum":8},"reference_start_seconds":{"type":"number","minimum":0}}),
+        json!({"action":{"type":"string","enum":["prepare","status","current","reference","a","b","reveal","save_report","stop","stop_playback"]},"blind":{"type":"boolean"},"reference_has_vocals":{"type":"boolean"},"revision_file":{"type":"string","description":"Instead of sample_path, select an existing sibling .overdaw.json file by filename. Native devices only."},"sample_path":string,"start":position,"bars":{"type":"integer","minimum":1,"maximum":8},"reference_start_seconds":{"type":"number","minimum":0}}),
     );
     add(
         "get_clip_edit_scope",

@@ -59,7 +59,7 @@ pub struct PluginCatalogEntry {
 
 /// Returns static metadata for every built-in OverDAW plug-in.
 #[must_use]
-pub fn all_builtin_infos() -> [&'static PluginInfo; 12] {
+pub fn all_builtin_infos() -> [&'static PluginInfo; 15] {
     [
         &Drums::INFO,
         &DrumRack::INFO,
@@ -68,6 +68,9 @@ pub fn all_builtin_infos() -> [&'static PluginInfo; 12] {
         &GmPlayer::INFO,
         &Chorus::INFO,
         &Compressor::INFO,
+        &daw_plugins::DynamicEq::<false>::INFO,
+        &daw_plugins::DynamicEq::<true>::INFO,
+        &daw_plugins::TransientShaper::INFO,
         &Delay::INFO,
         &Eq::INFO,
         &Limiter::INFO,
@@ -92,6 +95,9 @@ pub fn find_builtin_info(query: &str) -> Option<&'static PluginInfo> {
         "gm-player" | "gm_player" | "gm" | "soundfont" => GM_PLAYER_ID,
         "chorus" | "overdaw chorus" => "org.overdaw.chorus",
         "compressor" | "comp" | "overdaw compressor" => daw_plugins::COMPRESSOR_ID,
+        "dynamic_eq" | "dynamic-eq" => daw_plugins::DYNAMIC_EQ_ID,
+        "dynamic_eq_ahead" => daw_plugins::LOOKAHEAD_EQ_ID,
+        "transient_shaper" | "transient-shaper" => daw_plugins::TRANSIENT_ID,
         "delay" | "overdaw delay" => daw_plugins::DELAY_ID,
         "eq" | "overdaw eq" => daw_plugins::EQ_ID,
         "limiter" | "overdaw limiter" => daw_plugins::LIMITER_ID,
@@ -121,7 +127,7 @@ pub fn build_plugin_catalog(discovered: &[DiscoveredClapPlugin]) -> Vec<PluginCa
     let mut entries = Vec::new();
     for info in all_builtin_infos() {
         let is_instrument = builtin_instrument(info.id);
-        let has_sidechain = info.id == daw_plugins::COMPRESSOR_ID;
+        let has_sidechain = info.has_sidechain;
         entries.push(PluginCatalogEntry {
             plugin_id: info.id.to_owned(),
             name: info.name.to_owned(),
