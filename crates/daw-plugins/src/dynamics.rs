@@ -132,6 +132,11 @@ impl<const AHEAD: bool> Kernel for DynamicEq<AHEAD> {
             } else {
                 self.reduction += release * (target - self.reduction);
             }
+            // As in the compressor: the release otherwise settles on a
+            // subnormal value and stays there.
+            if (target - self.reduction).abs() < 1e-6 {
+                self.reduction = target;
+            }
             let scale = db_to_gain(-self.reduction) - 1.;
             *left = dry[0] + band[0] * scale;
             *right = dry[1] + band[1] * scale;
@@ -226,6 +231,25 @@ mod tests {
         eq.set_sidechain_connected(false);
         eq.render(&p, &mut l, &mut r);
         assert!(f32::from_bits(eq.publish_meter()) > 1.);
+    }
+    #[test]
+    fn dynamic_eq_reduction_releases_to_exactly_zero_in_silence() {
+        let params = eq_params();
+        let mut eq = DynamicEq::<false>::new(48000., 512);
+        let mut l: Vec<_> = (0..4800)
+            .map(|i| 0.9 * (std::f32::consts::TAU * 100. * i as f32 / 48000.).sin())
+            .collect();
+        let mut r = l.clone();
+        eq.render(&params, &mut l, &mut r);
+        assert!(f32::from_bits(eq.publish_meter()) > 1.);
+        for _ in 0..(48000 * 20 / 512) {
+            eq.render(&params, &mut [0.; 512], &mut [0.; 512]);
+        }
+        assert_eq!(
+            f32::from_bits(eq.publish_meter()),
+            0.,
+            "release must not stall on a subnormal"
+        );
     }
     #[test]
     fn automated_controls_and_sidechain_are_block_size_independent() {

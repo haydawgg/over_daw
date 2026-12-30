@@ -12,6 +12,8 @@ These ship inside OverDAW and appear in every track's **Plug-ins** list without 
 | OverDAW Compressor | Effect | Stereo-linked soft-knee compressor with makeup gain and parallel mix. |
 | OverDAW Reverb | Effect | Stereo Freeverb-style room with size, damping, pre-delay, width and mix. |
 | OverDAW Delay | Effect | Free or tempo-synced stereo echo with wet ducking, feedback, ping-pong, tone and mix. |
+| OverDAW Dynamic EQ | Effect | One band that turns down only while it gets too loud. It can listen to another track. A second version looks 5 ms ahead. |
+| OverDAW Transient Shaper | Effect | Makes attacks and sustain louder or softer. |
 | OverDAW EQ | Effect | Parametric equalizer with high-pass, peaking bands, low/high shelves and low-pass. |
 | OverDAW Limiter | Effect | Brick-wall limiter with input gain, release and ceiling; reports gain reduction. |
 | OverDAW Sampler | Instrument | Plays a loaded audio file with start/end, loop and one-shot modes, pitch and level. |

@@ -2,7 +2,7 @@
 
 Two signature tools placed where you already work, not separate windows. **Sound Field** is the Mixer's **Field** mode, beside its precise faders. **Cue Desk** docks beside the arrangement, opened from the **Cue** button in the Sections lane. Both use the one main transport and the one Undo history. No project-format change, plug-in install or browser is required.
 
-1. Check out this PR and run `cargo run --locked -p daw-ui --bin daw-ui` (see the [desktop build notes](../../README.md) for system dependencies). For projects using isolated third-party CLAP plug-ins, also build `cargo build --locked -p daw-engine --bin overdaw-plugin-host` in the same profile.
+1. Check out this PR and run `cargo run --locked -p daw-ui --bin daw-ui` (see the [desktop build notes](../development.md) for system dependencies). For projects using isolated third-party CLAP plug-ins, also build `cargo build --locked -p daw-engine --bin overdaw-plugin-host` in the same profile.
 2. Open any project normally. For a direct comparison with the prototype, use **File → Open Project** and select [glass-transit.overdaw.json](glass-transit.overdaw.json), included next to the prebuilt executables. It contains the original 112 BPM written score and starting mix: four tracks, sixteen clips, 61 MIDI notes, and the sections Wake, Climb, Fold and Rush. It uses only OverDAW’s built-in sounds. Without the file, **File → Start Screen → Sketch a song** works too.
 3. For Sound Field, switch to **Mixer** and choose **Field** in its header (**Faders** returns to the strips). For Cue Desk, click **Cue** in the Sections lane header; its × closes it. Find Command knows both as *Mixer: Sound Field* and *Sections: Cue Desk*. If Play is disabled, select an output under **Audio**.
 
