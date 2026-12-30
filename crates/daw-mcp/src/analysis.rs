@@ -24,6 +24,9 @@ use serde_json::{Map, Value, json};
 
 const FFT_SIZE: usize = 4096;
 const FFT_HOP: usize = 2048;
+/// Most windows a listening review keeps per stem (about 180 bytes each).
+/// They cover 23 minutes at 48 kHz without a gap.
+const MAX_REVIEW_WINDOWS: usize = 16_384;
 const MAX_STEM_ANALYSIS_TRACKS: usize = 16;
 const BOUNCE_TIMEOUT_SECS: u64 = 45;
 /// The offline exporter renders at most this much tail.
@@ -711,7 +714,11 @@ fn bounce_with_stem_renderers(
             let local_frames = (review_frames as usize).min(stem_audio.frame_count());
             let compare =
                 (!is_bus || musical_review) && is_audible && has_content_in_range && !dry_silent;
-            let count = if musical_review { 4096 } else { 96 };
+            let count = if musical_review {
+                review_windows(local_frames)
+            } else {
+                96
+            };
             let reuse = compare && local_frames == stem_audio.frame_count();
             let (spectral_balance, windows) = measure_spectrum(
                 stem_audio.sample_rate,
@@ -1305,6 +1312,12 @@ pub(crate) fn compute_spectral_balance(
     max_windows: Option<usize>,
 ) -> SpectralBalanceDto {
     measure_spectrum(sample_rate, left, right, max_windows, false).0
+}
+
+/// Windows for a listening review of `frames`. A sustained overlap is a run
+/// of adjoining windows, so a long song needs more of them, not wider gaps.
+fn review_windows(frames: usize) -> usize {
+    frames.div_ceil(FFT_SIZE).clamp(4096, MAX_REVIEW_WINDOWS)
 }
 
 fn measure_spectrum(

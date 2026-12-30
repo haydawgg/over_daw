@@ -325,8 +325,12 @@ pub(super) fn inspect(
     let pairs=contrast.iter().take(32).map(|&(similarity,a,b,count)|json!({
         "tracks":[a,b],"coactive_windows":count,"shared_band_distribution_pct":similarity,"spectral_contrast_pct":round1(100.-similarity)
     })).collect::<Vec<_>>();
-    json!({"layer_similarity":pairs,"findings":results,"total":total,"pairs_checked":comparisons,"profiles":profiles,"edges_hz":EDGES,"fft_frames":FFT_SIZE,
-    "scope":"Up to 4096 aligned windows per tap. Center occupancy estimates 800 Hz to 6 kHz. Sustained cues require overlapping time windows and co-activity. No masking verdict."})
+    // Runs need adjoining windows. Say so when the range was too long for that.
+    let adjoining = map
+        .values()
+        .all(|w| w.windows(2).all(|w| w[0].start + w[0].len >= w[1].start));
+    json!({"sustained_overlaps_checked":adjoining,"layer_similarity":pairs,"findings":results,"total":total,"pairs_checked":comparisons,"profiles":profiles,"edges_hz":EDGES,"fft_frames":FFT_SIZE,
+    "scope":"Up to 16384 aligned windows per tap. Center occupancy estimates 800 Hz to 6 kHz. Sustained cues require overlapping time windows and co-activity. No masking verdict."})
 }
 
 #[cfg(test)]
@@ -461,5 +465,33 @@ mod tests {
             "harsh_transient"
         ));
         assert!(!detect(tone(5900.), silence(), "harsh_transient"));
+    }
+
+    #[test]
+    fn long_songs_still_report_sustained_overlaps() {
+        // Six minutes, just past what 4096 windows cover without a gap.
+        let frames = 360 * 48_000;
+        let tone: Vec<f32> = (0..4800)
+            .map(|i| 0.4 * (std::f32::consts::TAU * 290. * i as f32 / 48_000.).sin())
+            .collect();
+        let tone: Vec<f32> = tone.iter().copied().cycle().take(frames).collect();
+        let mut p = Project::demo_4bar();
+        let first = p.tracks[0].id;
+        let second = p.add_track("Pad").unwrap();
+        let windows = measure_spectrum(48_000, &tone, &tone, Some(review_windows(frames)), true).1;
+        let review = |windows: Vec<SpectrumWindow>| {
+            let map = HashMap::from([(first, windows.clone()), (second, windows)]);
+            let review = inspect(&p, (0, 360 * 1920), 48_000, &map);
+            let found = review["findings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["type"] == "low_mid_congestion");
+            (found, review["sustained_overlaps_checked"].clone())
+        };
+        assert_eq!(review(windows.clone()), (true, json!(true)));
+        // Past the window limit the review says what it couldn't check.
+        let sparse = windows.into_iter().step_by(3).collect();
+        assert_eq!(review(sparse), (false, json!(false)));
     }
 }
