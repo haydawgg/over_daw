@@ -109,7 +109,6 @@ pub(super) fn reverse(
     clip: &mut Clip,
     moved: &Moved,
     span: std::ops::Range<u64>,
-    stored_end: u64,
     track_channel: u8,
     allocate: &mut impl FnMut() -> u64,
 ) {
@@ -203,19 +202,15 @@ pub(super) fn reverse(
         // but retain its existing safety release at the last playable tick if
         // the reversed steps would otherwise leave the controller engaged.
         if matches!(moved, Moved::Everything)
-            && stored_end > from.end
+            && from.end == playable_end
             && let Some(neutral) = resting(lane.kind)
             && steps.last().map_or(before, |&(_, value)| value) != neutral
-            && clip
-                .control_events
-                .iter()
-                .filter(|p| {
-                    (from.end..stored_end).contains(&p.tick)
-                        && p.kind == lane.kind
-                        && p.channel.unwrap_or(track_channel) == lane_channel
-                })
-                .max_by_key(|p| p.tick)
-                .is_some_and(|p| p.value == neutral)
+            && clip.control_events.iter().any(|p| {
+                p.tick >= from.end
+                    && p.kind == lane.kind
+                    && p.channel.unwrap_or(track_channel) == lane_channel
+                    && p.value == neutral
+            })
         {
             steps.push((cleanup_at, neutral));
         }
@@ -392,7 +387,9 @@ pub(super) fn move_start_pressure(clip: &mut Clip, accepted: &[(usize, u64)], ch
 pub(super) fn edit_note_pressure(clip: &mut Clip, edits: &[(usize, MidiNote)], channel: u8) {
     if !edits.iter().any(|(i, n)| {
         let old = &clip.notes[*i];
-        old.start_tick != n.start_tick || old.pitch != n.pitch
+        old.start_tick != n.start_tick
+            || old.pitch != n.pitch
+            || n.duration_ticks < old.duration_ticks
     }) || !clip
         .control_events
         .iter()
@@ -402,7 +399,15 @@ pub(super) fn edit_note_pressure(clip: &mut Clip, edits: &[(usize, MidiNote)], c
     }
     let pairs = start_pressure_pairs(clip, edits.iter().map(|&(i, _)| i), channel);
     for (point, slot, offset) in pairs {
-        let dst = edits[slot].1;
+        let (index, dst) = edits[slot];
+        // Fit pressure inside a shortened gate, preserving relative timing.
+        // Lengthening a note leaves the recorded offsets unchanged.
+        let old_len = clip.notes[index].duration_ticks;
+        let offset = if dst.duration_ticks < old_len {
+            (u128::from(offset) * u128::from(dst.duration_ticks) / u128::from(old_len)) as u64
+        } else {
+            offset
+        };
         let p = &mut clip.control_events[point];
         p.tick = dst.start_tick.saturating_add(offset);
         p.kind = MidiControlKind::PolyPressure(dst.pitch);
@@ -1219,6 +1224,43 @@ mod tests {
                 .control_events
                 .iter()
                 .any(|p| p.id == off && p.tick == 1200)
+        );
+    }
+
+    #[test]
+    fn cropped_pedal_release_at_or_after_note_off_still_plays() {
+        for off in [1319, 1320, 1321] {
+            let (mut p, t, c) = clip();
+            p.add_note(t, c, 63, 100, 120, 1200).unwrap();
+            p.add_control_point(t, c, SUSTAIN, 120, 127).unwrap();
+            p.add_control_point(t, c, SUSTAIN, off, 0).unwrap();
+            p.resize_clip(t, c, 960);
+            p.reverse_notes(t, c, &[]);
+            assert_eq!(points(&p, t, c, SUSTAIN), [(120, 127), (959, 0), (off, 0)]);
+        }
+    }
+
+    #[test]
+    fn shortened_note_keeps_its_own_pressure() {
+        let (mut p, t, c) = clip();
+        p.add_note(t, c, 60, 100, 0, 480).unwrap();
+        p.add_note(t, c, 62, 100, 720, 240).unwrap();
+        p.add_control_point(t, c, MidiControlKind::PolyPressure(60), 360, 100)
+            .unwrap();
+        let mut edit = p.clip(t, c).unwrap().notes[0];
+        edit.start_tick = 480;
+        edit.pitch = 62;
+        edit.duration_ticks = 120;
+        p.update_notes(t, c, &[edit]);
+        assert_eq!(
+            points(&p, t, c, MidiControlKind::PolyPressure(62)),
+            [(570, 100)]
+        );
+        edit.duration_ticks = 60;
+        p.update_notes(t, c, &[edit]);
+        assert_eq!(
+            points(&p, t, c, MidiControlKind::PolyPressure(62)),
+            [(525, 100)]
         );
     }
 

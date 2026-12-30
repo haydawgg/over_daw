@@ -163,3 +163,23 @@ fn file_import_fills_the_bar_when_the_track_ends_at_its_last_note() {
         );
     }
 }
+
+#[test]
+fn split_channels_share_the_source_period_and_padding_does_not_add_a_bar() {
+    // 240 PPQ. Channel 1 stops early. Channel 2 determines the common end.
+    for (delta, padding, expected) in [(12, 0, BAR), (12, 30, 3720), (72, 1, BAR)] {
+        let track = [
+            0, 0x90, 60, 100, 0, 0x91, 64, 100, 120, 0x80, 60, 0, 0x86, delta, 0x81, 64, 0,
+            padding, 0xff, 47, 0,
+        ];
+        let mut bytes = b"MThd\0\0\0\x06\0\0\0\x01\0\xF0MTrk".to_vec();
+        bytes.extend((track.len() as u32).to_be_bytes());
+        bytes.extend(track);
+        let mut p = blank();
+        let ids = p.import_midi(import_midi_bytes(&bytes).unwrap());
+        assert_eq!(ids.len(), 2);
+        for id in ids {
+            assert_eq!(p.track(id).unwrap().clips[0].length_ticks, expected);
+        }
+    }
+}

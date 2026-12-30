@@ -364,7 +364,6 @@ impl Project {
             clip,
             &moved,
             span_start..span_end,
-            stored_end,
             track_channel,
             &mut || {
                 let id = next_id.max(1);

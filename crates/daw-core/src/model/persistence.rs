@@ -176,16 +176,7 @@ impl Project {
             if self.tracks.len() >= MAX_TRACKS {
                 break;
             }
-            // An EndOfTrack past the last note is a rest the file means to
-            // keep: the destination's bar lines don't change that phrase's
-            // period. Many writers simply end the track at its last event,
-            // which says nothing about the phrase, so fill that bar instead.
-            // Otherwise the clip's next repetition starts early.
-            let clip_len = if imp_track.has_trailing_rest() {
-                imp_track.length_ticks
-            } else {
-                meter.bar_tick(meter.bar_index(imp_track.length_ticks.saturating_sub(1)) + 1)
-            };
+            let clip_len = imp_track.import_length(&meter);
             let Some(tid) = self.add_track(imp_track.name) else {
                 break;
             };
