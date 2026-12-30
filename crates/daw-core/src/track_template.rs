@@ -92,6 +92,7 @@ fn strip_for_template(track: &mut Track) {
     clear_performance(track);
     track.id = 0;
     track.output_bus = None;
+    track.vca = None;
     track.edit_group = 0;
     track.folder.clear();
     track.lane_height = None;
@@ -195,6 +196,9 @@ impl Project {
         }
         if template.track.is_group() && self.group_count() >= MAX_GROUPS {
             return Err(TrackTemplateError::LimitReached("group tracks"));
+        }
+        if template.track.is_vca() && self.vca_count() >= crate::MAX_VCAS {
+            return Err(TrackTemplateError::LimitReached("VCA faders"));
         }
         // Re-apply the template rules: a hand-edited file may carry content
         // or cross-track references that mean nothing in this project.

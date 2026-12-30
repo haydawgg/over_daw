@@ -287,6 +287,9 @@ impl Project {
         if self.tracks[pos].is_group() && self.group_count() >= MAX_GROUPS {
             return None;
         }
+        if self.tracks[pos].is_vca() && self.vca_count() >= MAX_VCAS {
+            return None;
+        }
         // Budget preflight before cloning and re-identifying every note.
         if !self.note_events_fit(Self::track_note_events(&self.tracks[pos])) {
             return None;
