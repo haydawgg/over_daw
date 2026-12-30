@@ -183,3 +183,24 @@ fn split_channels_share_the_source_period_and_padding_does_not_add_a_bar() {
         }
     }
 }
+
+#[test]
+fn format_one_program_channels_loop_together_in_three_four() {
+    // A Format 1 part at 240 PPQ. Channel 1 has only a program change.
+    // Channel 2 releases at the 3/4 barline, followed by one tick of padding.
+    let track = [
+        0, 0xff, 0x58, 4, 3, 2, 24, 8, 0, 0xc0, 12, 0, 0x91, 64, 100, 0x85, 0x50, 0x81, 64, 0, 1,
+        0xff, 47, 0,
+    ];
+    let mut bytes = b"MThd\0\0\0\x06\0\x01\0\x01\0\xF0MTrk".to_vec();
+    bytes.extend((track.len() as u32).to_be_bytes());
+    bytes.extend(track);
+    let mut p = blank();
+    let ids = p.import_midi(import_midi_bytes(&bytes).unwrap());
+    assert_eq!(ids.len(), 2);
+    for id in ids {
+        let clip = p.track(id).unwrap().clips[0].id;
+        assert!(p.set_clip_looped(id, clip, true));
+        assert_eq!(p.clip(id, clip).unwrap().loop_length_ticks, Some(2880));
+    }
+}
