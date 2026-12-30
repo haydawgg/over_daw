@@ -119,9 +119,20 @@ impl CopiedClip {
         !self.automation.is_empty()
     }
 
-    fn capture_automation(&mut self, track: &Track, start: u64, len: u64) {
+    fn capture_automation(&mut self, track: &Track, start: u64, len: u64, repeat: bool) {
         let span = start..start.saturating_add(len);
         let mut collect = |target, lane: &AutomationLane| {
+            // A repeated passage needs its actual edge values even when
+            // the first or last breakpoint is far outside the clip. Keep
+            // flat lanes sparse and leave Cut's explicit points alone.
+            let mut anchored;
+            let lane = if repeat && lane.points.windows(2).any(|p| p[0].value != p[1].value) {
+                anchored = lane.clone();
+                anchored.anchor_at(&[start, span.end.saturating_sub(1)]);
+                &anchored
+            } else {
+                lane
+            };
             let points: Vec<_> = lane
                 .points
                 .iter()
@@ -272,11 +283,15 @@ impl ClipboardItem {
     /// Capture the same half-open spans that Delete will remove, before
     /// changing the project. Duplicate uses its own in-project transfer.
     pub(crate) fn for_cut(project: &Project, clips: &[ClipRef]) -> Option<Self> {
+        Self::with_automation(project, clips, false)
+    }
+
+    fn with_automation(project: &Project, clips: &[ClipRef], repeat: bool) -> Option<Self> {
         let mut item = Self::from_clips(project, clips)?;
         if let Self::Clips(entries) = &mut item {
             for (entry, &(track, clip)) in entries.iter_mut().zip(clips) {
                 let (start, len) = clip.bounds(project, track)?;
-                entry.capture_automation(project.track(track)?, start, len);
+                entry.capture_automation(project.track(track)?, start, len, repeat);
             }
         }
         Some(item)
@@ -458,7 +473,7 @@ pub(crate) fn repeat_clips(
     follow: bool,
 ) -> Result<Vec<ClipRef>, &'static str> {
     let item = if follow {
-        ClipboardItem::for_cut(trial, group)
+        ClipboardItem::with_automation(trial, group, true)
     } else {
         ClipboardItem::from_clips(trial, group)
     };
@@ -477,6 +492,28 @@ pub(crate) fn repeat_clips(
         .len();
     if bytes.saturating_mul(count as usize) > MAX_CLIPBOARD_BYTES {
         return Err("Phrase too large to repeat this many times");
+    }
+    // Guard both sides of the entire run before placing any copies.
+    // The incoming first point would otherwise tilt the original's tail.
+    // Only the right side needs curve subdivision, which must stay outside
+    // the destination so it cannot collide with the generated copies.
+    let until = first + count * stride;
+    for entry in &snapshot {
+        let row = &mut trial.tracks[top + entry.track_offset];
+        for copied in &entry.automation {
+            let lane = copied
+                .target
+                .destination(row)
+                .ok_or("Missing automation lane")?;
+            if lane.points.windows(2).any(|p| p[0].value != p[1].value) {
+                lane.anchor_at(&[until]);
+                if let Some(edge) = first.checked_sub(1)
+                    && let Some(held) = lane.value_at(edge)
+                {
+                    lane.insert_point(edge, held);
+                }
+            }
+        }
     }
     let mut last = Vec::new();
     for i in 0..count {
@@ -590,6 +627,37 @@ fn place_clips(
         }
         plan.push((entry, index, start));
     }
+    // Validate the final, tempo-adjusted bounds before allocating IDs or
+    // inserting automation. Every linked copy must have exactly one new
+    // partner per group row, with no existing recording at those bounds.
+    if exact_drop {
+        let mut linked = std::collections::HashSet::new();
+        let conflict = "Copy needs a clear, aligned position for every linked recording.";
+        for (entry, index, start) in &plan {
+            let row = &project.tracks[*index];
+            if let CopiedClipData::Audio(clip) = &entry.data
+                && row.edit_group != 0
+                && (!linked.insert((*index, *start, clip.length_ticks))
+                    || row
+                        .audio_clips
+                        .iter()
+                        .any(|c| (c.start_tick, c.length_ticks) == (*start, clip.length_ticks)))
+            {
+                return Err(conflict);
+            }
+        }
+        for &(index, start, length) in &linked {
+            let group = project.tracks[index].edit_group;
+            if project
+                .tracks
+                .iter()
+                .enumerate()
+                .any(|(i, row)| row.edit_group == group && !linked.contains(&(i, start, length)))
+            {
+                return Err(conflict);
+            }
+        }
+    }
     let mut pasted = Vec::with_capacity(clips.len());
     for (entry, index, start) in plan {
         for copied in &entry.automation {
@@ -676,7 +744,7 @@ pub(crate) fn duplicate_clips(
             "Duplicate would overwrite automation. Choose another position or turn off Automation Follow.",
         );
     }
-    let pasted = paste_clips(project, track, end, &copied)?;
+    let pasted = paste_clips_exact(project, track, end, &copied)?;
     if follow_automation {
         for (track, start, len) in spans {
             project.duplicate_automation_in_span(
