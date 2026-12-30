@@ -341,6 +341,7 @@ impl DawApp {
                     // here, so pre- and post-fader listeners hear their own mix.
                     track.volume = job.source.volume;
                     track.pan = job.source.pan;
+                    track.vca = job.source.vca;
                     track
                         .volume_automation
                         .clone_from(&job.source.volume_automation);
@@ -454,16 +455,15 @@ fn prepare_render_snapshot(project: &mut Project, track_id: u64, mode: TrackRend
         // A stem is taken post-pan. Unity stereo here exposes the pre-fader tap.
         track.volume = std::f32::consts::SQRT_2;
         track.pan = 0.0;
+        // VCA gain is downstream of the pre-fader send. Keep it live on
+        // the replacement strip, rather than baking it into the wet signal.
+        track.vca = None;
         track.volume_automation = Default::default();
         track.pan_automation = Default::default();
     }
     if in_place {
         // In place the utility stage stays on the original track. On a new
         // audio track it is already printed upstream of the send tap.
-        // The replacement plays on the original VCA-controlled strip. Print
-        // this source before the VCA (including its automation/mute); leave
-        // VCA settings on sidechain inputs and the live project untouched.
-        track.vca = None;
         track.input_trim_db = 0.0;
         track.phase_invert = false;
         track.stereo_width = 1.0;
@@ -844,21 +844,50 @@ mod tests {
         });
     }
 
+    #[test]
+    fn bounce_to_new_keeps_pre_fader_send_independent_of_vca_gain() {
+        // The VCA fader, unlike its mute button, must not reduce the pre-fader tap.
+        // Compare the independently rendered wet return on both sides of Bounce.
+        for (name, gain, pre) in [
+            ("pre-vca-closed", 0.0, true),
+            ("pre-vca-partial", 0.43, true),
+            ("pre-vca-unity", 1.0, true),
+            ("post-vca-partial", 0.43, false),
+        ] {
+            check_bounce_mix_with_vca(name, TrackRenderMode::Bounce, Some(gain), |src, ret| {
+                src.volume = 0.68;
+                src.pan = -0.24;
+                src.set_send(ret, 0.88);
+                src.sends[0].pre_fader = pre;
+            });
+        }
+    }
+
     fn check_bounced_return(case: &str, setup: impl FnOnce(&mut Track, u64)) {
         check_bounce_mix(case, TrackRenderMode::Bounce, setup);
     }
 
     fn check_bounce_mix(case: &str, mode: TrackRenderMode, setup: impl FnOnce(&mut Track, u64)) {
+        let vca_gain = matches!(mode, TrackRenderMode::BounceInPlace).then_some(0.5);
+        check_bounce_mix_with_vca(case, mode, vca_gain, setup);
+    }
+
+    fn check_bounce_mix_with_vca(
+        case: &str,
+        mode: TrackRenderMode,
+        vca_gain: Option<f32>,
+        setup: impl FnOnce(&mut Track, u64),
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let mut app = DawApp::new();
         app.project = Project::demo_4bar();
         let id = app.project.tracks[0].id;
         let ret = app.project.add_return_track("Wet").unwrap();
         setup(app.project.track_mut(id).unwrap(), ret);
-        if matches!(mode, TrackRenderMode::BounceInPlace) {
+        if let Some(gain) = vca_gain {
             let vca = app.project.add_vca_track("Bus fader").unwrap();
             assert!(app.project.set_track_vca(id, Some(vca)));
-            app.project.track_mut(vca).unwrap().volume = 0.5;
+            app.project.track_mut(vca).unwrap().volume = gain;
         }
         let proof =
             std::env::var_os("OVERDAW_BOUNCE_PROOF_DIR").map(|p| PathBuf::from(p).join(case));
@@ -947,6 +976,13 @@ mod tests {
                 error < 1e-5,
                 "{case}: post-bounce return differs by {error}"
             );
+        }
+        // The return above is upstream of the fader, so it cannot detect a
+        // replacement whose direct (dry) path no longer follows the VCA.
+        let original = app.project.track(id).unwrap();
+        if matches!(mode, TrackRenderMode::Bounce) && needs_pre_fader_print(original) {
+            let printed = app.project.track(app.selected_track_id.unwrap()).unwrap();
+            assert_eq!(printed.vca, original.vca, "{case}: lost the live VCA");
         }
     }
 

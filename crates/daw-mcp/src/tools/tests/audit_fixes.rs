@@ -414,3 +414,119 @@ fn humanize_keeps_owned_pressure_with_each_jittered_note() {
         assert_eq!(h.project, before);
     }
 }
+
+#[test]
+fn grouped_nudge_pairs_pressure_before_any_neighbor_moves() {
+    use daw_core::MidiControlKind::{ControlChange, PolyPressure};
+    let mut h = TestHost::default();
+    let t = h.project.add_track("Lattice reed").unwrap();
+    let c = h.project.add_clip(t, "Accented answer", 0, 3360).unwrap();
+    let mut ids = Vec::new();
+    for (i, tick) in [120, 840, 1560].into_iter().enumerate() {
+        let ch = if i == 1 { Some(0) } else { None };
+        ids.push(
+            h.project
+                .add_note_with_channel(t, c, 65, 83, tick, 534, ch)
+                .unwrap(),
+        );
+        for (dt, value) in [(66, 29 + i as i16 * 33), (310, 109 - i as i16 * 25)] {
+            h.project
+                .add_control_point_with_channel(t, c, PolyPressure(65), tick + dt, value, ch)
+                .unwrap();
+        }
+    }
+    // Channel 2 uses the same pitch and ticks; its own performance must not follow.
+    h.project
+        .add_note_with_channel(t, c, 65, 65, 104, 2700, Some(1))
+        .unwrap();
+    h.project
+        .add_control_point_with_channel(t, c, PolyPressure(65), 906, 17, Some(1))
+        .unwrap();
+    h.project
+        .add_control_point(t, c, ControlChange(11), 906, 83)
+        .unwrap();
+    // One pressure point is genuinely shared between selected and stationary notes.
+    h.project.add_note(t, c, 65, 61, 220, 86).unwrap();
+    h.project
+        .add_control_point(t, c, PolyPressure(65), 247, 36)
+        .unwrap();
+    let original = h.project.clone();
+    let record = |project: &Project| {
+        let mut curve: Vec<_> = project
+            .clip(t, c)
+            .unwrap()
+            .control_events
+            .iter()
+            .map(|p| (p.id, p.tick, p.kind, p.channel, p.value))
+            .collect();
+        curve.sort_by_key(|p| p.0);
+        curve
+    };
+    for delta in [720i64, 1440] {
+        let expected: Vec<_> = record(&original)
+            .into_iter()
+            .map(|(id, tick, kind, ch, v)| {
+                let attached =
+                    matches!(kind, PolyPressure(65)) && ch.unwrap_or(0) == 0 && tick != 247;
+                (
+                    id,
+                    if attached { tick + delta as u64 } else { tick },
+                    kind,
+                    ch,
+                    v,
+                )
+            })
+            .collect();
+        let r = call(
+            &mut h,
+            "edit_midi_notes",
+            json!({"track":t,"clip":c,"note_ids":ids,"start_delta_ticks":delta}),
+        );
+        assert_eq!(r["updated_count"], 3);
+        assert_eq!(record(&h.project), expected);
+        call(&mut h, "undo", json!({}));
+        assert_eq!(h.project, original);
+    }
+}
+
+#[test]
+fn quantizing_a_pair_keeps_pressure_with_the_later_note() {
+    use daw_core::MidiControlKind::{ControlChange, PolyPressure};
+    let mut h = TestHost::default();
+    let t = h.project.add_track("Soft brass").unwrap();
+    let c = h.project.add_clip(t, "Delayed response", 0, 3840).unwrap();
+    let a = h.project.add_note(t, c, 70, 98, 750, 700).unwrap();
+    let b = h
+        .project
+        .add_note_with_channel(t, c, 70, 89, 1510, 280, Some(0))
+        .unwrap();
+    for (tick, value) in [(810, 90), (1080, 29), (1570, 116), (1710, 20)] {
+        h.project
+            .add_control_point(t, c, PolyPressure(70), tick, value)
+            .unwrap();
+    }
+    h.project
+        .add_control_point(t, c, ControlChange(11), 1570, 76)
+        .unwrap();
+    let initial = h.project.clone();
+    let r = call(
+        &mut h,
+        "quantize_notes",
+        json!({"track":t,"clip":c,"note_ids":[a,b],"grid":"1/4","strength":1.0}),
+    );
+    assert_eq!(r["moved"], 2);
+    let clip = h.project.clip(t, c).unwrap();
+    assert_eq!(
+        clip.notes.iter().map(|n| n.start_tick).collect::<Vec<_>>(),
+        [960, 1920]
+    );
+    assert_eq!(
+        clip.control_events
+            .iter()
+            .map(|p| (p.tick, p.value))
+            .collect::<Vec<_>>(),
+        [(1020, 90), (1290, 29), (1570, 76), (1980, 116), (2120, 20)]
+    );
+    call(&mut h, "undo", json!({}));
+    assert_eq!(h.project, initial);
+}

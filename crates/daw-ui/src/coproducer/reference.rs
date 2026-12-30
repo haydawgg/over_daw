@@ -114,6 +114,18 @@ fn revision_path(origin: &Path, file: &str) -> Result<PathBuf, String> {
     Ok(candidate)
 }
 
+fn revision_end_tick(map: &daw_core::TempoMap, exclusive_frame: u64, rate: u32) -> u64 {
+    // Half-open listening interval: do not score a new attack on the next
+    // downbeat. Only round upward when the nearest tick falls short of the
+    // required frame count (the two arrangements can have different tempos).
+    let nearest = map.sample_to_tick(exclusive_frame, rate);
+    if map.tick_to_sample(nearest, rate) < exclusive_frame {
+        nearest.saturating_add(1)
+    } else {
+        nearest
+    }
+}
+
 fn revision_pair(
     project: Project,
     origin: Option<PathBuf>,
@@ -141,7 +153,7 @@ fn revision_pair(
     }
     let start = map.sample_to_tick((from * rate as f64).round() as u64, rate);
     let first = map.tick_to_sample(start, rate);
-    let end = map.sample_to_tick(first + length, rate).saturating_add(1);
+    let end = revision_end_tick(&map, first + length, rate);
     if map.tick_to_sample(revision.sections_end_tick(), rate) < first + length {
         return Err("Revision does not cover the selected time".into());
     }
@@ -542,6 +554,31 @@ mod tests {
             "a whole-file decode refuses a reference this long"
         );
     }
+    #[test]
+    fn saved_revision_scores_only_the_sounded_ticks() {
+        let rate = 48_000;
+        let meter = daw_core::TempoMap::new(
+            113.,
+            &[daw_core::TempoPoint {
+                tick: 9600,
+                bpm: 79.,
+            }],
+        );
+        // Bar 3 starts with a new phrase. The native self-comparison must
+        // not count that downbeat on just the saved revision's side.
+        let edge = meter.tick_to_sample(9600, rate);
+        assert_eq!(revision_end_tick(&meter, edge, rate), 9600);
+        assert_eq!(revision_end_tick(&meter, edge - 1, rate), 9600);
+        assert_eq!(revision_end_tick(&meter, edge + 1, rate), 9601);
+        // Different-tempo sibling: the audio still needs enough frames to
+        // span the requested seconds, and no later MIDI onset belongs in it.
+        for last_frame in edge.saturating_sub(120)..=edge + 120 {
+            let end = revision_end_tick(&meter, last_frame, rate);
+            assert!(meter.tick_to_sample(end - 1, rate) < last_frame);
+            assert!(meter.tick_to_sample(end, rate) >= last_frame);
+        }
+    }
+
     #[test]
     fn revision_scope_and_blind_controls() {
         let d = tempfile::tempdir().unwrap();

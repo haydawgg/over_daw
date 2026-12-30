@@ -330,9 +330,26 @@ fn midi_details(a: Option<&Clip>, b: Option<&Clip>) -> (Vec<String>, Option<u64>
         if x.notes != y.notes {
             let mut counts = [0; 3];
             for (_, kind, old, new) in differences(x.notes.iter(), y.notes.iter(), |n| n.id) {
-                for note in old.into_iter().chain(new) {
-                    first = first.min(note.start_tick);
-                }
+                // A pure length edit changes the sound at the first of the
+                // two releases, not at an unmodified attack many bars earlier.
+                let at = match (old, new) {
+                    (Some(a), Some(b))
+                        if *a
+                            == (daw_core::MidiNote {
+                                duration_ticks: a.duration_ticks,
+                                ..*b
+                            }) =>
+                    {
+                        a.end_tick().min(b.end_tick())
+                    }
+                    _ => old
+                        .into_iter()
+                        .chain(new)
+                        .map(|n| n.start_tick)
+                        .min()
+                        .unwrap_or(0),
+                };
+                first = first.min(at);
                 counts[match kind {
                     ChangeKind::Add => 0,
                     ChangeKind::Edit => 1,
@@ -617,6 +634,31 @@ pub(crate) fn changes(before: &Project, after: &Project) -> Vec<PreviewChange> {
 mod tests {
     use super::*;
     use crate::tools::tests::TestHost;
+
+    #[test]
+    fn duration_only_edit_cues_the_first_changed_release() {
+        let mut host = TestHost::default();
+        let track = host.project.add_track("Held glass").unwrap();
+        let clip = host
+            .project
+            .add_clip(track, "Long phrase", 960, 23_040)
+            .unwrap();
+        let note = host
+            .project
+            .add_note(track, clip, 70, 93, 3600, 8800)
+            .unwrap();
+        for (duration, expected) in [(10_000_u64, 8800), (6000, 6000)] {
+            let result = call_tool(&mut host, "batch", &json!({"dry_run":true,"actions":[
+                {"tool":"edit_midi_notes","args":{"track":track,"clip":clip,"note_ids":[note],"duration_ticks":duration}}
+            ]})).unwrap();
+            assert_eq!(result["listen_tick"], 960 + 3600 + expected);
+        }
+        // A velocity edit changes the attack; do not move the cue in that case.
+        let result = call_tool(&mut host, "batch", &json!({"dry_run":true,"actions":[
+            {"tool":"edit_midi_notes","args":{"track":track,"clip":clip,"note_ids":[note],"duration_ticks":6000,"velocity":106}}
+        ]})).unwrap();
+        assert_eq!(result["listen_tick"], 960 + 3600);
+    }
 
     #[test]
     fn audition_cue_follows_a_late_edit_in_a_long_clip() {
