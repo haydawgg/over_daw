@@ -401,3 +401,28 @@ fn perform_promotes_an_already_docked_cue_desk() {
     assert!(!w.app.timeline.cue_panel_open);
     assert_eq!(w.app.layout.panes, crate::app_state::Panes::Split);
 }
+
+#[test]
+fn perform_leaves_the_editing_tools_and_inspector_to_arrange() {
+    let mut w = Window::new(1600., 900.);
+    w.settle();
+    let shown = |w: &Window, name: &str| w.nodes.iter().any(|(label, _, _)| label == name);
+    assert!(shown(&w, "Split"), "the pane tabs belong to Arrange");
+    let inspector = *w.app.inspector_open_mut(false);
+    let segment = w.segment("Perform");
+    w.click_at(segment.center());
+    w.settle();
+    assert!(w.app.performing());
+    assert!(!*w.app.inspector_open_mut(false));
+    assert!(!shown(&w, "Split"));
+    let segment = w.segment("Arrange");
+    w.click_at(segment.center());
+    w.settle();
+    assert!(!w.app.performing());
+    assert_eq!(
+        *w.app.inspector_open_mut(false),
+        inspector,
+        "Arrange keeps its own"
+    );
+    assert!(shown(&w, "Split"));
+}

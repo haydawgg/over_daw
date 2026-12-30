@@ -39,7 +39,6 @@ impl DawApp {
         let mut notice = None;
         region().show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            caption(ui, "03  /  SONG MAP");
             ui.horizontal_wrapped(|ui| {
                 heading(ui, "Playlist");
                 self.pattern_actions(ui, time);

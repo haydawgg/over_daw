@@ -70,7 +70,7 @@ Click **Arrange** at the top. Each row is a track, and each colored block is a c
 
 To add another part, press **Ctrl+T** for a new instrument track, double-click its empty lane to make
 a clip, and draw some notes. Choose its sound on the **Instrument** tab at the left, or open
-**Browser → Inst → Presets** and use the up and down arrows to listen.
+**Browser → Instruments → Presets** and use the up and down arrows to listen.
 
 ### 3. Turn the loop into a song
 
@@ -127,7 +127,7 @@ MIDI** saves it, and **Idea History** brings back earlier phrases until you clos
   adds your own. Drag a sound onto a track. **Match tempo** plays loops at your song's speed.
 - **Built-in devices:** OverDAW comes with drums, a Drum Rack, FM keys, a sampler, EQ, compressor,
   limiter, reverb, delay and more. See [the full list](plugins/README.md).
-- **Your own plug-ins:** open **Browser → Inst** or **FX** and click **Scan**. OverDAW loads CLAP
+- **Your own plug-ins:** open **Browser → Instruments** or **FX** and click **Scan**. OverDAW loads CLAP
   plug-ins everywhere, VST3 on Windows, Linux and Apple silicon Macs, Audio Units on Apple silicon
   Macs, and LV2 on Linux.
 

@@ -214,9 +214,11 @@ impl DawApp {
                         self.command_toggle(ui, Id::Tips, !self.layout.tips_dismissed, ui_time);
                         self.command_toggle(ui, Id::ReduceMotion, self.layout.reduce_motion, ui_time);
                         self.command_item(ui, Id::Appearance, ui_time);
+                        let full = crate::commands::is_full_screen(&ctx);
+                        self.command_toggle(ui, Id::FullScreen, full, ui_time);
                         ui.separator();
                         self.folders_menu(ui);
-                        if ui.selectable_label(self.desk.open, "Pattern Desk").clicked() {
+                        if ui.selectable_label(self.desk.open, "Patterns").clicked() {
                             self.set_desk_open(!self.desk.open);
                             ui.close();
                         }
@@ -489,6 +491,7 @@ impl DawApp {
                     // Keep the four workspaces at 1080p / 150% zoom. Search
                     // yields its label first, then the panel icons give way.
                     let wide_nav = width >= 1152.;
+                    self.layout.wide_nav = wide_nav;
                     let view_labels: &[&str] = if wide_nav {
                         &["Arrange", "Patterns", "Mixer", "Perform"]
                     } else {
@@ -537,9 +540,7 @@ impl DawApp {
                         Mix
                     } else if wide_nav && self.desk.open {
                         Patterns
-                    } else if wide_nav && self.timeline.cue_panel_open
-                        && self.layout.panes == crate::app_state::Panes::Timeline
-                    {
+                    } else if self.performing() {
                         Perform
                     } else {
                         Arrange
@@ -559,7 +560,7 @@ impl DawApp {
                     let tips: &[&str] = if wide_nav {
                         &[
                             &arrange_tip,
-                            "Pattern Desk · Rack and Playlist",
+                            "Build beats in the Rack and lay them out in the Playlist",
                             &mix_tip,
                             "Cue Desk · Launch and hold sections",
                         ]
@@ -708,8 +709,10 @@ impl DawApp {
                 let punch_locked = self.recording.timing_locked();
                 let count_in_flash = self.count_in_flash(ui_time);
                 let active_track = self.active_track_id();
-                // The song overview never renders in the Mixer view.
-                self.transport.suppress_overview = self.bottom_tab == BottomTab::Mixer;
+                // The Mixer gives its height to the faders: no separate overview row.
+                let in_mixer = self.bottom_tab == BottomTab::Mixer;
+                self.transport.suppress_overview = in_mixer;
+                self.transport.master_strip_shown = in_mixer && self.mixer.master_strip_shown();
                 self.transport.sections = self.project.sections();
                 let previous_tempo = self.project.tempo_map();
                 let mut punch_region = self.project.transport.punch_region;
@@ -1219,10 +1222,23 @@ mod tests {
                 header.app.project.signature_map().bar_tick(4),
                 "{width}"
             );
-            let meter = header.bounds("Master level meter");
+            // The master strip has the level, so a wide header is all song overview.
+            let meters = |header: &Header| {
+                header
+                    .nodes
+                    .iter()
+                    .any(|(label, _, _)| label.starts_with("Master level meter"))
+            };
+            assert!(meters(&header));
             header.click("Mixer");
-            assert_eq!(count(&header), 0, "{width} inline");
-            assert_eq!(header.bounds("Master level meter"), meter);
+            header.frame(vec![]);
+            assert_eq!(count(&header), 1, "{width} inline");
+            assert_eq!(meters(&header), width < 1340.0, "{width}: room to swap");
+            // Field has no master strip, so the header keeps the master.
+            header.app.mixer.field_mode = true;
+            header.frame(vec![]);
+            assert!(meters(&header), "{width} field");
+            header.app.mixer.field_mode = false;
             header.click("Arrange");
             assert_eq!(count(&header), 1);
             header.app.transport.show_overview = true;
@@ -1230,7 +1246,7 @@ mod tests {
             assert_eq!(count(&header), 1);
             header.app.bottom_tab = BottomTab::Mixer;
             header.frame(vec![]);
-            assert_eq!(count(&header), 0);
+            assert!(count(&header) <= 1);
         }
     }
 
@@ -1290,8 +1306,12 @@ mod tests {
             header.app.bottom_tab = BottomTab::Mixer;
             header.frame(vec![]);
             header.frame(vec![]);
-            assert_eq!(rects, controls.map(|label| header.bounds(label)), "{width}");
-            assert!(!header.labels().contains(&"Song overview"));
+            // A wide header swaps the master for the song overview. Nothing else moves.
+            let swapped = header.labels().contains(&"Song overview");
+            let kept = controls.len() - usize::from(swapped);
+            for (label, rect) in controls.iter().zip(rects).take(kept) {
+                assert_eq!(header.bounds(label), rect, "{width}: {label}");
+            }
             header.app.bottom_tab = BottomTab::PianoRoll;
         }
     }

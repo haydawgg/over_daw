@@ -52,7 +52,7 @@ const TOPICS: &[Topic] = &[
     Topic {
         title: "Build a variation",
         steps: &[
-            "In View > Pattern Desk, choose a pattern. Loop Pattern plays its range with the rest of the mix.",
+            "In View > Patterns, choose a pattern. Loop Pattern plays its range with the rest of the mix.",
             "In Playlist, drag a pattern to a free bar or use Paint to repeat it. Escape cancels a drag.",
             "Choose a free bar and Make Variation to edit a separate copy. Check EDITING for the bar and ARMED for the recording track.",
         ],

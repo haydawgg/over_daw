@@ -360,7 +360,9 @@ fn a_button_shows_what_it_is_before_it_is_touched() {
     assert_eq!(action.fill, palette::bg3());
     assert_eq!(picker.fill, palette::bg0());
     assert_eq!(off.fill, Color32::TRANSPARENT);
-    assert_eq!(on.fill, role::primary_container());
+    // Lit, but not the solid accent of the picked workspace or tool.
+    assert_ne!(on.fill, off.fill);
+    assert_ne!(on.fill, role::primary_container());
     assert_eq!(play.fill, action.fill, "Play acts, so it stays filled");
 }
 

@@ -7,8 +7,12 @@ On a Mac, use **⌘** for Ctrl and **⌥** for Alt.
 ## Find your way around
 
 On wide screens, switch between **Arrange**, **Patterns**, **Mixer** and **Perform**
-in the header. Smaller windows keep the two main views and offer [Pattern Desk](pattern-desk/README.md)
+in the header. Smaller windows keep the two main views and offer [Patterns](pattern-desk/README.md)
 from View and Cue Desk from the Sections lane. The beat starter opens the rack.
+
+OverDAW opens full screen. Press **F11**, or choose **View → Full Screen**, to switch
+between full screen and a window. To always start in a window, set the
+`OVERDAW_WINDOWED` environment variable to `1`.
 
 In Arrange, use **Tracks**, **Split** or **Editor** to change how much of the song
 you see. Double-click a MIDI clip below its title to reveal that point in the
@@ -94,12 +98,12 @@ pair. Individual faders, inserts, sends and automation stay in place.
 The mixer reveals the new fader, and **Undo** restores the prior routes
 and removes the bus together. Stop playback or recording before creating it.
 
-## Pattern Desk and sounds
+## Patterns and sounds
 
 - **Alt+V** or **Transport → Make Variation** opens an independent copy of the selected MIDI or step clip for editing. Pick the destination in Playlist or use the next bar boundary after the clip.
 - **Transport → Loop Pattern** plays the full mix over the selected clip. Press it again while that range plays to turn looping off. **Ctrl+L** (**⌘L** on Mac) still sets the loop from the selection.
-- In **View → Pattern Desk → Playlist**, drag a clip to copy it, **Paint** to repeat, or **Erase** to remove whole MIDI clips. **Esc** cancels a drag. One Undo reverses a whole stroke.
-- **Sounds → Inst → Presets** lists factory patches for Drums and FM Keys. **↑/↓** auditions, **Esc** stops preview, and **Replace** or **+ Track** applies the selected sound.
+- In **View → Patterns → Playlist**, drag a clip to copy it, **Paint** to repeat, or **Erase** to remove whole MIDI clips. **Esc** cancels a drag. One Undo reverses a whole stroke.
+- **Sounds → Instruments → Presets** lists factory patches for Drums and FM Keys. **↑/↓** auditions, **Esc** stops preview, and **Replace** or **+ Track** applies the selected sound.
 
 ## Tracks, takes and shortcuts
 

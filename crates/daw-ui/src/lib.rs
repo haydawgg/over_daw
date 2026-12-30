@@ -219,6 +219,14 @@ pub fn run() -> eframe::Result {
         }
         .with_active(false);
     }
+    let full_screen = opens_full_screen(
+        capture.is_some(),
+        std::env::var_os("OVERDAW_WINDOWED").is_some(),
+    );
+    if full_screen {
+        // The inner size above is what F11 returns to.
+        viewport = viewport.with_fullscreen(true);
+    }
     let options = eframe::NativeOptions {
         viewport,
         ..Default::default()
@@ -244,6 +252,13 @@ pub fn run() -> eframe::Result {
                 app.apply_capture_scenario(capture.scenario);
                 app.capture = Some(capture);
             } else {
+                if full_screen {
+                    // Full screen hides the window's own buttons, so say how to
+                    // get them back. Anything more urgent below replaces this.
+                    let leave = commands::CommandId::FullScreen
+                        .hint(&cc.egui_ctx, "Full screen. Leave it in the View menu");
+                    app.set_status(leave, false, 0.0);
+                }
                 app.files.recovery = daw_save::RecoveryStore::discover();
                 app.recover_journaled_takes();
                 app.restore_layout(&cc.egui_ctx);
@@ -546,6 +561,8 @@ impl DawApp {
                 show_audio_settings: false,
                 show_synth_panel: true,
                 show_mixer_inspector: false,
+                show_perform_inspector: false,
+                wide_nav: false,
                 show_compact_inspector: false,
                 show_keyboard_panel: false,
                 inspector_tab: Default::default(),
@@ -926,6 +943,12 @@ impl eframe::App for DawApp {
     }
 }
 
+/// OverDAW opens full screen for people. Screenshot runs keep their own window
+/// size, and `OVERDAW_WINDOWED` keeps a hand-run test in an ordinary window.
+fn opens_full_screen(capturing: bool, windowed: bool) -> bool {
+    !capturing && !windowed
+}
+
 /// Whether this frame's input could change the project (and so needs an undo snapshot).
 ///
 /// Pure pointer movement can't edit anything unless a button is held for a drag that
@@ -1073,6 +1096,13 @@ fn arrange_divider(ui: &mut egui::Ui, current: f32, min: f32, max: f32) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_real_launch_opens_full_screen() {
+        assert!(opens_full_screen(false, false));
+        assert!(!opens_full_screen(true, false), "screenshot runs");
+        assert!(!opens_full_screen(false, true), "OVERDAW_WINDOWED");
+    }
 
     #[test]
     fn alt_click_solo_isolates_and_alt_click_mute_clears() {

@@ -441,8 +441,8 @@ fn plugin_matches(plugin: &daw_engine::DiscoveredClapPlugin, query: &str) -> boo
 
 type PluginHit<'a> = (usize, &'a daw_engine::DiscoveredClapPlugin);
 
-/// Favorites and recent picks are shortcuts; every result remains in the
-/// canonical built-in or third-party group. Keep all formats of an ID.
+/// Favorites and recent picks are shortcuts; every result is also in its
+/// built-in or third-party group. Keep all formats of an ID.
 fn plugin_groups<'a>(
     matches: &[PluginHit<'a>],
     browser: &SampleBrowser,
@@ -588,7 +588,12 @@ impl DawApp {
             .cloned()
             .collect();
         let matches: Vec<_> = plugins.iter().enumerate().collect();
-        let groups = plugin_groups(&matches, &self.samples);
+        let mut groups = plugin_groups(&matches, &self.samples);
+        // Each plug-in is listed once, in the first group that has it.
+        let mut listed = std::collections::HashSet::new();
+        for (_, items) in &mut groups {
+            items.retain(|(index, _)| listed.insert(*index));
+        }
 
         let mut action = None;
         egui::ScrollArea::vertical()
@@ -603,9 +608,13 @@ impl DawApp {
                     ui.label("Insert on Master");
                 }
                 ui.label(
-                    egui::RichText::new("Drag onto Devices to add · ☆ keeps it at the top")
-                        .small()
-                        .color(theme::palette::text_muted()),
+                    egui::RichText::new(if want_inst {
+                        "Click a name for its sounds, or drag it onto a track"
+                    } else {
+                        "Drag onto Devices to add · ☆ keeps it at the top"
+                    })
+                    .small()
+                    .color(theme::palette::text_muted()),
                 );
                 ui.add_space(4.0);
                 for (group_title, items) in &groups {
@@ -615,7 +624,7 @@ impl DawApp {
                     ui.label(theme::micro_heading(*group_title));
                     ui.add_space(2.0);
                     for (_, plugin) in items {
-                        ui.push_id((group_title, &plugin.path, &plugin.id), |ui| {
+                        ui.push_id((&plugin.path, &plugin.id), |ui| {
                             if let Some(row) = self.plugin_row(ui, plugin, want_inst) {
                                 action = Some(row);
                             }
@@ -637,9 +646,10 @@ impl DawApp {
         }
     }
 
-    /// One plug-in in the library: a star, then either an instrument card
-    /// (preset, Preview, Replace, New track) or an effect button. The name
-    /// drags a [`PluginDragPayload`].
+    /// One plug-in in the library: a star, then either an instrument or an effect
+    /// button. An instrument is one line until its name is clicked, which opens its
+    /// preset, Preview, Replace and New track. The name drags a
+    /// [`PluginDragPayload`].
     fn plugin_row(
         &mut self,
         ui: &mut egui::Ui,
@@ -694,17 +704,36 @@ impl DawApp {
                 .checked_sub(1)
                 .map(|i| (presets[i].name, presets[i].params))
         };
+        let open_key = egui::Id::unique("library_open_instrument");
+        let me = (plugin.path.clone(), plugin.id.clone());
+        let mut open = ui.data(|d| d.get_temp(open_key)).as_ref() == Some(&me);
         ui.horizontal(|ui| {
             if plugin_star(ui, favorite, &plugin.name) {
                 action = Some(PluginRowAction::ToggleFavorite(plugin.id.clone()));
             }
             let title = ui
                 .add(
-                    egui::Label::new(theme::heading(&plugin.name))
+                    egui::Button::selectable(
+                        open,
+                        (theme::heading(&plugin.name), egui::Atom::grow()),
+                    )
                         .truncate()
-                        .sense(egui::Sense::click_and_drag()),
+                        .sense(egui::Sense::click_and_drag())
+                        .min_size(egui::vec2(ui.available_width(), 24.0)),
                 )
-                .on_hover_text("Drag onto a track, a mixer strip, + Add Track or Devices");
+                .on_hover_text(
+                    "Click for its sounds, Replace and + Track\nDrag onto a track, a mixer strip, + Add Track or Devices",
+                );
+            if title.clicked() {
+                open = !open;
+                ui.data_mut(|d| {
+                    if open {
+                        d.insert_temp(open_key, me.clone());
+                    } else {
+                        d.remove_temp::<(PathBuf, String)>(open_key);
+                    }
+                });
+            }
             if title.hovered() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
             }
@@ -714,22 +743,23 @@ impl DawApp {
                 preset: preset(index),
             });
         });
-        // One row per instrument (preset, preview, replace, new track) so a
-        // short library still lists several instruments, not two.
+        if !open {
+            return action;
+        }
+        if !presets.is_empty() {
+            egui::ComboBox::from_id_salt("preset_choice")
+                .width(ui.available_width())
+                .selected_text(index.checked_sub(1).map_or("Default", |i| presets[i].name))
+                .show_picker(ui, |ui| {
+                    ui.selectable_value(&mut index, 0, "Default");
+                    for (i, p) in presets.iter().enumerate() {
+                        ui.selectable_value(&mut index, i + 1, p.name);
+                    }
+                });
+            ui.data_mut(|d| d.insert_temp(key, index));
+        }
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
-            if !presets.is_empty() {
-                egui::ComboBox::from_id_salt("preset_choice")
-                    .width(84.0)
-                    .selected_text(index.checked_sub(1).map_or("Default", |i| presets[i].name))
-                    .show_picker(ui, |ui| {
-                        ui.selectable_value(&mut index, 0, "Default");
-                        for (i, p) in presets.iter().enumerate() {
-                            ui.selectable_value(&mut index, i + 1, p.name);
-                        }
-                    });
-                ui.data_mut(|d| d.insert_temp(key, index));
-            }
             let payload = PluginDragPayload {
                 plugin: plugin.clone(),
                 instrument: true,
@@ -773,7 +803,7 @@ impl DawApp {
                 action = Some(PluginRowAction::NewTrack(payload.clone()));
             }
         });
-        ui.separator();
+        ui.add_space(6.0);
         action
     }
 
@@ -1051,25 +1081,25 @@ impl DawApp {
                 });
                 ui.add_space(2.0);
                 let old_tab = self.samples.tab;
-                theme::segmented(
+                theme::tabs(
                     ui,
                     "library_browser_tab",
                     &mut self.samples.tab,
                     &[
                         (BrowserTab::Samples, "Samples"),
-                        (BrowserTab::Instruments, "Inst"),
+                        (BrowserTab::Instruments, "Instruments"),
                         (BrowserTab::Effects, "FX"),
-                        (BrowserTab::Templates, "Tmpl"),
+                        (BrowserTab::Templates, "Templates"),
                     ],
-                    theme::Size::Small,
+                    &[], theme::Size::Small,
                 );
                 let instruments = self.samples.tab == BrowserTab::Instruments;
-                let view_changed = instruments && theme::segmented(
+                let view_changed = instruments && theme::tabs(
                     ui,
                     "inst_view",
                     &mut self.samples.presets.show,
                     &[(false, "Plug-ins"), (true, "Presets")],
-                    theme::Size::Small,
+                    &[], theme::Size::Small,
                 );
                 if old_tab != self.samples.tab || view_changed {
                     self.stop_sample_preview();

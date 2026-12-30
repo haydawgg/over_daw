@@ -319,7 +319,12 @@ impl DawApp {
             )
         });
         let mut at_launch = self.layout.start_at_launch;
-        let modal = egui::Modal::new(egui::Id::unique("start_screen")).show(ctx, |ui| {
+        let mut frame = egui::Frame::popup(&ctx.global_style());
+        if !short {
+            frame = frame.inner_margin(20);
+        }
+        let modal = egui::Modal::new(egui::Id::unique("start_screen")).frame(frame);
+        let modal = modal.show(ctx, |ui| {
             ui.set_width(width);
             // At higher interface zoom, keep the project actions above the
             // scroll area. Changing tabs must not move their hit targets.
@@ -374,7 +379,7 @@ impl DawApp {
                 .on_hover_text(text);
             });
             ui.add_space(10.0);
-            let reserved = if short { 122.0 } else { 170.0 };
+            let reserved = if short { 122.0 } else { 200.0 };
             egui::ScrollArea::vertical()
                 .id_salt(("start_body", compact, show_recent))
                 .auto_shrink([false, false])

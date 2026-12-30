@@ -102,7 +102,8 @@ impl TimelineView {
                 && Id::AddTrack.consume(ui.ctx());
             let mut add_track_clicked = false;
             let mut add_clip_clicked = false;
-            let (add_button, _) = theme::menu_button(
+            let performing = self.performing;
+            let add_button = (!performing).then(|| theme::menu_button(
                 ui,
                 Button::new("Add")
                     .with_icon(Icon::Plus)
@@ -203,8 +204,8 @@ impl TimelineView {
                         ui.close();
                     }
                 },
-            );
-            if add_button.clicked() {
+            ).0);
+            if add_button.is_some_and(|button| button.clicked()) {
                 // Pick up templates saved since the menu last opened.
                 out.refresh_templates = true;
             }
@@ -234,6 +235,7 @@ impl TimelineView {
                 }
             }
 
+            if !performing {
             gap(ui);
             theme::Dropdown::new(
                 "arrangement_snap",
@@ -271,6 +273,7 @@ impl TimelineView {
                 theme::Size::Small,
             ) {
                 self.set_edit_mode(mode);
+            }
             }
 
             gap(ui);
@@ -379,6 +382,9 @@ impl TimelineView {
                 } else {
                     "Actions".to_owned()
                 };
+                if performing {
+                    return;
+                }
                 theme::menu_button(ui, Button::new(label).small(), |ui| {
                     ui.set_min_width(230.0);
                     let action =

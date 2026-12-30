@@ -117,14 +117,6 @@ pub mod palette {
     pub fn text_muted() -> Color32 {
         super::themes::colors().surfaces.text_muted
     }
-    // Live performance views: a mint stereo field and an amber section deck.
-    pub const FIELD_ACCENT: Color32 = Color32::from_rgb(141, 236, 182);
-    pub const FIELD_SURFACE: Color32 = Color32::from_rgb(14, 31, 30);
-    pub const FIELD_GRID: Color32 = Color32::from_rgb(47, 78, 67);
-    pub const CUE_ACCENT: Color32 = Color32::from_rgb(255, 181, 127);
-    pub const CUE_SURFACE: Color32 = Color32::from_rgb(37, 29, 31);
-    pub const CUE_RING: Color32 = Color32::from_rgb(76, 62, 65);
-    pub const CUE_HUB: Color32 = Color32::from_rgb(117, 85, 74);
     /// Recessed display wells: device graphs, meter bodies, velocity lanes.
     pub fn well() -> Color32 {
         super::themes::colors().surfaces.well
@@ -1039,17 +1031,15 @@ impl Button {
                 text: text_on(color),
             },
             (Some((true, color, OnStyle::Tint)), _) => Look {
-                fill: if color == role::accent() {
-                    role::primary_container()
-                } else {
-                    mix(bg2(), color, 0.34)
-                },
+                // Panel toggles use the accent. There can be many on at once, so
+                // they are tinted lighter than a status such as input monitoring.
+                fill: mix(
+                    bg2(),
+                    color,
+                    if color == role::accent() { 0.16 } else { 0.34 },
+                ),
                 border: color.gamma_multiply(0.7),
-                text: if color == role::accent() {
-                    role::on_primary_container()
-                } else {
-                    mix(text(), color, 0.45)
-                },
+                text: mix(text(), color, 0.45),
             },
             (Some((false, ..)) | None, Kind::Ghost) => Look {
                 fill: clear,
@@ -1712,6 +1702,35 @@ pub fn segmented_with_tips<T: PartialEq + Copy>(
     tips: &[&str],
     size: Size,
 ) -> bool {
+    let picked = (role::primary_container(), role::on_primary_container());
+    segments(ui, id_salt, value, options, tips, size, picked)
+}
+
+/// [`segmented_with_tips`] for tabs that only choose which pane is showing. The
+/// picked tab is raised, not colored, so the accent is left for the workspace and
+/// the tool in hand: what a click will actually do.
+pub fn tabs<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    id_salt: &str,
+    value: &mut T,
+    options: &[(T, &str)],
+    tips: &[&str],
+    size: Size,
+) -> bool {
+    let picked = (palette::bg4(), palette::text());
+    segments(ui, id_salt, value, options, tips, size, picked)
+}
+
+/// `picked` is the fill and ink of the selected segment.
+fn segments<T: PartialEq + Copy>(
+    ui: &mut Ui,
+    id_salt: &str,
+    value: &mut T,
+    options: &[(T, &str)],
+    tips: &[&str],
+    size: Size,
+    picked: (Color32, Color32),
+) -> bool {
     let font = FontId::new(size.font(), medium());
     let galleys: Vec<_> = options
         .iter()
@@ -1803,7 +1822,7 @@ pub fn segmented_with_tips<T: PartialEq + Copy>(
             pos2(rect.left() + l, rect.top() + 2.0),
             pos2(rect.left() + r, rect.bottom() - 2.0),
         );
-        painter.rect_filled(indicator, seg_radius, role::primary_container());
+        painter.rect_filled(indicator, seg_radius, picked.0);
         indicator_span = Some((indicator.left(), indicator.right()));
     }
 
@@ -1867,7 +1886,7 @@ pub fn segmented_with_tips<T: PartialEq + Copy>(
         if lit_rect.width() > 0.5 {
             painter
                 .with_clip_rect(lit_rect.intersect(painter.clip_rect()))
-                .galley(pos, galley, role::on_primary_container());
+                .galley(pos, galley, picked.1);
         }
         if response.hovered() && !selected {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);

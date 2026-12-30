@@ -362,3 +362,17 @@ fn frozen_track_insert_bypass_clicks_do_nothing() {
         "frozen insert bypass stays unchanged"
     );
 }
+
+#[test]
+fn strips_share_spare_width_up_to_a_limit() {
+    let size = StripSize::default();
+    let base = size.width(false);
+    assert_eq!(
+        size.fitted(false, 400., 12, 0.),
+        base,
+        "crowded: scroll instead"
+    );
+    assert_eq!(size.fitted(false, 9000., 4, 0.), base * 1.6);
+    let compact = StripSize::Compact;
+    assert_eq!(compact.fitted(false, 9000., 4, 0.), compact.width(false));
+}

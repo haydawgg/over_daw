@@ -579,7 +579,7 @@ impl DawApp {
         } else {
             "Review"
         };
-        if theme::segmented(
+        if theme::tabs(
             ui,
             "producer_tabs",
             &mut producer.tab,
@@ -589,6 +589,7 @@ impl DawApp {
                 (History, "History"),
                 (Setup, "Setup"),
             ],
+            &[],
             theme::Size::Medium,
         ) {
             producer.ideas_open = producer.tab == Ideas;

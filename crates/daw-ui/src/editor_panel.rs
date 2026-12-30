@@ -184,7 +184,7 @@ impl DawApp {
             } else {
                 Panes::Split
             };
-            if theme::segmented_with_tips(
+            if theme::tabs(
                 ui,
                 "pane_layout",
                 &mut panes,
@@ -206,7 +206,7 @@ impl DawApp {
                 return;
             }
             let mut tab = self.bottom_tab;
-            if theme::segmented_with_tips(
+            if theme::tabs(
                 ui,
                 "editor_pane_tab",
                 &mut tab,
@@ -451,8 +451,14 @@ impl DawApp {
             // The docked Cue Desk adds its own height, taken from the editor
             // below (down to a few rows: while cueing, the song matters more
             // than the note editor); the divider keeps sizing the arrangement.
+            let performing = self.performing();
+            self.timeline.performing = performing;
             let cue_bar_h = if !self.timeline.cue_panel_open {
                 0.0
+            } else if performing && avail_h >= 530. {
+                // Read from across the room: the sections take what the tracks
+                // leave, and never less than the docked bar.
+                (avail_h - fit_h - 4.0).clamp(216., (avail_h * 0.55).max(216.))
             } else if self.layout.panes == Panes::Timeline && avail_h >= 530. {
                 216.
             } else if timeline_h >= 240.0 {
@@ -467,7 +473,9 @@ impl DawApp {
                 .max(timeline_h);
             let tracks_only =
                 self.layout.panes == Panes::Timeline && self.bottom_tab != BottomTab::Mixer;
-            let timeline_h = if tracks_only {
+            let timeline_h = if performing {
+                avail_h.max(64.)
+            } else if tracks_only {
                 (avail_h - 38.).max(64.)
             } else {
                 (timeline_h + cue_bar_h).min(cue_max_h)
@@ -729,7 +737,10 @@ impl DawApp {
             if self.bottom_tab == BottomTab::Mixer {
                 ui.separator();
             } else {
-                self.draw_pane_tabs(ui, ui_time);
+                // Perform is left from the header; its panes don't split.
+                if !performing {
+                    self.draw_pane_tabs(ui, ui_time);
+                }
             }
 
             if tracks_only

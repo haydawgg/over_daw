@@ -12,7 +12,27 @@ use egui::{Key, Rect, Sense, pos2, vec2};
 /// The hit colour for a drum lane, shared by this editor and Pattern Desk's
 /// rack so one pattern looks the same in both.
 pub(crate) fn lane_tint(lane: usize) -> egui::Color32 {
-    [role::accent(), role::AUTO_PARAM, role::PLAY, role::SOLO][lane % 4]
+    use crate::theme::track;
+    // By family, so a glance finds the kick, the backbeat, the hats and the fills.
+    // The order is the drum map's: see `lane_names`.
+    [
+        track::SKY,        // Kick
+        track::ROSE,       // Snare
+        track::EMERALD,    // Closed hat
+        track::LIME,       // Open hat
+        track::VIOLET,     // Clap
+        track::STEEL,      // Rim
+        track::PERIWINKLE, // Low tom
+        role::SOLO,        // Crash
+        role::LOOP,        // Ride
+        track::PERIWINKLE, // Toms
+        track::PERIWINKLE,
+        track::PERIWINKLE,
+        track::PERIWINKLE,
+        track::PERIWINKLE,
+        track::ROSE, // Electric snare
+        track::SAGE, // Pedal hat
+    ][lane % 16]
 }
 
 const BANKS: [(u8, &str); 4] = [(0, "A"), (1, "B"), (2, "C"), (3, "D")];
