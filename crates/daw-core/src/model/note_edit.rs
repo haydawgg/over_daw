@@ -327,8 +327,9 @@ impl Project {
         Ok(targeted.len())
     }
 
-    /// Mirror targeted notes' positions within their span, controllers
-    /// included when every note is targeted. Returns notes moved.
+    /// Mirror the audible gates within the selection, including controllers
+    /// when every audible note is targeted. A crop retains offcut data, but
+    /// that hidden performance must not set the pivot or enter the result.
     pub fn reverse_notes(&mut self, track_id: u64, clip_id: u64, note_ids: &[u64]) -> usize {
         let mut next_id = self.next_id;
         let Some(track_channel) = self.track(track_id).map(|t| t.midi_output_channel) else {
@@ -337,17 +338,27 @@ impl Project {
         let Some(clip) = self.clip_mut(track_id, clip_id) else {
             return 0;
         };
-        let targeted = Self::targeted_indices(clip, note_ids);
-        let (Some(span_start), Some(span_end)) = (
+        let window = clip.editable_midi_ticks();
+        let mut targeted = Self::targeted_indices(clip, note_ids);
+        targeted.retain(|&i| clip.notes[i].start_tick < window);
+        let (Some(span_start), Some(stored_end)) = (
             targeted.iter().map(|&i| clip.notes[i].start_tick).min(),
             targeted.iter().map(|&i| clip.notes[i].end_tick()).max(),
         ) else {
             return 0;
         };
-        let moved = control_time::Moved::of(clip, &targeted);
+        let span_end = stored_end.min(window);
+        let moved = control_time::Moved::for_reverse(clip, &targeted, window);
         for &idx in &targeted {
             let note = &mut clip.notes[idx];
-            note.start_tick = span_start + (span_end - note.end_tick());
+            let played_end = note.end_tick().min(window);
+            let start = span_start + (span_end - played_end);
+            if start != note.start_tick {
+                // The original clip edge gated the held note. Once moved
+                // earlier, an untrimmed duration would introduce a new hold.
+                note.duration_ticks = played_end - note.start_tick;
+                note.start_tick = start;
+            }
         }
         control_time::reverse(
             clip,

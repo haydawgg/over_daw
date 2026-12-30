@@ -194,8 +194,8 @@ pub fn process_audio_window_repitch(
 
 /// Transient-sliced stretch: detects onsets in the source window, maps each
 /// grain to its proportional output position, and plays it at natural speed
-/// (or resampled by the pitch factor) with a 4 ms equal-power crossfade at
-/// grain boundaries. Falls back to the spectral path without two transients.
+/// (or resampled by the pitch factor) with a short fade on the outgoing
+/// grain only. Falls back to the spectral path without two transients.
 pub fn process_audio_window_beats(
     source: &DecodedAudio,
     source_start_frame: usize,
@@ -253,7 +253,7 @@ pub fn process_audio_window_beats(
         0.0
     };
     let step = (f64::from(pitch) / 12.0).exp2();
-    let crossfade = ((f64::from(source.sample_rate) * 0.004).round() as usize).max(1);
+    let tail_fade = ((f64::from(source.sample_rate) * 0.004).round() as usize).max(1);
     let mut output = StereoOutput::zeroed(target_frames)?;
     let scale = target_frames as f64 / source_frames as f64;
     for pair in onsets.windows(2) {
@@ -271,13 +271,13 @@ pub fn process_audio_window_beats(
         // A grain may ring only its natural length: reading past the next
         // transient would pre-echo it, and reading less than the destination
         // span leaves the intended silence instead of smearing grains together.
-        let copy_len = natural_len
-            .min(dst_len.saturating_add(crossfade))
-            .min(target_frames - out_start);
+        // End the outgoing grain before the next attack. Fading the
+        // incoming grain would erase impulses on detector block boundaries.
+        let copy_len = natural_len.min(dst_len);
         if copy_len == 0 {
             continue;
         }
-        let fade = crossfade.min(copy_len / 2).max(1).min(copy_len);
+        let fade = tail_fade.min(copy_len / 2);
         for offset in 0..copy_len {
             let position = grain_start as f64 + offset as f64 * step;
             // `natural_len` bounds the last read strictly before `grain_end`.
@@ -288,17 +288,11 @@ pub fn process_audio_window_beats(
             let frac = (position - index as f64) as f32;
             let sample_l = hermite_at(window.left_slice(), index, frac);
             let sample_r = hermite_at(window.right_slice(), index, frac);
-            let fade_in = if offset < fade {
-                equal_power_fade(offset as f32 / fade as f32)
-            } else {
-                1.0
-            };
-            let fade_out = if copy_len - offset <= fade {
+            let envelope = if copy_len - offset <= fade {
                 equal_power_fade((copy_len - offset) as f32 / fade as f32)
             } else {
                 1.0
             };
-            let envelope = fade_in * fade_out;
             output.add_sample(0, out_start + offset, f64::from(sample_l * envelope));
             output.add_sample(1, out_start + offset, f64::from(sample_r * envelope));
         }
@@ -458,37 +452,55 @@ impl StereoOutput {
 /// `sensitivity` is `0.0..=1.0` (higher = more sensitive).
 #[must_use]
 pub fn detect_transients(audio: &DecodedAudio, sensitivity: f32) -> Vec<usize> {
-    let frames = audio.left_slice().len().min(audio.right_slice().len());
-    let sr = audio.sample_rate.max(1) as usize;
-    if frames == 0 || sr == 0 {
+    detect_transients_in_range(audio, 0..audio.frame_count(), sensitivity)
+}
+
+/// Same detector, restricted to a half-open source range. Returned indices are
+/// absolute source frames (not offsets from the trim). Excluded audio affects
+/// neither the sensitivity threshold nor the 100 ms refractory window.
+#[must_use]
+pub fn detect_transients_in_range(
+    audio: &DecodedAudio,
+    range: std::ops::Range<usize>,
+    sensitivity: f32,
+) -> Vec<usize> {
+    let first = range.start;
+    let end = range.end.min(audio.frame_count());
+    if first >= end {
         return Vec::new();
     }
+    let left = &audio.left_slice()[first..end];
+    let right = &audio.right_slice()[first..end];
+    let frames = left.len();
+    let sr = audio.sample_rate.max(1) as usize;
     // Silence (or DC at/below the noise floor) has no transients; without
     // this guard the flux threshold collapses to 0 and every block matches.
-    let peak_sample = audio.left_slice()[..frames]
+    let peak_sample = left
         .iter()
-        .chain(audio.right_slice()[..frames].iter())
+        .chain(right.iter())
         .fold(0.0_f32, |acc, &s| acc.max(s.abs()));
     if peak_sample <= 1e-6 {
         return Vec::new();
     }
     let hop = 128_usize.min(frames.max(1));
     let n_blocks = frames.div_ceil(hop);
-    // Energy flux per block (mono mix, plus a simple first-difference HF emphasis).
+    // Compute first-difference energy per ear. A mono downmix would cancel
+    // side-channel transients before they could contribute to the flux.
     let mut flux: Vec<f32> = Vec::with_capacity(n_blocks);
     let mut prev_energy = 0.0_f32;
     // Seed with the first sample so constant DC reads as zero flux rather
     // than an onset edge at frame 0.
-    let mut prev_sample = 0.5 * (audio.left_slice()[0] + audio.right_slice()[0]);
+    let mut previous = [left[0], right[0]];
     for block in 0..n_blocks {
         let start = block * hop;
         let end = ((block + 1) * hop).min(frames);
         let mut energy = 0.0_f32;
         for i in start..end {
-            let mono = 0.5 * (audio.left_slice()[i] + audio.right_slice()[i]);
-            let hf = mono - prev_sample;
-            prev_sample = mono;
-            energy += hf * hf;
+            let current = [left[i], right[i]];
+            let dl = current[0] - previous[0];
+            let dr = current[1] - previous[1];
+            previous = current;
+            energy += 0.5 * (dl * dl + dr * dr);
         }
         flux.push((energy - prev_energy).max(0.0));
         prev_energy = energy;
@@ -516,7 +528,7 @@ pub fn detect_transients(audio: &DecodedAudio, sensitivity: f32) -> Vec<usize> {
         let is_local_max =
             (i == 0 || f >= flux[i - 1]) && (i + 1 >= flux.len() || f >= flux[i + 1]);
         if is_local_max && last_block.is_none_or(|l| i - l >= refractory_blocks) {
-            out.push((i * hop).min(frames - 1));
+            out.push(first + (i * hop).min(frames - 1));
             last_block = Some(i);
         }
     }
@@ -604,6 +616,24 @@ mod tests {
             peak_near(50_000) < 0.1,
             "the stretched silence between grains stays silent"
         );
+    }
+
+    #[test]
+    fn beats_preserves_short_attacks_at_detector_block_boundaries() {
+        for offset in [0, 1, 64, 127] {
+            let mut pcm = vec![0.; 48000];
+            let hits = [8192, 16384, 24576];
+            for at in hits {
+                pcm[at + offset] = 0.8;
+            }
+            let source = DecodedAudio::from_channels(48000, pcm.clone(), pcm, vec![]);
+            for target in [24000, 72000] {
+                let out = process_audio_window_beats(&source, 0, 48000, target, 0.).unwrap();
+                for at in hits {
+                    assert_eq!(out.left_slice()[at * target / 48000 + offset], 0.8);
+                }
+            }
+        }
     }
 
     #[test]
@@ -698,6 +728,39 @@ mod tests {
                 "hit {hit} far from impulse {expect}"
             );
         }
+    }
+
+    #[test]
+    fn stereo_transients_survive_polarity_and_hard_panning() {
+        let rate = 48_000;
+        let mut pulse = vec![0.0; rate];
+        for start in [4_800, 17_280, 31_680] {
+            for i in 0..1_200 {
+                pulse[start + i] = (0.31 * i as f32).sin() * (1.0 - i as f32 / 1_200.0);
+            }
+        }
+        let hits = |l: Vec<f32>, r: Vec<f32>| {
+            detect_transients(
+                &DecodedAudio::from_channels(rate as u32, l, r, vec![]),
+                0.55,
+            )
+        };
+        let center = hits(pulse.clone(), pulse.clone());
+        assert_eq!(center.len(), 3);
+        assert_eq!(
+            hits(pulse.clone(), pulse.iter().map(|x| -x).collect()),
+            center
+        );
+        let silent = vec![0.0; rate];
+        assert_eq!(hits(silent.clone(), pulse.clone()), center);
+        assert_eq!(hits(pulse.clone(), silent), center);
+
+        // A changing stereo image must not hide the middle attack.
+        let mut right = pulse.clone();
+        for s in &mut right[16_000..20_000] {
+            *s = -*s;
+        }
+        assert_eq!(hits(pulse, right), center);
     }
 
     use super::*;

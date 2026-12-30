@@ -2794,6 +2794,7 @@ fn midi_import_keeps_tempo_when_project_has_audio_but_no_notes() {
             name: "Imported".to_owned(),
             notes: Vec::new(),
             control_events: Vec::new(),
+            source_content_ticks: 3_840,
             length_ticks: 3_840,
         }],
     };
@@ -6243,6 +6244,7 @@ fn duplicate_track_and_midi_import_preflight_the_note_budget() {
             name: "Dense".into(),
             notes,
             control_events: Vec::new(),
+            source_content_ticks: 3_840,
             length_ticks: 3_840,
         }],
         bpm: Some(90.0),

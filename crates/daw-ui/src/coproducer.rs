@@ -251,6 +251,9 @@ impl DawApp {
     }
 
     pub(crate) fn invalidate_coproducer_file_scope(&mut self) {
+        // Saved-revision comparisons resolve siblings relative to this file.
+        // Their rendered pair and report still belong to the previous destination.
+        self.stop_reference();
         self.cancel_audition();
         self.coproducer
             .memory

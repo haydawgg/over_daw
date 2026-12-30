@@ -242,6 +242,12 @@ Follow coverage, cancel or resume a run, jump to a listening cue and stage a
 cut at an editable depth. Compare at matched loudness before deciding. An
 intentional blend can produce the same measurements as a conflict.
 
+These checks don't work with other companies' plug-ins yet, even bypassed
+ones. Use **Bounce in Place** in a track's right-click menu to turn it into
+audio without its plug-ins, and remove any on a group, a return or the master.
+Undo restores them afterwards. A connected AI app can also use
+`bounce_and_analyze`, which renders those plug-ins on desktop.
+
 For a full native review, send `analysis_job` with
 `{"action":"start","range":"song"}`. Poll `status` with the returned `job_id`
 and request `result` to verify the media and read the aggregate report. One

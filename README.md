@@ -152,7 +152,9 @@ suggestions for it.
 
 These suggestions run on your computer, with no account and no internet connection. On the
 **Review** tab, **Check song** listens for sounds that get in each other's way and offers a cut
-you can compare first.
+you can compare first. It doesn't work with other companies' plug-ins yet. To check a song that
+uses them, right-click each of those tracks and choose **Bounce in Place** first, and undo it
+afterwards.
 
 You can also connect an AI app of your own. That's off until you choose **Setup → Allow AI clients**,
 and you decide whether it can look, suggest or edit. See the [Co-Producer guide](docs/mcp/README.md).

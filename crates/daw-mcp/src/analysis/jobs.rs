@@ -76,6 +76,20 @@ impl Drop for Job {
 pub struct Jobs(VecDeque<Job>);
 
 impl Jobs {
+    /// The desktop can follow selection without an edit. Only synchronize
+    /// those arm flags, never other changes in the live project.
+    pub(crate) fn sync_followed_arming(&mut self, live: &Project) {
+        for job in &mut self.0 {
+            for track in &mut job.snapshot.tracks {
+                if let Some(current) = live.track(track.id)
+                    && track.armed != current.armed
+                {
+                    track.armed = current.armed;
+                }
+            }
+        }
+    }
+
     /// Snapshot for the desktop review panel. Measurements remain explicitly
     /// historical until result verifies the current media bytes.
     pub fn latest(&self, revision: (u64, u64)) -> Option<(Value, Option<Arc<Value>>)> {
@@ -224,6 +238,9 @@ fn run(
     Ok(Arc::new(report))
 }
 impl Job {
+    fn is_current(&self, revision: (u64, u64), p: &Project, path: Option<&Path>) -> bool {
+        self.revision == revision && same_song(&self.snapshot, p) && self.path.as_deref() == path
+    }
     fn launch(&mut self, prior: Option<(Arc<Worker>, bool)>) -> Result<(), String> {
         let w = self.work.clone();
         w.cancel.store(false, Ordering::Release);
@@ -321,17 +338,97 @@ impl Job {
     }
 }
 
+/// Background work hosts only OverDAW's own devices. Name a plug-in that
+/// stops it and a way round that the app offers.
 pub fn require_native(p: &Project) -> Result<(), String> {
-    if p.tracks
+    let mut others = p
+        .tracks
         .iter()
-        .flat_map(|t| t.clap_instrument.iter().chain(&t.clap_effects))
-        .chain(&p.master_effects)
-        .any(|fx| !daw_engine::clap_host::is_builtin_bundle(Path::new(&fx.bundle_path)))
-    {
-        return Err("Background analysis supports native devices only. Use the supervised desktop bounce for external plugins.".into());
-    }
-    Ok(())
+        .flat_map(|t| {
+            let chain = t.clap_instrument.iter().chain(&t.clap_effects);
+            chain.map(|fx| (t.name.as_str(), fx))
+        })
+        .chain(p.master_effects.iter().map(|fx| ("the master", fx)))
+        .filter(|(_, fx)| !daw_engine::clap_host::is_builtin_bundle(Path::new(&fx.bundle_path)));
+    let Some((place, fx)) = others.next() else {
+        return Ok(());
+    };
+    let name = match fx.plugin_name.as_str() {
+        "" => &fx.plugin_id,
+        name => name,
+    };
+    let more = match others.count() {
+        0 => String::new(),
+        n => format!(" and {n} more"),
+    };
+    Err(format!(
+        "This doesn't work with other companies' plug-ins yet, and the song has {name} on {place}{more}. \
+         Right-click a track and choose Bounce in Place to turn it into audio without its plug-ins, \
+         or remove the plug-in. Undo brings it back afterwards."
+    ))
 }
+
+/// The song with the saved value of every automated plug-in parameter blanked.
+/// Playback writes the lane's current value into the plug-in's saved state,
+/// so that value depends on where playback stopped. A render takes it from
+/// the lane instead, which the comparison still covers.
+fn without_automated_values(p: &Project) -> Project {
+    fn blank(cfg: &mut daw_core::ClapPluginConfig, lanes: &[daw_core::ParamLane]) {
+        if cfg.uid == 0 || !daw_engine::clap_host::is_builtin_bundle(Path::new(&cfg.bundle_path)) {
+            return;
+        }
+        for lane in lanes {
+            if lane.plugin_uid == cfg.uid
+                && lane.lane.is_active()
+                && let Some(state) =
+                    crate::plugins::with_odp1_value(&cfg.state_blob, lane.param_id, 0.)
+            {
+                cfg.state_blob = state.into();
+            }
+        }
+    }
+    let mut p = p.clone();
+    for track in &mut p.tracks {
+        if track.param_automation.iter().any(|l| l.lane.is_active()) {
+            let track = &mut **track;
+            for cfg in track
+                .clap_instrument
+                .iter_mut()
+                .chain(&mut track.clap_effects)
+            {
+                blank(cfg, &track.param_automation);
+            }
+        }
+    }
+    for cfg in &mut p.master_effects {
+        blank(cfg, &p.master_param_automation);
+    }
+    p
+}
+fn same_song(a: &Project, b: &Project) -> bool {
+    a == b || without_automated_values(a) == without_automated_values(b)
+}
+
+/// Whether an analysis of the current song is still running. A run of an
+/// earlier version is retired here: its result can't be used, and waiting for
+/// it would keep the edited song from being checked.
+fn busy(jobs: &VecDeque<Job>, revision: (u64, u64), p: &Project, path: Option<&Path>) -> bool {
+    let mut busy = false;
+    for job in jobs {
+        let mut state = job.work.lock();
+        if state.phase != "pending" {
+            continue;
+        }
+        if job.is_current(revision, p, path) {
+            busy = true;
+        } else {
+            state.phase = "stale";
+            job.work.cancel.store(true, Ordering::Release);
+        }
+    }
+    busy
+}
+
 pub fn request(
     host: &mut impl LiveHostBackend,
     args: &Map<String, Value>,
@@ -352,7 +449,7 @@ pub fn request(
         if args.contains_key("job_id") {
             return Err("start generates a job_id".into());
         }
-        if jobs.iter().any(|j| j.work.lock().phase == "pending") {
+        if busy(jobs, revision, &p, path.as_deref()) {
             return Err("An analysis is already running".into());
         }
         require_native(&p)?;
@@ -382,7 +479,7 @@ pub fn request(
         // an identical render can supply Master statistics and section energy.
         let compatible = |j: &&Job| {
             !fresh
-                && j.snapshot == p
+                && same_song(&j.snapshot, &p)
                 && j.path == path
                 && j.work.lock().phase == "complete"
                 && [
@@ -424,14 +521,14 @@ pub fn request(
     if args.len() != 2 {
         return Err("Only action and job_id apply here".into());
     }
-    if action == "resume" && jobs.iter().any(|j| j.work.lock().phase == "pending") {
+    if action == "resume" && busy(jobs, revision, &p, path.as_deref()) {
         return Err("Another analysis is running".into());
     }
     let job = jobs
         .iter_mut()
         .find(|j| args.get("job_id").and_then(Value::as_str) == Some(&j.id))
         .ok_or("Unknown or expired analysis job")?;
-    if job.revision != revision || job.snapshot != p || job.path != path {
+    if !job.is_current(revision, &p, path.as_deref()) {
         job.work.lock().phase = "stale";
         job.work.cancel.store(true, Ordering::Release);
     }
@@ -535,6 +632,23 @@ mod tests {
         assert!(stale.get("report").is_none());
     }
     #[test]
+    fn automatic_record_arm_follows_selection_without_expiring_analysis() {
+        let mut h = TestHost::default();
+        let start = call(
+            &mut h,
+            json!({"action":"start","start_tick":0,"end_tick":240,"analyze_tracks":false,"tail_secs":0}),
+        );
+        let id = &start["job_id"];
+        assert_eq!(finish(&mut h, id)["status"], "complete");
+        h.project.tracks[0].armed = !h.project.tracks[0].armed;
+        let live = h.project.clone();
+        h.memory().sync_followed_arming(&live);
+        assert_eq!(finish(&mut h, id)["status"], "complete");
+        h.project.tracks[0].muted = true;
+        assert_eq!(finish(&mut h, id)["status"], "stale");
+    }
+
+    #[test]
     fn cancel_resume_same_id() {
         let mut h = TestHost::default();
         let start = call(
@@ -546,5 +660,109 @@ mod tests {
         assert_eq!(finish(&mut h, id)["status"], "cancelled");
         call(&mut h, json!({"action":"resume","job_id":id}));
         assert_eq!(finish(&mut h, id)["status"], "complete");
+    }
+    #[test]
+    fn an_edit_during_a_check_lets_the_new_version_be_checked() {
+        let mut h = TestHost::default();
+        let args = json!({"action":"start","range":"song"});
+        let first = call(&mut h, args.clone());
+        // The same song is already being checked.
+        let again = call_tool(&mut h, "analysis_job", &args).unwrap_err();
+        assert!(again.contains("already running"), "{again}");
+
+        h.project.master_volume = 0.321;
+        let second = call(&mut h, args);
+        assert_eq!(second["status"], "pending");
+        let old = call(&mut h, json!({"action":"status","job_id":first["job_id"]}));
+        assert_eq!(old["status"], "stale");
+        assert_eq!(old["cancel_requested"], true, "the old run stops working");
+        assert_eq!(finish(&mut h, &second["job_id"])["status"], "complete");
+    }
+    #[test]
+    fn only_values_an_active_lane_drives_are_left_out_of_the_comparison() {
+        let mut song = Project::demo_4bar();
+        let state = |feedback, spread| {
+            daw_plugins::preset_state(daw_plugins::DELAY_ID, &[(1, feedback), (2, spread)])
+                .unwrap()
+                .into()
+        };
+        let delay = daw_core::ClapPluginConfig {
+            bundle_path: daw_core::BUILTIN_CLAP_BUNDLE.to_owned(),
+            plugin_id: daw_plugins::DELAY_ID.to_owned(),
+            state_blob: state(0.1, 0.5),
+            ..Default::default()
+        };
+        let mut lane = daw_core::ParamLane {
+            plugin_uid: 0,
+            slot: 1,
+            param_id: 1,
+            name: "Feedback".into(),
+            min: 0.,
+            max: 0.95,
+            stepped: false,
+            lane: daw_core::AutomationLane {
+                enabled: true,
+                points: vec![],
+            },
+        };
+        lane.lane.insert_point(0, 0.1);
+        let track = song.track_mut(song.tracks[0].id).unwrap();
+        track.clap_effects.push(delay.clone());
+        track.param_automation.push(lane.clone());
+        song.master_effects.push(delay);
+        song.master_param_automation.push(lane);
+        song.normalize_plugin_refs();
+        assert_eq!(song.master_param_automation.len(), 1);
+        let unchanged = |edit: &dyn Fn(&mut Project)| {
+            let mut p = song.clone();
+            edit(&mut p);
+            same_song(&song, &p)
+        };
+        assert!(unchanged(
+            &|p| p.tracks[0].clap_effects[0].state_blob = state(0.7, 0.5)
+        ));
+        assert!(unchanged(
+            &|p| p.master_effects[0].state_blob = state(0.7, 0.5)
+        ));
+        assert!(!unchanged(
+            &|p| p.tracks[0].clap_effects[0].state_blob = state(0.1, 0.6)
+        ));
+        assert!(!unchanged(
+            &|p| p.master_effects[0].state_blob = state(0.1, 0.6)
+        ));
+        assert!(!unchanged(&|p| p.tracks[0].param_automation[0]
+            .lane
+            .points[0]
+            .value = 0.2));
+        // A switched-off lane leaves the saved value in charge.
+        song.tracks[0].param_automation[0].lane.enabled = false;
+        let mut p = song.clone();
+        p.tracks[0].clap_effects[0].state_blob = state(0.7, 0.5);
+        assert!(!same_song(&song, &p));
+    }
+    #[test]
+    fn other_companies_plugins_are_named_with_a_way_round() {
+        let mut h = TestHost::default();
+        let plugin = |name: &str| daw_core::ClapPluginConfig {
+            plugin_id: "com.vendor.device".into(),
+            plugin_name: name.into(),
+            bundle_path: "/plugins/Vendor.clap".into(),
+            ..Default::default()
+        };
+        h.project.tracks[0].name = "Kick".into();
+        h.project.tracks[0]
+            .clap_effects
+            .push(plugin("Vendor Reverb"));
+        let refusal = |h: &mut TestHost| {
+            call_tool(h, "analysis_job", &json!({"action":"start"})).unwrap_err()
+        };
+        let one = refusal(&mut h);
+        assert!(one.contains("has Vendor Reverb on Kick. "), "{one}");
+        assert!(one.contains("Bounce in Place"), "{one}");
+        h.project.master_effects.push(plugin("Vendor Limiter"));
+        assert!(refusal(&mut h).contains("on Kick and 1 more. "));
+        h.project.tracks[0].clap_effects.clear();
+        h.project.master_effects[0].plugin_name.clear();
+        assert!(refusal(&mut h).contains("com.vendor.device on the master. "));
     }
 }

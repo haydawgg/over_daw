@@ -70,6 +70,28 @@ pub struct DrumPadMeta {
 }
 
 impl DrumPadMeta {
+    /// The pad trim in the device editor, distinct from the track fader.
+    pub const MIN_GAIN_DB: f32 = -24.0;
+    pub const MAX_GAIN_DB: f32 = 6.0;
+    /// Envelope decay; zero bypasses it and plays the selected source naturally.
+    pub const MAX_DECAY_SECS: f32 = 10.0;
+
+    fn effective_gain_db(value: f32) -> f32 {
+        if value.is_finite() {
+            value.clamp(Self::MIN_GAIN_DB, Self::MAX_GAIN_DB)
+        } else {
+            0.0
+        }
+    }
+
+    fn effective_decay_secs(value: f32) -> f32 {
+        if value.is_finite() {
+            value.clamp(0.0, Self::MAX_DECAY_SECS)
+        } else {
+            0.0
+        }
+    }
+
     /// The selected half-open source-frame window, using exactly the rack's
     /// playback rounding/clamping. Empty PCM yields `(0, 0)`.
     #[must_use]
@@ -220,7 +242,7 @@ fn parse_rack(extra: &[u8]) -> Option<[PadData; PAD_COUNT]> {
         total_frames += frame_count;
         pad.meta = DrumPadMeta {
             name,
-            gain_db: if gain_db.is_finite() { gain_db } else { 0.0 },
+            gain_db: DrumPadMeta::effective_gain_db(gain_db),
             pan: if pan.is_finite() { pan } else { 0.0 },
             pitch_semitones: if pitch_semitones.is_finite() {
                 pitch_semitones
@@ -233,11 +255,7 @@ fn parse_rack(extra: &[u8]) -> Option<[PadData; PAD_COUNT]> {
                 0.0
             },
             end_frac: if end_frac.is_finite() { end_frac } else { 1.0 },
-            decay_secs: if decay_secs.is_finite() {
-                decay_secs
-            } else {
-                0.0
-            },
+            decay_secs: DrumPadMeta::effective_decay_secs(decay_secs),
             one_shot: flags & 0x01 != 0,
             reverse: flags & 0x02 != 0,
             muted: flags & 0x04 != 0,
@@ -299,7 +317,7 @@ fn parse_pad_layout(extra: &[u8]) -> Option<[(DrumPadMeta, std::ops::Range<usize
         total_frames += frame_count;
         *meta = DrumPadMeta {
             name,
-            gain_db: if gain_db.is_finite() { gain_db } else { 0.0 },
+            gain_db: DrumPadMeta::effective_gain_db(gain_db),
             pan: if pan.is_finite() { pan } else { 0.0 },
             pitch_semitones: if pitch_semitones.is_finite() {
                 pitch_semitones
@@ -312,11 +330,7 @@ fn parse_pad_layout(extra: &[u8]) -> Option<[(DrumPadMeta, std::ops::Range<usize
                 0.0
             },
             end_frac: if end_frac.is_finite() { end_frac } else { 1.0 },
-            decay_secs: if decay_secs.is_finite() {
-                decay_secs
-            } else {
-                0.0
-            },
+            decay_secs: DrumPadMeta::effective_decay_secs(decay_secs),
             one_shot: flags & 0x01 != 0,
             reverse: flags & 0x02 != 0,
             muted: flags & 0x04 != 0,
@@ -621,12 +635,12 @@ impl PadSlot {
         Self {
             pcm: pad.pcm.clone(),
             sample_rate: pad.meta.sample_rate.max(1),
-            gain: db_to_gain(pad.meta.gain_db.clamp(-24.0, 6.0)),
+            gain: db_to_gain(DrumPadMeta::effective_gain_db(pad.meta.gain_db)),
             pan: pad.meta.pan.clamp(-1.0, 1.0),
             pitch: pad.meta.pitch_semitones.clamp(-24.0, 24.0),
             start_frame: start,
             end_frame: end,
-            decay_secs: pad.meta.decay_secs.clamp(0.0, 10.0),
+            decay_secs: DrumPadMeta::effective_decay_secs(pad.meta.decay_secs),
             one_shot: pad.meta.one_shot,
             reverse: pad.meta.reverse,
             muted: pad.meta.muted,
@@ -651,13 +665,13 @@ impl PadSlot {
             if value.is_finite() { Some(value) } else { None }
         };
         let frames = self.frames();
-        self.gain = db_to_gain(f(0).unwrap_or(0.0).clamp(-24.0, 6.0));
+        self.gain = db_to_gain(DrumPadMeta::effective_gain_db(f(0).unwrap_or(0.0)));
         self.pan = f(1).unwrap_or(0.0).clamp(-1.0, 1.0);
         self.pitch = f(2).unwrap_or(0.0).clamp(-24.0, 24.0);
         let (start, end) = pad_frame_range(f(3).unwrap_or(0.0), f(4).unwrap_or(1.0), frames);
         self.start_frame = start;
         self.end_frame = end;
-        self.decay_secs = f(5).unwrap_or(0.0).clamp(0.0, 10.0);
+        self.decay_secs = DrumPadMeta::effective_decay_secs(f(5).unwrap_or(0.0));
         let flags = bytes[24];
         self.one_shot = flags & 0x01 != 0;
         self.reverse = flags & 0x02 != 0;
@@ -727,8 +741,57 @@ fn hermite(pcm: &[f32], frame: f64, channel: usize, start: usize, end: usize) ->
     ((c3 * frac + c2) * frac + c1) * frac + y1
 }
 
+/// Shared selection for playback and the score's Drum Rack analysis.
+/// The caller checks the trigger's mute/solo state before selecting.
+#[derive(Clone, Copy)]
+pub struct RackVariations {
+    base: usize,
+    count: usize,
+    by_velocity: bool,
+}
+
+impl RackVariations {
+    pub fn new(pad: f32, count: f32, velocity: f32) -> Self {
+        let base = (pad.round() as usize).clamp(1, PAD_COUNT) - 1;
+        Self {
+            base,
+            count: (count.round() as usize).clamp(1, PAD_COUNT - base),
+            by_velocity: velocity >= 0.5,
+        }
+    }
+
+    pub fn round_robin_key(self) -> Option<u8> {
+        (!self.by_velocity && self.count > 1).then_some(RACK_BASE_KEY + self.base as u8)
+    }
+
+    pub fn select(
+        self,
+        trigger: usize,
+        velocity: f32,
+        cycle: &mut usize,
+        available: impl FnOnce(usize) -> bool,
+    ) -> usize {
+        if trigger != self.base || self.count == 1 {
+            return trigger;
+        }
+        let offset = if self.by_velocity {
+            (velocity.clamp(0., 1.) * self.count as f32) as usize
+        } else {
+            let offset = *cycle % self.count;
+            *cycle = cycle.wrapping_add(1);
+            offset
+        };
+        let candidate = self.base + offset.min(self.count - 1);
+        if available(candidate) {
+            candidate
+        } else {
+            trigger
+        }
+    }
+}
+
 pub struct DrumRack {
-    variations: (usize, usize, bool),
+    variations: RackVariations,
     cycle: usize,
     sample_rate: f32,
     pads: [PadSlot; PAD_COUNT],
@@ -816,12 +879,7 @@ impl DrumRack {
 impl Kernel for DrumRack {
     const LEGACY_PARAM_COUNT: Option<usize> = Some(20);
     fn before_attack(&mut self, p: &[f32]) {
-        let base = p[20].round().clamp(1., 16.) as usize - 1;
-        self.variations = (
-            base,
-            (p[21].round() as usize).clamp(1, PAD_COUNT - base),
-            p[22] >= 0.5,
-        );
+        self.variations = RackVariations::new(p[20], p[21], p[22]);
     }
     const INFO: PluginInfo = PluginInfo {
         id: crate::DRUM_RACK_ID,
@@ -836,7 +894,7 @@ impl Kernel for DrumRack {
     fn new(sample_rate: f32, _max_frames: usize) -> Self {
         Self {
             sample_rate,
-            variations: (0, 1, false),
+            variations: RackVariations::new(1., 1., 0.),
             cycle: 0,
             pads: std::array::from_fn(|_| PadSlot::default()),
             voices: [RackVoice::idle(); MAX_VOICES],
@@ -915,23 +973,12 @@ impl Kernel for DrumRack {
         if !self.pad_audible(&self.pads[pad_index], any_solo) {
             return;
         }
-        let (base, count, by_velocity) = self.variations;
-        let mut chosen = pad_index;
-        if pad_index == base && count > 1 {
-            let offset = if by_velocity {
-                (velocity.clamp(0., 1.) * count as f32) as usize
-            } else {
-                let offset = self.cycle % count;
-                self.cycle = self.cycle.wrapping_add(1);
-                offset
-            };
-            let candidate = base + offset.min(count - 1);
-            if self.pads[candidate].frames() > 0
-                && self.pad_audible(&self.pads[candidate], any_solo)
-            {
-                chosen = candidate;
-            }
-        }
+        let chosen = self
+            .variations
+            .select(pad_index, velocity, &mut self.cycle, |candidate| {
+                let pad = &self.pads[candidate];
+                pad.frames() > 0 && !pad.muted && (!any_solo || pad.solo)
+            });
         self.start_voice(pad_index, chosen, velocity, note_id);
     }
 
@@ -1180,6 +1227,39 @@ mod tests {
         slot.apply_live(&live);
         assert!(slot.start_frame < slot.frames());
         assert!(slot.end_frame <= slot.frames());
+    }
+
+    #[test]
+    fn legacy_pad_readback_reports_the_values_the_rack_actually_plays() {
+        // Old Co-Producer versions could store "24 dB / 30 s" or "-60 dB"
+        // although both the live and cold DSP paths always clipped these.
+        for (old_gain, gain, old_decay, decay) in
+            [(24.0, 6.0, 30.0, 10.0), (-60.0, -24.0, 0.0, 0.0)]
+        {
+            let original = state_with_pad(64);
+            let legacy = DrumPadMeta {
+                gain_db: old_gain,
+                decay_secs: old_decay,
+                ..parse_pad_metas(&original)[0].clone()
+            };
+            let state = update_pad_in_state(&original, 0, &legacy, None);
+            let metadata = parse_pad_metas(&state);
+            let cold = parse_rack(extra_section(&state).unwrap()).unwrap();
+            assert_eq!((metadata[0].gain_db, metadata[0].decay_secs), (gain, decay));
+            assert_eq!(
+                (cold[0].meta.gain_db, cold[0].meta.decay_secs),
+                (gain, decay)
+            );
+            assert_eq!(metadata[0].frame_count, 64);
+            let mut slot = PadSlot::from_data(&cold[0]);
+            assert_eq!((slot.gain, slot.decay_secs), (db_to_gain(gain), decay));
+            let mut live = [0; LIVE_EXTRA_BYTES];
+            let mut old = metadata;
+            old[0] = legacy;
+            encode_live(&old, &mut live);
+            slot.apply_live((&live[..LIVE_PAD_BYTES]).try_into().unwrap());
+            assert_eq!((slot.gain, slot.decay_secs), (db_to_gain(gain), decay));
+        }
     }
 
     #[test]

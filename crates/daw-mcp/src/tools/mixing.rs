@@ -3,6 +3,9 @@ use super::*;
 
 pub(super) fn check_route(p: &Project, target: u64, source: u64) -> Result<(), String> {
     // Include muted/bypassed edges. Enabling them later must remain safe.
+    if p.track(source).is_none() {
+        return Err("Unknown detector track".into());
+    }
     let mut stack = vec![source];
     let mut seen = std::collections::HashSet::new();
     while let Some(id) = stack.pop() {
@@ -12,7 +15,11 @@ pub(super) fn check_route(p: &Project, target: u64, source: u64) -> Result<(), S
         if !seen.insert(id) {
             continue;
         }
-        let t = p.track(id).ok_or("Unknown detector track")?;
+        // A follower can outlive the track it listened to. The engine reads
+        // that as silence, so a missing track further up feeds nothing.
+        let Some(t) = p.track(id) else {
+            continue;
+        };
         if t.is_vca() {
             return Err("A VCA has no audio detector output".into());
         }
@@ -141,6 +148,28 @@ pub(super) fn stage(
 mod tests {
     use super::*;
     #[test]
+    fn compressor_schema_respects_the_native_controls_without_limiting_eq() {
+        let valid = |args: Value| {
+            crate::validate::validate_tool_args("stage_mix", args.as_object().unwrap()).is_ok()
+        };
+        for (key, value) in [
+            ("attack_ms", 150),
+            ("threshold_db", -70),
+            ("release_ms", 1500),
+            ("release_ms", 5),
+        ] {
+            let mut args = json!({"workflow":"bus_compression","target_track":1});
+            args[key] = json!(value);
+            assert!(!valid(args.clone()));
+            args["workflow"] = json!("harshness");
+            assert!(valid(args));
+        }
+        assert!(valid(
+            json!({"workflow":"bus_compression","target_track":1,"attack_ms":100,"threshold_db":-60,"release_ms":1000})
+        ));
+    }
+
+    #[test]
     fn selective_duck_is_staged_reversible_and_acyclic() {
         let mut h = tests_host();
         let before = h.project.clone();
@@ -166,6 +195,32 @@ mod tests {
         );
         call_tool(&mut h, "undo", &json!({})).unwrap();
         assert_eq!(h.project, before);
+    }
+    #[test]
+    fn a_source_that_followed_a_deleted_track_still_drives_a_sidechain() {
+        let mut h = tests_host();
+        let (kick, bass) = (h.project.tracks[0].id, h.project.tracks[1].id);
+        let gone = h.project.add_track("Gone").unwrap();
+        let follower = daw_core::TrackModulator {
+            source: daw_core::ModSource::EnvFollower {
+                source_track_id: Some(gone),
+                attack_ms: 5.,
+                release_ms: 50.,
+            },
+            targets: vec![],
+        };
+        let kick_track = h.project.track_mut(kick).unwrap();
+        kick_track.modulators.push(follower);
+        let mount = json!({"track":bass,"plugin":"compressor","slot":"effect"});
+        call_tool(&mut h, "mount_plugin", &mount).unwrap();
+        assert!(h.project.delete_track(gone));
+        let route = json!({"track":bass,"source_track":kick});
+        call_tool(&mut h, "set_sidechain", &route).unwrap();
+        let fx = &h.project.track(bass).unwrap().clap_effects[0];
+        assert_eq!(fx.sidechain_track_id, Some(kick));
+        // The deleted track itself is still not a source, nor is a cycle.
+        assert!(check_route(&h.project, bass, gone).is_err());
+        assert!(check_route(&h.project, kick, bass).is_err());
     }
     fn tests_host() -> super::super::tests::TestHost {
         let mut h = super::super::tests::TestHost::default();
