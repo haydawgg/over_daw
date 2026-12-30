@@ -351,6 +351,18 @@ impl Project {
         let Some(clip) = self.audio_clip_mut(track_id, clip_id) else {
             return false;
         };
+        // Capture the other recordings' original playback map before the
+        // last pin disappears or the warped endpoint replaces the window.
+        // set_length_ticks then resizes it just like an unwarped clip.
+        if let Some((_, tempo)) = &warp_end
+            && clip.unwarped_take_window.is_none()
+            && clip
+                .takes
+                .iter()
+                .any(|take| take.file_path != clip.file_path)
+        {
+            clip.unwarped_take_window = Some((clip.follow_tempo, clip.source_duration_secs(tempo)));
+        }
         clip.project_sliced_fades_for_resize(clamped);
         clip.set_length_ticks(clamped);
         if let Some((end, tempo)) = warp_end {

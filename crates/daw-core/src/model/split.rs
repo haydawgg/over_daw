@@ -54,14 +54,15 @@ impl Project {
     }
 
     /// One unlooped slice of `clip` covering `[from, to)`: source offset is
-    /// the warp-aware position at `from`, takes ride the same slip.
+    /// the warp-aware position at `from`. Only passes from the same file
+    /// share its pins. An extension must have enough source on every pass.
     fn audio_unlooped_slice(
         clip: &AudioClip,
         from: u64,
         to: u64,
         tempo: &TempoMap,
         id: u64,
-    ) -> AudioClip {
+    ) -> Option<AudioClip> {
         let orig_start = clip.start_tick;
         let orig_end = clip.end_tick();
         let mut piece = clip.clone();
@@ -73,6 +74,10 @@ impl Project {
         piece.set_length_ticks(to.saturating_sub(from).max(1));
         let nominal_start = clip.source_secs_at_tick(from, tempo);
         piece.offset_secs = clip.edit_source_origin(from, tempo, nominal_start);
+        if piece.offset_secs < -1e-9 {
+            return None;
+        }
+        piece.offset_secs = piece.offset_secs.max(0.);
         let delta = piece.offset_secs - clip.offset_secs;
         if clip.follow_tempo || !clip.warp_markers.is_empty() || clip.source_window_secs.is_some() {
             piece.source_window_secs = Some(
@@ -99,23 +104,18 @@ impl Project {
             let duration = Self::source_secs_at_interval_end(&plain, tempo, from, to) - start;
             piece.unwarped_take_window = Some((plain.follow_tempo, duration.max(0.0)));
         }
-        piece.takes = clip
-            .takes
-            .iter()
-            .map(|take| AudioTake {
-                recording_gaps: take.recording_gaps.clone(),
-                recording_errors: take.recording_errors,
-                name: take.name.clone(),
-                file_path: take.file_path.clone(),
-                offset_secs: (take.offset_secs
-                    + if take.file_path == clip.file_path {
-                        delta
-                    } else {
-                        unwarped_delta
-                    })
-                .max(0.0),
-            })
-            .collect();
+        for (index, take) in piece.takes.iter_mut().enumerate() {
+            take.offset_secs += if take.file_path == clip.file_path {
+                delta
+            } else {
+                unwarped_delta
+            };
+            // The live offset above is authoritative for the active pass.
+            if index != clip.active_take && take.offset_secs < -1e-9 {
+                return None;
+            }
+            take.offset_secs = take.offset_secs.max(0.);
+        }
         piece.active_take = if piece.takes.is_empty() {
             0
         } else {
@@ -123,7 +123,7 @@ impl Project {
         };
         piece.warp_markers = rebase_warp_markers(clip, from, to);
         piece.preserve_linear_warp_after_slice(!clip.warp_markers.is_empty(), tempo);
-        piece
+        Some(piece)
     }
 
     /// A cycle-aligned looped piece of `clip` covering `[from, to)`: the
@@ -166,7 +166,9 @@ impl Project {
             return Vec::new();
         }
         if !clip.looped {
-            vec![Self::audio_unlooped_slice(clip, from, to, tempo, first_id)]
+            Self::audio_unlooped_slice(clip, from, to, tempo, first_id)
+                .into_iter()
+                .collect()
         } else {
             let cycle = clip.loop_cycle_ticks();
             let phase = from.saturating_sub(clip.start_tick) % cycle;
@@ -174,13 +176,12 @@ impl Project {
                 vec![Self::audio_looped_piece(clip, from, to, first_id)]
             } else {
                 let boundary = from.saturating_add(cycle - phase);
-                let mut out = vec![Self::audio_unlooped_slice(
-                    clip,
-                    from,
-                    to.min(boundary),
-                    tempo,
-                    first_id,
-                )];
+                let Some(first) =
+                    Self::audio_unlooped_slice(clip, from, to.min(boundary), tempo, first_id)
+                else {
+                    return Vec::new();
+                };
+                let mut out = vec![first];
                 if to > boundary {
                     out.push(Self::audio_looped_piece(clip, boundary, to, allocate()));
                 }
@@ -480,7 +481,7 @@ impl Project {
         next_start: u64,
     ) -> Option<u64> {
         let tempo = self.tempo_map();
-        let clip = self.audio_clip(track_id, clip_id)?.clone();
+        let clip = self.audio_clip(track_id, clip_id)?;
         if self.track(track_id).is_some_and(|t| t.is_frozen()) {
             return None;
         }
@@ -489,17 +490,6 @@ impl Project {
         if next_start >= end || next_start == start {
             return None;
         }
-        // Extending must be reversible for inactive takes as well. Clamping
-        // an earlier-starting pass to zero would slip it when we trim back.
-        // The live clip is authoritative for the currently selected take.
-        let can_slip_to = |origin: f64| {
-            let delta = origin - clip.offset_secs;
-            origin >= -1e-9
-                && (delta >= 0.0
-                    || clip.takes.iter().enumerate().all(|(idx, take)| {
-                        idx == clip.active_take || take.offset_secs + delta >= -1e-9
-                    }))
-        };
         let mut next_id = self.next_id.max(1);
         let mut allocate = || {
             let id = next_id;
@@ -509,7 +499,7 @@ impl Project {
 
         if clip.looped && next_start > start {
             let pieces =
-                Self::audio_slice_pieces(&mut allocate, &clip, next_start, end, &tempo, clip.id);
+                Self::audio_slice_pieces(&mut allocate, clip, next_start, end, &tempo, clip.id);
             let first_id = pieces.first().map(|piece| piece.id)?;
             let track = self.track_mut(track_id)?;
             let pos = track.audio_clips.iter().position(|c| c.id == clip_id)?;
@@ -549,34 +539,15 @@ impl Project {
             probe.looped = false;
             probe.loop_length_ticks = None;
             probe.length_ticks = cycle;
-            let nominal = probe.source_secs_at_tick(next_start, &tempo);
-            let candidate = probe.edit_source_origin(next_start, &tempo, nominal);
-            if !can_slip_to(candidate) {
-                return None;
-            }
-            let candidate = candidate.max(0.0);
-            let back_secs = (clip.offset_secs - nominal).max(0.0);
-            let prepend_id = allocate();
-            let mut prepend = clip.clone();
-            prepend.id = prepend_id;
-            prepend.start_tick = next_start;
-            prepend.looped = false;
-            prepend.loop_length_ticks = None;
-            prepend.set_length_ticks(back);
-            // The prepended piece plays straight into the loop: the clip's
-            // fade-out belongs to the clip's end, not to this seam.
+            let mut prepend =
+                Self::audio_unlooped_slice(&probe, next_start, start, &tempo, allocate())?;
+            // Move the original fade-in to the new edge. The fade-out
+            // belongs to the loop's end, not this seam.
+            prepend.fade_in_ticks = clip.fade_in_ticks;
+            prepend.fade_in_offset_ticks = clip.fade_in_offset_ticks;
+            prepend.fade_in_sliced = clip.fade_in_sliced;
             prepend.fade_out_ticks = 0;
             prepend.clamp_fades();
-            prepend.offset_secs = candidate;
-            if clip.follow_tempo || !clip.warp_markers.is_empty() {
-                prepend.source_window_secs = Some(back_secs);
-            }
-            let delta = candidate - clip.offset_secs;
-            for take in &mut prepend.takes {
-                take.offset_secs = (take.offset_secs + delta).max(0.0);
-            }
-            prepend.warp_markers = rebase_warp_markers(&clip, next_start, start);
-            prepend.preserve_linear_warp_after_slice(!clip.warp_markers.is_empty(), &tempo);
             let mut remainder = clip.clone();
             remainder.fade_in_ticks = 0;
             let track = self.track_mut(track_id)?;
@@ -586,37 +557,8 @@ impl Project {
             return Some(clip_id);
         }
 
-        // Non-looped: slip along the warp curve, prune stale markers, and
-        // preserve the remaining warped duration (set_length_ticks would
-        // otherwise clear it for non-follow-tempo clips).
-        let nominal_start = clip.source_secs_at_tick(next_start, &tempo);
-        let new_offset = clip.edit_source_origin(next_start, &tempo, nominal_start);
-        if !can_slip_to(new_offset) {
-            return None;
-        }
-        let new_offset = new_offset.max(0.0);
-        let end_secs = clip.offset_secs + clip.source_duration_secs(&tempo);
-        let remaining_secs = (end_secs - nominal_start).max(0.0);
-        let retained: Vec<WarpMarker> = rebase_warp_markers(&clip, next_start, end);
-        let warp_duration = (!clip.warp_markers.is_empty()
-            || clip.follow_tempo
-            || clip.source_window_secs.is_some())
-        .then_some(remaining_secs);
-        let delta = new_offset - clip.offset_secs;
-        let track = self.track_mut(track_id)?;
-        let target = track.audio_clips.iter_mut().find(|c| c.id == clip_id)?;
-        target.start_tick = next_start;
-        target.project_fades_to(start, end, next_start, end);
-        target.set_length_ticks(end.saturating_sub(next_start).max(1));
-        target.offset_secs = new_offset;
-        for take in &mut target.takes {
-            take.offset_secs = (take.offset_secs + delta).max(0.0);
-        }
-        target.warp_markers = retained;
-        if let Some(duration) = warp_duration {
-            target.source_window_secs = Some(duration);
-        }
-        target.preserve_linear_warp_after_slice(!clip.warp_markers.is_empty(), &tempo);
+        let trimmed = Self::audio_unlooped_slice(clip, next_start, end, &tempo, clip_id)?;
+        *self.audio_clip_mut(track_id, clip_id)? = trimmed;
         Some(clip_id)
     }
 }
@@ -636,6 +578,94 @@ mod keep_ranges_tests {
         audio.fade_out_ticks = 240;
         audio.offset_secs = 0.25;
         (project, track, clip)
+    }
+
+    fn warped_passes(follow: bool) -> (Project, u64, u64) {
+        let (mut p, t, c) = take();
+        p.transport.bpm = 120.;
+        let clip = p.audio_clip_mut(t, c).unwrap();
+        clip.length_ticks = 3840;
+        clip.offset_secs = 1.;
+        clip.follow_tempo = follow;
+        clip.source_window_secs = Some(if follow { 3. } else { 2. });
+        clip.warp_markers = vec![WarpMarker {
+            offset_ticks: 1920,
+            source_secs: 1.5,
+        }];
+        clip.takes = [("vocal.wav", 1.), ("other.wav", 2.), ("vocal.wav", 3.)]
+            .map(|(path, offset_secs)| AudioTake {
+                name: "Pass".into(),
+                file_path: path.into(),
+                offset_secs,
+                recording_gaps: vec![],
+                recording_errors: 0,
+            })
+            .to_vec();
+        (p, t, c)
+    }
+
+    #[test]
+    fn trimming_warped_passes_commutes_with_selecting_another_file() {
+        for follow in [false, true] {
+            let (mut p, t, c) = warped_passes(follow);
+            let mut reference = p.clone();
+            assert!(reference.set_audio_clip_take(t, c, 1));
+            for start in [1920, 2880, 3360] {
+                assert_eq!(p.trim_audio_clip_start(t, c, start), Some(c));
+                assert_eq!(reference.trim_audio_clip_start(t, c, start), Some(c));
+                let mut switched = p.clone();
+                assert!(switched.set_audio_clip_take(t, c, 1));
+                let alternate = switched.audio_clip(t, c).unwrap();
+                let expected = reference.audio_clip(t, c).unwrap();
+                assert_eq!(alternate.follow_tempo, follow);
+                let map = p.tempo_map();
+                for tick in (start..=4800).step_by(120) {
+                    assert!(
+                        (alternate.source_secs_at_tick(tick, &map)
+                            - expected.source_secs_at_tick(tick, &map))
+                        .abs()
+                            < 1e-9
+                    );
+                }
+                let active = p.audio_clip(t, c).unwrap();
+                assert_eq!(active.takes[2].offset_secs, active.offset_secs + 2.);
+            }
+        }
+    }
+
+    #[test]
+    fn right_trim_keeps_other_files_at_their_own_speed() {
+        for follow in [false, true] {
+            let (mut p, t, c) = warped_passes(follow);
+            for length in [2880, 1920, 960] {
+                assert!(p.resize_audio_clip(t, c, length));
+                let mut switched = p.clone();
+                assert!(switched.set_audio_clip_take(t, c, 1));
+                let alternate = switched.audio_clip(t, c).unwrap();
+                assert_eq!(alternate.follow_tempo, follow);
+                let expected = if follow { 3. } else { 2. } * length as f64 / 3840.;
+                assert_eq!(alternate.source_duration_secs(&p.tempo_map()), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn extending_a_warped_pass_checks_the_other_files_own_cursor() {
+        for looped in [false, true] {
+            let (mut p, t, c) = warped_passes(false);
+            let clip = p.audio_clip_mut(t, c).unwrap();
+            clip.looped = looped;
+            clip.loop_length_ticks = looped.then_some(3840);
+            clip.takes[1].offset_secs = 0.3;
+            let original = p.clone();
+            // The pin needs only 0.25 seconds, but the other file needs 0.5.
+            assert_eq!(p.trim_audio_clip_start(t, c, 0), None);
+            assert_eq!(p, original);
+            p.audio_clip_mut(t, c).unwrap().takes[1].offset_secs = 0.75;
+            assert_eq!(p.trim_audio_clip_start(t, c, 0), Some(c));
+            let first = &p.track(t).unwrap().audio_clips[0];
+            assert_eq!(first.takes[1].offset_secs, 0.25);
+        }
     }
 
     #[test]
