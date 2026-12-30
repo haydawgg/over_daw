@@ -62,11 +62,26 @@ pub struct AudioClipEditor {
     active_clip: Option<(u64, u64)>,
     /// Show detected transient markers on the waveform (UX 3.1).
     show_transients: bool,
-    /// Cached transient frames for `(clip_id, file_path)`.
-    transient_cache: Option<(u64, String, Vec<usize>)>,
+    transient_cache: Option<TransientCache>,
     /// Last drawn canvas rect (test positioning).
     #[cfg(test)]
     pub(crate) canvas_rect: Option<egui::Rect>,
+}
+
+struct TransientCache {
+    source: std::sync::Weak<daw_core::DecodedAudio>,
+    window: std::ops::Range<usize>,
+    frames: Vec<usize>,
+}
+
+fn heard_frames(
+    clip: &daw_core::AudioClip,
+    tempo: &daw_core::TempoMap,
+    buf: &daw_core::DecodedAudio,
+) -> std::ops::Range<usize> {
+    let (start, end) = clip.heard_source_window(tempo);
+    let frame = |s: f64| ((s * f64::from(buf.sample_rate)).round() as usize).min(buf.frame_count());
+    frame(start)..frame(end).max(frame(start))
 }
 
 impl AudioClipEditor {
@@ -655,15 +670,25 @@ impl AudioClipEditor {
         if self.show_transients
             && let Some(buf) = &buf
         {
-            let cache_hit = self
+            let window = heard_frames(&clip, &tempo, buf);
+            let source = std::sync::Arc::downgrade(buf);
+            if self
                 .transient_cache
                 .as_ref()
-                .is_some_and(|(cid, path, _)| *cid == clip_id && path == &clip.file_path);
-            if !cache_hit {
-                let detected = daw_engine::detect_transients(buf, 0.55);
-                self.transient_cache = Some((clip_id, clip.file_path.clone(), detected));
+                .is_none_or(|cache| cache.window != window || !cache.source.ptr_eq(&source))
+            {
+                let frames =
+                    daw_engine::audio_edit::detect_transients_in_range(buf, window.clone(), 0.55);
+                self.transient_cache = Some(TransientCache {
+                    source,
+                    window,
+                    frames,
+                });
             }
-            if let Some((_, _, transients)) = &self.transient_cache {
+            if let Some(TransientCache {
+                frames: transients, ..
+            }) = &self.transient_cache
+            {
                 let sr = f64::from(buf.sample_rate.max(1));
                 for &frame in transients {
                     let secs = frame as f64 / sr;
@@ -1264,7 +1289,11 @@ fn auto_warp_clip_to_transients(
     } else {
         clip.length_ticks
     };
-    let transients = daw_engine::detect_transients(buf, 0.45);
+    let transients = daw_engine::audio_edit::detect_transients_in_range(
+        buf,
+        heard_frames(clip, &tempo, buf),
+        0.45,
+    );
     let mut markers = Vec::new();
     for frame in transients {
         let src_secs = frame as f64 / sr;
@@ -1317,28 +1346,11 @@ impl crate::DawApp {
         };
         let sr = buf.sample_rate.max(1) as f64;
         let tempo = self.project.tempo_map();
-        // What the clip plays: once through, or one cycle of its loop.
-        let (window_start, window_end) = clip.heard_source_window(&tempo);
-        // Only transients inside the clip's source window become slices.
-        let transients: Vec<usize> = daw_engine::detect_transients(&buf, 0.5)
-            .into_iter()
-            .filter(|&frame| {
-                let t = frame as f64 / sr;
-                t >= window_start && t <= window_end
-            })
-            .collect();
-        if transients.is_empty() {
-            self.set_status("No transients detected in this clip", true, ui_time);
-            return;
-        }
-        // Slice the buffer to the clip window first: packed audio and
-        // slice frames are rebased to the window (last slice capped at
-        // the window length instead of running to the file end).
-        let window_start_frame = ((window_start * sr).round() as usize).min(buf.left_slice().len());
-        let window_end_frame = ((window_end * sr).round() as usize)
-            .min(buf.left_slice().len())
-            .max(window_start_frame);
-        let win_len = window_end_frame - window_start_frame;
+        // Restrict the detector itself so excluded hits cannot affect the
+        // threshold or suppress the first transient through its refractory time.
+        let window = heard_frames(&clip, &tempo, &buf);
+        let window_start_frame = window.start;
+        let win_len = window.len();
         if win_len > daw_plugins::sampler::MAX_SAMPLE_FRAMES {
             self.set_status(
                 format!(
@@ -1353,11 +1365,11 @@ impl crate::DawApp {
         }
         // Trigger keys run 36..=127.
         const MAX_SLICES: usize = 92;
-        let mut transients: Vec<usize> = transients
-            .into_iter()
-            .map(|frame| frame.saturating_sub(window_start_frame))
-            .filter(|&frame| frame < win_len)
-            .collect();
+        let mut transients: Vec<usize> =
+            daw_engine::audio_edit::detect_transients_in_range(&buf, window, 0.5)
+                .into_iter()
+                .map(|frame| frame - window_start_frame)
+                .collect();
         let left_out = transients.len().saturating_sub(MAX_SLICES);
         // The last slice ends where the first one without a key begins.
         let slices_end = transients.get(MAX_SLICES).copied().unwrap_or(win_len);
@@ -1486,6 +1498,37 @@ fn clip_length_label(tempo: &daw_core::TempoMap, start: u64, length: u64) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trimmed_pickup_does_not_hide_warp_or_sampler_attacks() {
+        let mut pcm = vec![0.; 48000];
+        pcm[1500] = 0.9;
+        for at in [18000, 24000, 31000] {
+            pcm[at] = 0.03;
+        }
+        let audio = std::sync::Arc::new(daw_core::DecodedAudio::from_channels(
+            48000,
+            pcm.clone(),
+            pcm,
+            vec![],
+        ));
+        let mut app = crate::DawApp::new();
+        app.project = crate::empty_project();
+        app.project.transport.bpm = 120.;
+        let t = app.project.tracks[0].id;
+        let c = app
+            .project
+            .add_audio_clip(t, "Window", "loop.wav", 0, 960)
+            .unwrap();
+        let clip = app.project.audio_clip_mut(t, c).unwrap();
+        clip.offset_secs = 0.25;
+        clip.source_window_secs = Some(0.5);
+        let mut warped = app.project.clone();
+        assert!(auto_warp_clip_to_transients(&mut warped, t, c, &audio));
+        app.audio_cache.insert("loop.wav", audio);
+        app.slice_clip_to_sampler(t, c, 0.);
+        assert_eq!(app.project.tracks.last().unwrap().clips[0].notes.len(), 3);
+    }
 
     /// A clip of `hits` clicks, one every half second, sliced after `setup`.
     /// Returns each trigger's song tick and the source second it plays, over

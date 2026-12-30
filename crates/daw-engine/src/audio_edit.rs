@@ -194,8 +194,8 @@ pub fn process_audio_window_repitch(
 
 /// Transient-sliced stretch: detects onsets in the source window, maps each
 /// grain to its proportional output position, and plays it at natural speed
-/// (or resampled by the pitch factor) with a 4 ms equal-power crossfade at
-/// grain boundaries. Falls back to the spectral path without two transients.
+/// (or resampled by the pitch factor) with a short fade on the outgoing
+/// grain only. Falls back to the spectral path without two transients.
 pub fn process_audio_window_beats(
     source: &DecodedAudio,
     source_start_frame: usize,
@@ -253,7 +253,7 @@ pub fn process_audio_window_beats(
         0.0
     };
     let step = (f64::from(pitch) / 12.0).exp2();
-    let crossfade = ((f64::from(source.sample_rate) * 0.004).round() as usize).max(1);
+    let tail_fade = ((f64::from(source.sample_rate) * 0.004).round() as usize).max(1);
     let mut output = StereoOutput::zeroed(target_frames)?;
     let scale = target_frames as f64 / source_frames as f64;
     for pair in onsets.windows(2) {
@@ -271,13 +271,13 @@ pub fn process_audio_window_beats(
         // A grain may ring only its natural length: reading past the next
         // transient would pre-echo it, and reading less than the destination
         // span leaves the intended silence instead of smearing grains together.
-        let copy_len = natural_len
-            .min(dst_len.saturating_add(crossfade))
-            .min(target_frames - out_start);
+        // End the outgoing grain before the next attack. Fading the
+        // incoming grain would erase impulses on detector block boundaries.
+        let copy_len = natural_len.min(dst_len);
         if copy_len == 0 {
             continue;
         }
-        let fade = crossfade.min(copy_len / 2).max(1).min(copy_len);
+        let fade = tail_fade.min(copy_len / 2);
         for offset in 0..copy_len {
             let position = grain_start as f64 + offset as f64 * step;
             // `natural_len` bounds the last read strictly before `grain_end`.
@@ -288,17 +288,11 @@ pub fn process_audio_window_beats(
             let frac = (position - index as f64) as f32;
             let sample_l = hermite_at(window.left_slice(), index, frac);
             let sample_r = hermite_at(window.right_slice(), index, frac);
-            let fade_in = if offset < fade {
-                equal_power_fade(offset as f32 / fade as f32)
-            } else {
-                1.0
-            };
-            let fade_out = if copy_len - offset <= fade {
+            let envelope = if copy_len - offset <= fade {
                 equal_power_fade((copy_len - offset) as f32 / fade as f32)
             } else {
                 1.0
             };
-            let envelope = fade_in * fade_out;
             output.add_sample(0, out_start + offset, f64::from(sample_l * envelope));
             output.add_sample(1, out_start + offset, f64::from(sample_r * envelope));
         }
@@ -622,6 +616,24 @@ mod tests {
             peak_near(50_000) < 0.1,
             "the stretched silence between grains stays silent"
         );
+    }
+
+    #[test]
+    fn beats_preserves_short_attacks_at_detector_block_boundaries() {
+        for offset in [0, 1, 64, 127] {
+            let mut pcm = vec![0.; 48000];
+            let hits = [8192, 16384, 24576];
+            for at in hits {
+                pcm[at + offset] = 0.8;
+            }
+            let source = DecodedAudio::from_channels(48000, pcm.clone(), pcm, vec![]);
+            for target in [24000, 72000] {
+                let out = process_audio_window_beats(&source, 0, 48000, target, 0.).unwrap();
+                for at in hits {
+                    assert_eq!(out.left_slice()[at * target / 48000 + offset], 0.8);
+                }
+            }
+        }
     }
 
     #[test]
