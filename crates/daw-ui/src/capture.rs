@@ -86,6 +86,8 @@ pub(crate) enum Scenario {
     /// the strip below, and the library's instruments (one starred, one
     /// recent) docked beside it; the inspector's Instrument tab links there.
     DevicesUnder,
+    /// Audio to MIDI explaining how to teach it beatbox sounds.
+    Beatbox,
     /// The browser listing loops with their tempo and key.
     Loops,
     /// Sound Field with the demo playing, its tracks spread out.
@@ -144,6 +146,7 @@ impl Capture {
             Ok("tuner") => Scenario::Tuner,
             Ok("vocal-take") => Scenario::VocalTake,
             Ok("devices-under") => Scenario::DevicesUnder,
+            Ok("beatbox") => Scenario::Beatbox,
             Ok("loops") => Scenario::Loops,
             Ok("field-clash") => Scenario::FieldClash,
             Ok("shape") => Scenario::Shape,
@@ -677,6 +680,7 @@ impl DawApp {
                 self.samples.favorite_plugins = vec![daw_plugins::DRUMS_ID.to_owned()];
                 self.samples.recent_plugins = vec!["org.overdaw.fm-keys".to_owned()];
             }
+            Scenario::Beatbox => self.audio_to_midi.capture_beatbox(),
             Scenario::Loops => {
                 let folder = std::env::temp_dir().join("overdaw-capture-loops");
                 let _ = std::fs::create_dir_all(&folder);
