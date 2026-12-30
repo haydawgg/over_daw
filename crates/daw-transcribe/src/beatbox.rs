@@ -110,8 +110,14 @@ pub fn learn(audio: &AudioBuffer, config: &TranscriptionConfig) -> Result<(Voice
         }
     }
     // A stray click before or between the examples is no group.
-    let mut groups = groups.into_iter().filter(|group| group.len() >= FEWEST);
-    let mut examples: Vec<&[Hit]> = groups.by_ref().take(3).collect();
+    // Only training needs repeated examples. A rest after the first real
+    // hit must not make that hit (or a whole sparse performance) disappear.
+    let mut groups = groups.into_iter();
+    let mut examples: Vec<&[Hit]> = groups
+        .by_ref()
+        .filter(|group| group.len() >= FEWEST)
+        .take(3)
+        .collect();
     let (Some(beat), Some(hats), Some(snares), Some(kicks)) = (
         groups.next(),
         examples.pop(),

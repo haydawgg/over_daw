@@ -1731,22 +1731,36 @@ mod tests {
         daw_engine::write_recording_wav(path, 44_100, &interleaved).unwrap();
     }
 
-    #[cfg(not(feature = "neural"))]
+    #[cfg(any(not(feature = "neural"), feature = "youtube"))]
     fn wait_for_pipeline(app: &mut DawApp, seconds: u64) {
+        use std::sync::mpsc::{RecvTimeoutError, channel};
         use std::time::{Duration, Instant};
+
+        let Some(job) = app.audio_to_midi.job.as_mut() else {
+            return;
+        };
+        // Block only in the test harness. Forward every real progress event
+        // to the normal UI poll, including terminal events and disconnection.
+        let (tx, ready) = channel();
+        let worker = std::mem::replace(&mut job.progress, ready);
         let deadline = Instant::now() + Duration::from_secs(seconds);
-        loop {
+        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+            match worker.recv_timeout(remaining) {
+                Ok(event) => tx.send(event).unwrap(),
+                Err(RecvTimeoutError::Timeout) => break,
+                Err(RecvTimeoutError::Disconnected) => {
+                    drop(tx);
+                    app.poll_audio_to_midi(0.1);
+                    assert!(!app.audio_to_midi.is_running(), "disconnected job cleared");
+                    return;
+                }
+            }
             app.poll_audio_to_midi(0.1);
             if !app.audio_to_midi.is_running() {
                 return;
             }
-            assert!(
-                Instant::now() < deadline,
-                "pipeline timed out at {:?}",
-                app.audio_to_midi.stage
-            );
-            std::thread::sleep(Duration::from_millis(20));
         }
+        panic!("pipeline timed out at {:?}", app.audio_to_midi.stage);
     }
 
     #[test]
@@ -1776,7 +1790,9 @@ mod tests {
 
     #[cfg(not(feature = "neural"))]
     fn wait_for_review(app: &mut DawApp) {
-        wait_for_pipeline(app, 15);
+        // This is a real DSP import running alongside the whole UI suite.
+        // The watchdog catches a stuck worker; it is not a speed benchmark.
+        wait_for_pipeline(app, 120);
         assert!(
             app.audio_to_midi.error.is_none(),
             "panel error: {:?}",

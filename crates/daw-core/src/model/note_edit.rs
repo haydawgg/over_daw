@@ -799,7 +799,7 @@ impl Project {
     /// Merges two or more MIDI clips on one track into a single clip spanning all of them,
     /// keeping exactly what was audible: notes past a clip's end are dropped and notes
     /// that overrun it are shortened. The earliest clip keeps its ID and name.
-    /// Returns the joined clip's ID, or `None` if fewer than two of `clip_ids` are found.
+    /// Refuse a join that would discard takes or combine different mute states.
     pub fn join_clips(&mut self, track_id: u64, clip_ids: &[u64]) -> Option<u64> {
         // A frozen track plays its render; editing the hidden source clips
         // would silently desync it (same guard as every other clip edit).
@@ -815,10 +815,17 @@ impl Project {
             .cloned()
             .collect();
         // A single resulting clip cannot preserve two different mute states.
-        if picked.len() < 2 || picked.iter().any(|clip| clip.muted != picked[0].muted) {
+        if picked.len() < 2
+            || picked
+                .iter()
+                .any(|clip| clip.muted != picked[0].muted || !clip.takes.is_empty())
+        {
             return None;
         }
-        picked.sort_by_key(|clip| (clip.start_tick, clip.id));
+        // Preserve track order for simultaneous MIDI messages. In particular,
+        // the last program change at a tick determines which patch plays.
+        let earliest = picked.iter().min_by_key(|c| (c.start_tick, c.id))?;
+        let (start, keep) = (earliest.start_tick, earliest.id);
         // Looped clips contribute every repetition, not just the pattern.
         for clip in &mut picked {
             if !clip.materialize_loop(&mut || {
@@ -829,7 +836,7 @@ impl Project {
                 return None;
             }
         }
-        let start = picked[0].start_tick;
+
         let end = picked
             .iter()
             .map(|clip| clip.start_tick.saturating_add(clip.length_ticks))
@@ -866,7 +873,7 @@ impl Project {
         }
         notes.sort_by_key(|note| (note.start_tick, note.pitch));
         control_events.sort_by_key(|p| (p.tick, p.kind.dispatch_order()));
-        let keep = picked[0].id;
+
         track
             .clips
             .retain(|clip| clip.id == keep || !clip_ids.contains(&clip.id));

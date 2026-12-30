@@ -369,6 +369,24 @@ impl Project {
         }
     }
 
+    fn accepts_automation(&self, to_track: u64, transfer: &AutomationTransfer) -> bool {
+        let Some(target) = self.track(to_track) else {
+            return false;
+        };
+        match &transfer.key {
+            AutoLaneKey::Param { slot, .. } if transfer.source_track != to_track => {
+                let src = self
+                    .track(transfer.source_track)
+                    .and_then(|track| track.plugin_id_at_slot(*slot));
+                src.is_some() && src == target.plugin_id_at_slot(*slot)
+            }
+            AutoLaneKey::Send { return_id } => {
+                !target.is_return() && !self.routing_reaches(*return_id, to_track)
+            }
+            _ => true,
+        }
+    }
+
     /// Copies automation points inside `[span_start, span_end)` from
     /// `from_track` to `to_track`, shifted by `delta_ticks` (clip duplicate).
     pub fn duplicate_automation_in_span(
@@ -415,6 +433,8 @@ impl Project {
                 Some(param.clone()),
             );
         }
+        // Only clear a destination lane if its replacement can land.
+        copied.retain(|transfer| self.accepts_automation(to_track, transfer));
         let dest_start = span_start.saturating_add_signed(delta_ticks);
         let dest_end = span_end.saturating_add_signed(delta_ticks);
         let mut keys: Vec<AutoLaneKey> = Vec::new();
@@ -589,26 +609,10 @@ impl Project {
         // both tracks host the same plug-in at that slot; otherwise the
         // destination lane would drive an unrelated parameter. Same-track
         // transfers always land.
-        let target_is_return = self.track(to_track).is_some_and(Track::is_return);
-        let mut allowed: Vec<bool> = Vec::with_capacity(points.len());
-        for transfer in &points {
-            let ok = match &transfer.key {
-                AutoLaneKey::Param { slot, .. } if transfer.source_track != to_track => {
-                    let src = self
-                        .track(transfer.source_track)
-                        .and_then(|track| track.plugin_id_at_slot(*slot));
-                    let dst = self
-                        .track(to_track)
-                        .and_then(|track| track.plugin_id_at_slot(*slot));
-                    src.is_some() && src == dst
-                }
-                AutoLaneKey::Send { return_id } => {
-                    !target_is_return && !self.routing_reaches(*return_id, to_track)
-                }
-                _ => true,
-            };
-            allowed.push(ok);
-        }
+        let allowed: Vec<bool> = points
+            .iter()
+            .map(|transfer| self.accepts_automation(to_track, transfer))
+            .collect();
         let Some(track) = self.track_mut(to_track) else {
             return;
         };

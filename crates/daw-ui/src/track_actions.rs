@@ -26,7 +26,11 @@ impl DawApp {
                     && self.project.return_count() >= daw_core::MAX_RETURNS;
                 let groups_full = self.project.track(id).is_some_and(Track::is_group)
                     && self.project.group_count() >= daw_core::MAX_GROUPS;
-                let reason = if returns_full {
+                let reason = if self.project.track(id).is_some_and(Track::is_vca)
+                    && self.project.vca_count() >= daw_core::MAX_VCAS
+                {
+                    format!("the project already has {} VCA faders", daw_core::MAX_VCAS)
+                } else if returns_full {
                     format!(
                         "the project already has {} return tracks",
                         daw_core::MAX_RETURNS

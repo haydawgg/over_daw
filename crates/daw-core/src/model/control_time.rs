@@ -581,6 +581,56 @@ fn protect_unknown_resume(
     });
 }
 
+/// Rebuild the setup for the old performance when a recording ends
+/// before the clip's bar padding. Use the same limits as time edits.
+pub(super) fn punch_out_setup(
+    track: &Track,
+    recording: u64,
+    from: u64,
+    resume: u64,
+    channels: &BTreeSet<u8>,
+) -> Vec<MidiControlPoint> {
+    if channels.is_empty() {
+        return Vec::new();
+    }
+    let mut old = Vec::new();
+    let mut current = Vec::new();
+    let mut edge = Vec::new();
+    let mut budget = MAX_COMPILED_CONTROL_EVENTS;
+    for clip in track
+        .clips
+        .iter()
+        .filter(|c| !c.muted && c.start_tick <= resume)
+    {
+        for (point, local) in clip.iter_control_occurrences() {
+            let tick = clip.start_tick.saturating_add(local);
+            if tick > resume || !(point.kind.is_bank_program() || safe_expression(point.kind)) {
+                continue;
+            }
+            if budget == 0 {
+                return Vec::new();
+            }
+            budget -= 1;
+            let p = MidiControlPoint { tick, ..*point };
+            if tick == resume {
+                edge.push(p);
+                continue;
+            }
+            if clip.id != recording {
+                old.push(p);
+            }
+            // Patterns play through the punch. Other old clips only
+            // contribute events outside the recorded span.
+            if clip.id == recording || clip.pattern.is_some() || tick < from {
+                current.push(p);
+            }
+        }
+    }
+    old.sort_by_key(|p| p.dispatch_key());
+    current.sort_by_key(|p| p.dispatch_key());
+    copy_join_setup(track.midi_output_channel, &current, &old, &edge, channels)
+}
+
 /// The inserted copy must hear the source's known state and the displaced
 /// destination must resume its own. Clip-local split chase alone misses
 /// setup placed in separate earlier clips. Work is bounded across tracks;
@@ -832,9 +882,8 @@ pub(super) fn ripple_cut_setup(
     {
         return Vec::new();
     }
-    // No surviving MIDI performance means there is no reason to create a
-    // new timeline item. Muted clips cannot establish the sounding state.
-    if !track
+    // A pedal can hold an earlier note even if there is no later attack.
+    let later_notes = track
         .clips
         .iter()
         .filter(|c| !c.muted && c.start_tick.saturating_add(c.length_ticks) > end)
@@ -842,10 +891,7 @@ pub(super) fn ripple_cut_setup(
             c.note_occurrences_in(end.saturating_sub(c.start_tick), c.length_ticks)
                 .next()
                 .is_some()
-        })
-    {
-        return Vec::new();
-    }
+        });
     // Match the compiler's stable same-tick order, including bank messages
     // from different clips and explicit/track-following channel spellings.
     // Bound each track independently so unrelated CCs on early tracks
@@ -888,6 +934,26 @@ pub(super) fn ripple_cut_setup(
         .map(|p| MidiControlPoint { tick: 0, ..*p })
         .collect();
     let authored_keys: BTreeSet<_> = authored.iter().map(key).collect();
+    if !later_notes {
+        let mut held = BTreeSet::new();
+        for p in before
+            .iter()
+            .filter(|p| matches!(p.kind, MidiControlKind::ControlChange(64 | 66)))
+        {
+            if p.value >= 64 {
+                held.insert(key(p));
+            } else {
+                held.remove(&key(p));
+            }
+        }
+        // Release the held voices once. Explicit pedal messages at the
+        // surviving boundary already take precedence.
+        return history[left..resume]
+            .iter()
+            .filter(|p| p.value < 64 && !authored_keys.contains(&key(p)) && held.remove(&key(p)))
+            .map(|p| MidiControlPoint { tick: 0, ..*p })
+            .collect();
+    }
     let mut setup = Vec::new();
 
     // A deleted program change may have selected a bank, then a later

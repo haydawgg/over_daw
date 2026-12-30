@@ -227,6 +227,14 @@ impl TimelineView {
             ClipAction::Join => {
                 let selection = joinable_midi_clips(&self.selection);
                 if let Some((track, ids)) = &selection {
+                    if ids.iter().any(|id| {
+                        project
+                            .clip(*track, *id)
+                            .is_some_and(|clip| !clip.takes.is_empty())
+                    }) {
+                        out.status = Some("Joining would discard recorded takes. Choose MIDI clips without takes.".into());
+                        return;
+                    }
                     let mut states = ids
                         .iter()
                         .filter_map(|id| project.clip(*track, *id).map(|c| c.muted));

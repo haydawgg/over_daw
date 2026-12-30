@@ -275,6 +275,7 @@ impl Project {
             length_ticks: length_ticks.max(1),
             recording_gaps: Vec::new(),
             recording_errors: 0,
+            unwarped_take_window: None,
             source_window_secs: None,
             follow_tempo: false,
             offset_secs: 0.0,
@@ -783,6 +784,10 @@ fn activate_audio_take(clip: &mut AudioClip, index: usize, tempo: &TempoMap) -> 
         // Warp pins describe the previous file; never apply them to a
         // different recording.
         clip.warp_markers.clear();
+        if let Some((follow, seconds)) = clip.unwarped_take_window.take() {
+            clip.follow_tempo = follow;
+            clip.source_window_secs = (seconds > 0.0).then_some(seconds);
+        }
     } else if clip.offset_secs != old_offset {
         let delta = clip.offset_secs - old_offset;
         let window_end = if clip.looped {

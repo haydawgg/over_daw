@@ -307,7 +307,7 @@ fn run_pipeline_quality(
     })?;
     check_cancelled(cancel)?;
     let title = config.source.title();
-    let duration_secs = audio.duration_secs();
+    let mut duration_secs = audio.duration_secs();
     if duration_secs > MAX_PIPELINE_DURATION_SECS {
         return Err(msg(format!(
             "audio is {:.1} minutes long; the in-memory pipeline supports at most \
@@ -326,6 +326,7 @@ fn run_pipeline_quality(
             for channel in &mut mix.channels {
                 channel.drain(..skip.min(channel.len()));
             }
+            duration_secs = mix.duration_secs();
             send(PipelineProgress::Learned(voice));
             Some(voice)
         }
