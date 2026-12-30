@@ -19,7 +19,7 @@ const TOPICS: &[Topic] = &[
         title: "Bring sounds in",
         steps: &[
             "Open the Browser for the Starter Sounds or your own folders. Drag a sample onto a track, or drop files from your file manager.",
-            "In Inst > Presets, use Up and Down to hear sounds. Star favorites, then choose Replace or + Track to use one.",
+            "In Instruments > Presets, use Up and Down to hear sounds. Star favorites, then choose Replace or + Track to use one.",
             "Add instruments and effects in Devices or with + FX on a mixer strip.",
         ],
         commands: &[Id::SampleBrowser, Id::ImportAudio, Id::AddTrack],
