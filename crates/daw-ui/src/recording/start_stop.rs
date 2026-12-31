@@ -267,6 +267,10 @@ impl DawApp {
         };
         if !commit {
             self.recording.timing_lock = None;
+            // The recovery snapshot may hold the notes that were just dropped.
+            if !midi.is_empty() {
+                self.retire_recovered_take();
+            }
             self.set_status("Recording cancelled", false, ui_time);
             return false;
         }
@@ -281,11 +285,7 @@ impl DawApp {
             start_tick,
             loop_len_ticks,
             rel_end,
-            punch_in: self
-                .recording
-                .timing_lock
-                .as_ref()
-                .is_some_and(|lock| lock.punch_region.punch_in),
+            punch_in: self.punched_in(),
             punch_limit,
             overdub: self.recording.midi_overdub,
         };
@@ -389,11 +389,11 @@ impl DawApp {
     /// things: a pickup that ends where the loop starts, and loop passes.
     /// `None` when it is not such a recording.
     fn split_loop_pickup(
-        &self,
+        project: &Project,
         take: &MidiRecording,
         batch: &StoppedMidi,
     ) -> Option<(MidiRecording, StoppedMidi, MidiRecording, StoppedMidi)> {
-        let region = self.project.transport.loop_region;
+        let region = project.transport.loop_region;
         let looped = batch.loop_len_ticks > 0
             && region.enabled
             && region.length_ticks() == batch.loop_len_ticks
@@ -473,12 +473,84 @@ impl DawApp {
     }
 
     fn land_midi_track(&mut self, take: MidiRecording, batch: &StoppedMidi, ui_time: f64) -> bool {
+        let mut landed = false;
+        for placed in Self::place_midi_track(&mut self.project, take, batch) {
+            match placed {
+                Ok((track_id, clip_id, message)) => {
+                    self.selected_track_id = Some(track_id);
+                    self.selected_clip = Some(SelectedClip::Midi(clip_id));
+                    self.set_status(message, false, ui_time);
+                    landed = true;
+                }
+                Err(message) => self.set_status(message, true, ui_time),
+            }
+        }
+        landed
+    }
+
+    /// The song with the MIDI take in progress already placed, for the
+    /// recovery snapshot: until Stop the notes exist only in memory. `None`
+    /// while nothing has been played.
+    pub(crate) fn project_with_midi_take(&self) -> Option<Project> {
+        let session = self.recording.session.as_ref()?;
+        let RecordPhase::Recording {
+            start_tick,
+            loop_len_ticks,
+            wrap_count,
+            ..
+        } = session.phase
+        else {
+            return None;
+        };
+        if session.midi.iter().all(MidiRecording::is_empty) {
+            return None;
+        }
+        let punch_limit = self
+            .recording
+            .punch_out_tick
+            .map(|end| end.saturating_sub(start_tick));
+        let elapsed = (self.tick_at_ns(monotonic_ns()) + wrap_count * loop_len_ticks)
+            .saturating_sub(start_tick);
+        let batch = StoppedMidi {
+            tracks: Vec::new(),
+            start_tick,
+            loop_len_ticks,
+            rel_end: punch_limit.map_or(elapsed, |limit| elapsed.min(limit)),
+            punch_in: self.punched_in(),
+            punch_limit,
+            overdub: self.recording.midi_overdub,
+        };
+        let mut project = self.project.clone();
+        let mut placed = false;
+        for take in &session.midi {
+            placed |= Self::place_midi_track(&mut project, take.clone(), &batch)
+                .iter()
+                .any(Result::is_ok);
+        }
+        placed.then_some(project)
+    }
+
+    fn punched_in(&self) -> bool {
+        self.recording
+            .timing_lock
+            .as_ref()
+            .is_some_and(|lock| lock.punch_region.punch_in)
+    }
+
+    /// Puts one track's MIDI take into `project`. Each clip it became is
+    /// returned as `(track, clip, message)`, or why there was no room for it.
+    /// Empty when nothing was played.
+    fn place_midi_track(
+        project: &mut Project,
+        take: MidiRecording,
+        batch: &StoppedMidi,
+    ) -> Vec<Result<(u64, u64, String), &'static str>> {
         if let Some((pickup, pickup_batch, passes, pass_batch)) =
-            self.split_loop_pickup(&take, batch)
+            Self::split_loop_pickup(project, &take, batch)
         {
-            let landed = (!pickup.notes.is_empty() || !pickup.control_events.is_empty())
-                && self.land_midi_track(pickup, &pickup_batch, ui_time);
-            return self.land_midi_track(passes, &pass_batch, ui_time) || landed;
+            let mut placed = Self::place_midi_track(project, pickup, &pickup_batch);
+            placed.extend(Self::place_midi_track(project, passes, &pass_batch));
+            return placed;
         }
         let MidiRecording {
             track_id,
@@ -517,13 +589,13 @@ impl DawApp {
             control_events.retain(|point| point.tick < limit);
         }
         if notes.is_empty() && control_events.is_empty() {
-            return false;
+            return Vec::new();
         }
 
         // A pass begun partway through the loop is shorter than a full
         // cycle. Keep the existing linear/overdub behavior if all events
         // fit before the first wrap (including a punch ending at the seam).
-        let region = self.project.transport.loop_region;
+        let region = project.transport.loop_region;
         let captured_end = notes
             .iter()
             .map(|note| note.end_tick())
@@ -543,7 +615,7 @@ impl DawApp {
 
         // Capture ticks are relative to Record, not to the clip. Restore
         // the partial first pass's offset before splitting at loop edges.
-        let meter = self.project.signature_map();
+        let meter = project.signature_map();
         let clip_start = if loop_takes {
             region.start_tick
         } else if punch_in {
@@ -568,15 +640,9 @@ impl DawApp {
             let active_pass = pass_count - 1;
             let note_total = notes.len();
             let Some(clip_id) =
-                self.project
-                    .add_clip(track_id, "Recorded MIDI", region.start_tick, loop_len)
+                project.add_clip(track_id, "Recorded MIDI", region.start_tick, loop_len)
             else {
-                self.set_status(
-                    "Recording target can no longer accept clips — the take could not be placed",
-                    true,
-                    ui_time,
-                );
-                return false;
+                return vec![Err(NO_ROOM_FOR_TAKE)];
             };
             let mut takes = Vec::new();
             for pass in 0..pass_count {
@@ -592,7 +658,7 @@ impl DawApp {
                     let local_start = note.start_tick.saturating_sub(base);
                     let local_end = note.end_tick().min(pass_end) - base;
                     let id = if pass == active_pass {
-                        match self.project.add_note_with_channel(
+                        match project.add_note_with_channel(
                             track_id,
                             clip_id,
                             note.pitch,
@@ -605,7 +671,7 @@ impl DawApp {
                             None => continue,
                         }
                     } else {
-                        self.project.allocate_id()
+                        project.allocate_id()
                     };
                     take_notes.push(MidiNote {
                         id,
@@ -623,7 +689,7 @@ impl DawApp {
                     }
                     let local = point.tick - base;
                     let id = if pass == active_pass {
-                        match self.project.add_control_point_with_channel(
+                        match project.add_control_point_with_channel(
                             track_id,
                             clip_id,
                             point.kind,
@@ -635,7 +701,7 @@ impl DawApp {
                             None => continue,
                         }
                     } else {
-                        self.project.allocate_id()
+                        project.allocate_id()
                     };
                     take_controls.push(MidiControlPoint {
                         id,
@@ -651,7 +717,7 @@ impl DawApp {
                     control_events: take_controls,
                 });
             }
-            if let Some(clip) = self.project.clip_mut(track_id, clip_id) {
+            if let Some(clip) = project.clip_mut(track_id, clip_id) {
                 clip.takes = takes;
                 clip.active_take = active_pass;
             }
@@ -659,22 +725,13 @@ impl DawApp {
                 String::new()
             } else {
                 let span = (region.start_tick, region.end_tick);
-                super::takes::replaced_text(
-                    self.project.replace_midi_under(track_id, clip_id, span),
-                )
+                super::takes::replaced_text(project.replace_midi_under(track_id, clip_id, span))
             };
-            self.selected_track_id = Some(track_id);
-            self.selected_clip = Some(SelectedClip::Midi(clip_id));
-
-            self.set_status(
-                format!(
-                    "Recorded {}{replaced}",
-                    crate::theme::counted(note_total, "MIDI note")
-                ),
-                false,
-                ui_time,
+            let message = format!(
+                "Recorded {}{replaced}",
+                crate::theme::counted(note_total, "MIDI note")
             );
-            return true;
+            return vec![Ok((track_id, clip_id, message))];
         }
 
         let max_note_end = event_end.max(rel_end.saturating_add(offset));
@@ -716,7 +773,7 @@ impl DawApp {
                             .iter()
                             .any(|p| p.tick >= clip.length_ticks))
             };
-            let existing = self.project.track(track_id).and_then(|track| {
+            let existing = project.track(track_id).and_then(|track| {
                 track
                     .clips
                     .iter()
@@ -754,7 +811,7 @@ impl DawApp {
             if let Some((existing_id, existing_start, existing_end, hidden_tail)) = existing {
                 let local = |tick: u64| clip_start.saturating_add(tick) - existing_start;
                 for note in &notes {
-                    self.project.add_note_with_channel(
+                    project.add_note_with_channel(
                         track_id,
                         existing_id,
                         note.pitch,
@@ -765,7 +822,7 @@ impl DawApp {
                     );
                 }
                 for point in &control_events {
-                    self.project.add_control_point_with_channel(
+                    project.add_control_point_with_channel(
                         track_id,
                         existing_id,
                         point.kind,
@@ -779,33 +836,21 @@ impl DawApp {
                     // recorded pass genuinely outlasts the existing clip.
                     // A trimmed clip keeps its length: its take ends inside.
                     let new_end = clip_start.saturating_add(clip_len);
-                    let _ =
-                        self.project
-                            .resize_clip(track_id, existing_id, new_end - existing_start);
+                    let _ = project.resize_clip(track_id, existing_id, new_end - existing_start);
                 }
-                if let Some(clip) = self.project.clip_mut(track_id, existing_id) {
+                if let Some(clip) = project.clip_mut(track_id, existing_id) {
                     clip.notes.sort_by_key(|n| (n.start_tick, n.pitch));
                 }
-                self.selected_track_id = Some(track_id);
-                self.selected_clip = Some(SelectedClip::Midi(existing_id));
-
-                self.set_status(
-                    format!(
-                        "Overdubbed {} into clip",
-                        crate::theme::counted(note_count, "MIDI note")
-                    ),
-                    false,
-                    ui_time,
+                let message = format!(
+                    "Overdubbed {} into clip",
+                    crate::theme::counted(note_count, "MIDI note")
                 );
-                return true;
+                return vec![Ok((track_id, existing_id, message))];
             }
         }
-        if let Some(clip_id) =
-            self.project
-                .add_clip(track_id, "Recorded MIDI", clip_start, clip_len)
-        {
+        if let Some(clip_id) = project.add_clip(track_id, "Recorded MIDI", clip_start, clip_len) {
             for note in notes {
-                let _ = self.project.add_note_with_channel(
+                let _ = project.add_note_with_channel(
                     track_id,
                     clip_id,
                     note.pitch,
@@ -816,7 +861,7 @@ impl DawApp {
                 );
             }
             for point in control_events {
-                let _ = self.project.add_control_point_with_channel(
+                let _ = project.add_control_point_with_channel(
                     track_id,
                     clip_id,
                     point.kind,
@@ -832,29 +877,15 @@ impl DawApp {
                     start_tick,
                     start_tick.saturating_add(rel_end.max(captured_end)),
                 );
-                super::takes::replaced_text(
-                    self.project.replace_midi_under(track_id, clip_id, span),
-                )
+                super::takes::replaced_text(project.replace_midi_under(track_id, clip_id, span))
             };
-            self.selected_track_id = Some(track_id);
-            self.selected_clip = Some(SelectedClip::Midi(clip_id));
-
-            self.set_status(
-                format!(
-                    "Recorded {}{replaced}",
-                    crate::theme::counted(note_count, "MIDI note")
-                ),
-                false,
-                ui_time,
+            let message = format!(
+                "Recorded {}{replaced}",
+                crate::theme::counted(note_count, "MIDI note")
             );
-            return true;
+            return vec![Ok((track_id, clip_id, message))];
         }
-        self.set_status(
-            "Recording target can no longer accept clips — the take could not be placed",
-            true,
-            ui_time,
-        );
-        false
+        vec![Err(NO_ROOM_FOR_TAKE)]
     }
 }
 

@@ -7,7 +7,11 @@
 
 use super::{ControlEvent, MidiControlKind};
 use crate::{MAX_COMPILED_CONTROL_EVENTS, MAX_TRACKS};
-use std::{collections::HashMap, ops::Range};
+use std::{
+    collections::HashMap,
+    hash::{Hash, Hasher},
+    ops::Range,
+};
 
 /// Control events between ordinary chase checkpoints.
 pub const CHASE_CHECKPOINT_EVENTS: usize = 4_096;
@@ -42,6 +46,28 @@ fn controller_kind(kind: MidiControlKind) -> Option<usize> {
         // Per-key pressure is intentionally not chased; notes start fresh.
         _ => None,
     }
+}
+
+/// The value a controller falls back to when nothing sets it any more, as
+/// MIDI's Reset All Controllers defines it. `None` for those it leaves alone,
+/// such as volume and pan.
+fn neutral_value(kind: MidiControlKind) -> Option<i16> {
+    match kind {
+        MidiControlKind::ControlChange(1 | 64..=69)
+        | MidiControlKind::PitchBend
+        | MidiControlKind::ChannelPressure => Some(0),
+        MidiControlKind::ControlChange(11) => Some(127),
+        _ => None,
+    }
+}
+
+/// Data entry and parameter selection only mean something as an ordered
+/// group, and channel mode messages are commands rather than values.
+fn stands_alone(kind: MidiControlKind) -> bool {
+    !matches!(
+        kind,
+        MidiControlKind::ControlChange(6 | 38 | 96..=101 | 120..)
+    )
 }
 
 /// Positions in the original sequence (one-based; zero means absent).
@@ -223,6 +249,10 @@ pub struct ControlChaseIndex {
     /// Dense key for ordinary CCs, bend and channel pressure (or SKIP).
     event_keys: Vec<u32>,
     key_count: usize,
+    /// `(track, controller, channel slot)` and dense key, sorted.
+    lanes: Vec<((u64, usize, usize), u32)>,
+    /// Hash of the indexed events, to tell cheaply that none changed.
+    fingerprint: u64,
     checkpoints: Vec<u32>,
     latest: Vec<u32>,
     banks: HashMap<u64, [BankLane; RAW_CHANNELS]>,
@@ -236,6 +266,8 @@ impl Clone for ControlChaseIndex {
         Self {
             event_keys: self.event_keys.clone(),
             key_count: self.key_count,
+            lanes: self.lanes.clone(),
+            fingerprint: self.fingerprint,
             checkpoints: self.checkpoints.clone(),
             latest: self.latest.clone(),
             banks: self.banks.clone(),
@@ -270,6 +302,19 @@ impl ControlChaseIndex {
             })
             .collect();
         let key_count = keys.len();
+        let mut lanes: Vec<_> = keys.into_iter().collect();
+        lanes.sort_unstable();
+        let mut hasher = std::hash::DefaultHasher::new();
+        for ev in events {
+            (
+                ev.tick,
+                ev.track_id,
+                ev.kind.order_key(),
+                ev.value,
+                ev.channel,
+            )
+                .hash(&mut hasher);
+        }
         let checkpoint_count = events.len() / CHASE_CHECKPOINT_EVENTS + 1;
         let mut checkpoints = vec![0_u32; checkpoint_count * key_count];
         let mut running = vec![0_u32; key_count];
@@ -295,6 +340,8 @@ impl ControlChaseIndex {
         Self {
             event_keys,
             key_count,
+            lanes,
+            fingerprint: hasher.finish(),
             checkpoints,
             latest: vec![0; key_count],
             banks,
@@ -338,16 +385,7 @@ impl ControlChaseIndex {
         self.out.clear();
         let before = cursor.start.min(self.event_keys.len()).min(events.len());
         if self.key_count > 0 {
-            let checkpoint = before / CHASE_CHECKPOINT_EVENTS;
-            let base = checkpoint * self.key_count;
-            self.latest
-                .copy_from_slice(&self.checkpoints[base..base + self.key_count]);
-            for i in checkpoint * CHASE_CHECKPOINT_EVENTS..before {
-                let key = self.event_keys[i];
-                if key != SKIP {
-                    self.latest[key as usize] = i as u32 + 1;
-                }
-            }
+            self.load_latest(before);
             for &slot in &self.latest {
                 if slot != 0 && track.is_none_or(|t| events[slot as usize - 1].track_id == t) {
                     self.out.indices.push(slot - 1);
@@ -405,6 +443,115 @@ impl ControlChaseIndex {
         events: &'a [ControlEvent],
     ) -> impl Iterator<Item = ControlEvent> + 'a {
         self.out.events(events)
+    }
+
+    /// Fills `latest` with each controller's last event before `events[before]`.
+    fn load_latest(&mut self, before: usize) {
+        let checkpoint = before / CHASE_CHECKPOINT_EVENTS;
+        let base = checkpoint * self.key_count;
+        self.latest
+            .copy_from_slice(&self.checkpoints[base..base + self.key_count]);
+        for i in checkpoint * CHASE_CHECKPOINT_EVENTS..before {
+            let key = self.event_keys[i];
+            if key != SKIP {
+                self.latest[key as usize] = i as u32 + 1;
+            }
+        }
+    }
+
+    /// The value in effect on `channel`, where events without a channel play
+    /// on `default`. Needs [`Self::load_latest`] first.
+    fn heard(
+        &self,
+        events: &[ControlEvent],
+        (track, kind, channel): (u64, usize, u8),
+        default: u8,
+    ) -> Option<i16> {
+        let latest = |slot: usize| {
+            self.lanes
+                .binary_search_by_key(&(track, kind, slot), |lane| lane.0)
+                .map_or(0, |i| self.latest[self.lanes[i].1 as usize])
+        };
+        let implicit = if channel == default { latest(0) } else { 0 };
+        let position = latest(channel_slot(Some(channel))).max(implicit);
+        (position != 0).then(|| events[position as usize - 1].value)
+    }
+
+    /// The controller of `lanes[index]` if it is set, as `(track, controller,
+    /// channel)`, its event and its value. A channel that is addressed both
+    /// ways is reported once.
+    fn heard_lane(
+        &self,
+        events: &[ControlEvent],
+        index: usize,
+        default: u8,
+    ) -> Option<((u64, usize, u8), ControlEvent, i16)> {
+        let ((track, kind, slot), key) = self.lanes[index];
+        let event = *events.get((self.latest[key as usize] as usize).checked_sub(1)?)?;
+        let channel = if slot == 0 { default } else { slot as u8 - 1 };
+        let explicit = (track, kind, channel_slot(Some(channel)));
+        let twice = slot == 0
+            && self
+                .lanes
+                .binary_search_by_key(&explicit, |lane| lane.0)
+                .is_ok_and(|i| self.latest[self.lanes[i].1 as usize] != 0);
+        if twice || !stands_alone(event.kind) {
+            return None;
+        }
+        let lane = (track, kind, channel);
+        Some((lane, event, self.heard(events, lane, default)?))
+    }
+
+    /// What a receiver that has followed `old_events[..old_before]` must be
+    /// sent to sound like `events[..before]`: controllers that were edited,
+    /// and the neutral value of those that are gone. Banks and programs are
+    /// left for the next chase. Real-time safe, and free when no controller
+    /// changed.
+    pub fn visit_changes<S>(
+        &mut self,
+        (events, before): (&[ControlEvent], usize),
+        old: &mut Self,
+        (old_events, old_before): (&[ControlEvent], usize),
+        sink: &mut S,
+        default_channel: impl Fn(&S, u64) -> u8,
+        mut visit: impl FnMut(&mut S, ControlEvent),
+    ) {
+        if self.fingerprint == old.fingerprint
+            || !self.covers(events)
+            || !old.covers(old_events)
+            || before > events.len()
+            || old_before > old_events.len()
+        {
+            return;
+        }
+        self.load_latest(before);
+        old.load_latest(old_before);
+        let (new, old) = (&*self, &*old);
+        for (state, state_events, other, other_events, gone) in [
+            (old, old_events, new, events, true),
+            (new, events, old, old_events, false),
+        ] {
+            for index in 0..state.lanes.len() {
+                let track = state.lanes[index].0.0;
+                let default = default_channel(sink, track).min(15);
+                let Some((lane, event, value)) = state.heard_lane(state_events, index, default)
+                else {
+                    continue;
+                };
+                let there = other.heard(other_events, lane, default);
+                let send = if gone {
+                    match there {
+                        Some(_) => None,
+                        None => neutral_value(event.kind).filter(|&neutral| neutral != value),
+                    }
+                } else {
+                    (there != Some(value)).then_some(value)
+                };
+                if let Some(value) = send {
+                    visit(sink, ControlEvent { value, ..event });
+                }
+            }
+        }
     }
 }
 
@@ -530,5 +677,59 @@ mod tests {
         let clone = index.clone();
         assert!(clone.out.indices.capacity() >= index.out.indices.capacity());
         assert!(clone.out.bank.capacity() >= index.out.bank.capacity());
+    }
+}
+
+#[cfg(test)]
+mod change_tests {
+    use super::*;
+
+    const PEDAL: MidiControlKind = MidiControlKind::ControlChange(64);
+
+    fn at(tick: u64, channel: Option<u8>, value: i16) -> ControlEvent {
+        ControlEvent {
+            tick,
+            track_id: 7,
+            kind: PEDAL,
+            value,
+            channel,
+        }
+    }
+
+    /// What an edit from `old` to `new` sends with every event in the past,
+    /// for a track that plays on channel 3 (index 2).
+    fn changes(old: &[ControlEvent], new: &[ControlEvent]) -> Vec<(Option<u8>, i16)> {
+        let mut sent = Vec::new();
+        ControlChaseIndex::new(new).visit_changes(
+            (new, new.len()),
+            &mut ControlChaseIndex::new(old),
+            (old, old.len()),
+            &mut sent,
+            |_, _| 2,
+            |sent, event| sent.push((event.channel, event.value)),
+        );
+        sent
+    }
+
+    #[test]
+    fn an_implicit_and_an_explicit_channel_are_one_receiver() {
+        let implicit = [at(0, None, 127)];
+        let explicit = [at(0, Some(2), 127)];
+        assert!(changes(&implicit, &explicit).is_empty());
+        assert!(changes(&explicit, &implicit).is_empty());
+        // Both addressings held the pedal: it is released once.
+        let both = [at(0, None, 90), at(1, Some(2), 127)];
+        assert_eq!(changes(&both, &[]), [(Some(2), 0)]);
+        // The later of the two wins.
+        assert_eq!(
+            changes(&both, &[at(0, Some(2), 127), at(1, None, 0)]),
+            [(Some(2), 0)]
+        );
+    }
+
+    #[test]
+    fn channels_are_released_separately() {
+        let two = [at(0, Some(4), 127), at(0, Some(5), 127)];
+        assert_eq!(changes(&two, &two[..1]), [(Some(5), 0)]);
     }
 }

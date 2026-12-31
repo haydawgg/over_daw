@@ -764,6 +764,29 @@ mod tests {
         );
     }
     #[test]
+    fn default_delay_treats_left_and_right_alike() {
+        let mut params = defaults::<Delay>();
+        params[0] = 100.0;
+        params[4] = 1.0;
+        assert_eq!(params[2], 0.5, "the default ping-pong amount");
+        let echoes = |left: f32, right: f32| {
+            let mut delay = Delay::new(SR, 512);
+            let (mut l, mut r) = (vec![0.0_f32; 48_000], vec![0.0_f32; 48_000]);
+            delay.render(&params, &mut l, &mut r);
+            let (mut l, mut r) = (vec![0.0_f32; 24_000], vec![0.0_f32; 24_000]);
+            (l[0], r[0]) = (left, right);
+            delay.render(&params, &mut l, &mut r);
+            (l, r)
+        };
+        let (from_left, from_right) = (echoes(1., 0.), echoes(0., 1.));
+        assert!(peak(&from_left.0) > 0.3);
+        assert_eq!(from_left.0, from_right.1, "same side");
+        assert_eq!(from_left.1, from_right.0, "other side");
+        let both = echoes(1., 1.);
+        assert_eq!(both.0, both.1, "a centered sound echoes in the center");
+    }
+
+    #[test]
     fn ping_pong_delay_bounces_mono_impulse_between_channels() {
         let mut params = defaults::<Delay>();
         params[0] = 100.0; // 100 ms = 4_800 samples at 48 kHz

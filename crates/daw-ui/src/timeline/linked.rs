@@ -35,7 +35,7 @@ pub(super) fn has_linked_audio(project: &Project, group: &[ClipRef]) -> bool {
     })
 }
 
-pub(super) const LINK_WARNING: &str = "Linked audio needs one matching, unfrozen clip and take on every track. Check Edit group in the inspector.";
+pub(crate) const LINK_WARNING: &str = "Linked audio needs one matching, unfrozen clip and take on every track. Check Edit group in the inspector.";
 
 pub(super) fn swipe_ready(
     p: &Project,
@@ -157,12 +157,79 @@ pub(super) fn linked_split(
     Some((pieces.first()?.1, pieces))
 }
 
+/// Drags one fade of every clip in `ids` to `wanted` ticks, or as far as each
+/// clip's length and opposite fade leave room. Returns the length they all
+/// got, and whether anything changed.
+pub(crate) fn fade_linked(
+    p: &mut Project,
+    ids: &[(u64, u64)],
+    fade_out: bool,
+    wanted: u64,
+) -> (u64, bool) {
+    let amount = ids
+        .iter()
+        .filter_map(|&(t, id)| p.audio_clip(t, id))
+        .fold(wanted, |n, c| {
+            let opposite = if fade_out {
+                c.fade_in_ticks.saturating_sub(c.fade_in_offset_ticks)
+            } else {
+                c.fade_out_ticks.saturating_sub(c.fade_out_offset_ticks)
+            };
+            n.min(c.length_ticks.saturating_sub(opposite))
+        });
+    let mut changed = false;
+    for &(t, id) in ids {
+        let Some(c) = p.audio_clip_mut(t, id) else {
+            continue;
+        };
+        let (value, off, sliced) = if fade_out {
+            (
+                &mut c.fade_out_ticks,
+                &mut c.fade_out_offset_ticks,
+                &mut c.fade_out_sliced,
+            )
+        } else {
+            (
+                &mut c.fade_in_ticks,
+                &mut c.fade_in_offset_ticks,
+                &mut c.fade_in_sliced,
+            )
+        };
+        changed |= *value != amount || *off != 0 || *sliced;
+        *value = amount;
+        *off = 0;
+        *sliced = false;
+    }
+    (amount, changed)
+}
+
+/// The clips a slip of `clip` moves, as they are now: its linked takes, or
+/// only itself with `false` when the group no longer lines up.
+pub(crate) fn slip_members(p: &Project, track: u64, clip: u64) -> (Vec<SlipMember>, bool) {
+    let linked = members(p, track, clip);
+    let aligned = linked.is_some();
+    let ids = linked.unwrap_or_else(|| vec![(track, clip)]);
+    let members = ids
+        .into_iter()
+        .filter_map(|(track_id, clip_id)| {
+            let ac = p.audio_clip(track_id, clip_id)?;
+            Some(SlipMember {
+                track_id,
+                clip_id,
+                start_offset_secs: ac.offset_secs,
+                warp_markers: ac.warp_markers.clone(),
+            })
+        })
+        .collect();
+    (members, aligned)
+}
+
 /// Slips every clip in `members` by `wanted` seconds of source (positive
 /// moves the audio later), each from its drag-start offset. The shift is
 /// clamped to the largest one every member's source allows, so linked takes
 /// never drift apart. Returns whether any offset changed, or `None` while a
 /// member is missing or its audio is not decoded yet.
-pub(super) fn slip_linked(
+pub(crate) fn slip_linked(
     p: &mut Project,
     members: &[SlipMember],
     wanted: f64,

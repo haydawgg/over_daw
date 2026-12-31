@@ -229,22 +229,11 @@ impl TimelineView {
                     {
                         // Linked takes slip together; a group that no longer
                         // lines up slips only the grabbed clip, with a warning.
-                        let ids = members(project, slip_track, slip_clip).unwrap_or_else(|| {
+                        let (members, aligned) = slip_members(project, slip_track, slip_clip);
+                        if !aligned {
                             out.status = Some(LINK_WARNING.into());
-                            vec![(slip_track, slip_clip)]
-                        });
-                        self.slip_members = ids
-                            .into_iter()
-                            .filter_map(|(track_id, clip_id)| {
-                                let ac = project.audio_clip(track_id, clip_id)?;
-                                Some(SlipMember {
-                                    track_id,
-                                    clip_id,
-                                    start_offset_secs: ac.offset_secs,
-                                    warp_markers: ac.warp_markers.clone(),
-                                })
-                            })
-                            .collect();
+                        }
+                        self.slip_members = members;
                     }
                 } else {
                     // Empty-lane drag: rubber-band (marquee)

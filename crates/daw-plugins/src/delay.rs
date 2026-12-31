@@ -211,6 +211,10 @@ impl Kernel for Delay {
         }
         let feedback = params[FEEDBACK];
         let cross = params[PING_PONG];
+        // Up to halfway the echoes only cross over in the feedback, so both
+        // sides are treated alike. From there the input moves to the left,
+        // where a full ping-pong starts its bounce.
+        let lead = (cross * 2.0 - 1.0).max(0.0);
         let len = self.buffer_l.len();
         let sync = grid::seconds(params[SYNC].round() as usize, self.tempo.unwrap_or(120.))
             .map(|sec| (sec * f64::from(self.sample_rate)) as f32);
@@ -236,8 +240,8 @@ impl Kernel for Delay {
                 .low;
             let dry_l = if l.is_finite() { *l } else { 0.0 };
             let dry_r = if r.is_finite() { *r } else { 0.0 };
-            let input_l = dry_l * (1.0 - cross * 0.5) + dry_r * cross * 0.5;
-            let input_r = dry_r * (1.0 - cross);
+            let input_l = dry_l * (1.0 - lead * 0.5) + dry_r * lead * 0.5;
+            let input_r = dry_r * (1.0 - lead);
             self.buffer_l[self.write] = (input_l + back_l * feedback).clamp(-4.0, 4.0);
             self.buffer_r[self.write] = (input_r + back_r * feedback).clamp(-4.0, 4.0);
             self.write = (self.write + 1) % len;

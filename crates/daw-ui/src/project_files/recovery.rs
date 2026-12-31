@@ -21,7 +21,7 @@ impl DawApp {
         }
     }
 
-    pub(super) fn poll_recovery(&mut self, ui_time: f64) {
+    pub(crate) fn poll_recovery(&mut self, ui_time: f64) {
         if let Some(r) = &mut self.files.recovery
             && r.previous().is_none()
         {
@@ -69,20 +69,32 @@ impl DawApp {
         if recovery.previous().is_some() || (!wait && !recovery.is_due(ui_time)) {
             return wait && self.recovery_snapshot_matches_current();
         }
-        if !self.edits.is_dirty() {
-            return wait && self.recovery_snapshot_matches_current();
+        let dirty = self.edits.is_dirty();
+        if dirty {
+            recovery.schedule_next(ui_time);
+            self.snapshot_clap_states_into_project();
         }
-        recovery.schedule_next(ui_time);
-        self.snapshot_clap_states_into_project();
-        if self.recovery_snapshot_matches_current() {
-            return true;
+        // Audio takes have a journal; a MIDI take is only kept here until it
+        // stops. Callers that wait are asking about the project itself.
+        let take = if wait {
+            None
+        } else {
+            self.project_with_midi_take()
+        };
+        if !dirty && take.is_none() {
+            return wait && self.recovery_snapshot_matches_current();
         }
         let origin = self.doc.path.clone();
         let origin_stamp = self.doc.on_disk;
         let Some(recovery) = self.files.recovery.as_mut() else {
             return false;
         };
-        match recovery.start_write(origin, origin_stamp, &self.project) {
+        recovery.schedule_next(ui_time);
+        let state = take.as_ref().unwrap_or(&self.project);
+        if recovery.matches(state) {
+            return take.is_none();
+        }
+        match recovery.start_write(origin, origin_stamp, state) {
             Ok(()) if wait => self.reap_recovery_writer(true, ui_time),
             // Started, but not yet confirmed on disk.
             Ok(()) => false,
@@ -123,7 +135,7 @@ impl DawApp {
     /// Returns `false` only when a collected writer failed or panicked;
     /// no-in-flight-writer is `true` (callers that need an in-flight write
     /// confirmed call with `block`, which always collects it).
-    pub(super) fn reap_recovery_writer(&mut self, block: bool, ui_time: f64) -> bool {
+    pub(crate) fn reap_recovery_writer(&mut self, block: bool, ui_time: f64) -> bool {
         let Some(result) = self
             .files
             .recovery
@@ -137,6 +149,16 @@ impl DawApp {
             false
         } else {
             true
+        }
+    }
+
+    /// A MIDI take was thrown away: drop the snapshot that may hold it, or
+    /// replace it at the next poll when the song has other unsaved edits.
+    pub(crate) fn retire_recovered_take(&mut self) {
+        if !self.edits.is_dirty() {
+            self.clear_recovery();
+        } else if let Some(recovery) = &mut self.files.recovery {
+            recovery.make_due();
         }
     }
 

@@ -543,7 +543,9 @@ the beat playbook).
 **Large sessions: bus-first, then drill down.** A bounce always measures the
 actual Master. The optional stem analysis is a bounded diagnostic page, not an
 all-track verdict. Auto scope uses top-level group/return taps when a project
-has more than 16 sources and suitable buses. These are isolated bus taps
+has more than 16 sources and every unmuted one plays through a group.
+Otherwise it pages through the source tracks. A send to a return does not
+count, since the return carries the effect and not the track. These are isolated bus taps
 including their own processing, not separate contributions to the processed
 Master; never add their peaks or infer masking between a bus and its member.
 `bus_routes` gives possible render dependencies (including detector-only

@@ -189,6 +189,16 @@ struct Voice {
     /// One-Shot latched at `note_on`: toggling the global parameter
     /// mid-note must not change this voice's release/loop behavior.
     one_shot: bool,
+    /// What the voice last put out, to round it off if it is cut there.
+    last: [f32; 2],
+    /// The sample as last read, how far it recently moved per frame, and
+    /// whether the loop just jumped back to its start.
+    read: [f32; 2],
+    movement: f32,
+    wrapped: bool,
+    /// Bridges a loop's jump, fading out like [`Declick`]. It goes in before
+    /// the filter, which would spread the jump over several frames.
+    seam: [f32; 2],
 }
 
 impl Voice {
@@ -205,7 +215,46 @@ impl Voice {
             filter_r: Svf::default(),
             slice: None,
             one_shot: false,
+            last: [0.0; 2],
+            read: [0.0; 2],
+            movement: 0.0,
+            wrapped: false,
+            seam: [0.0; 2],
         }
+    }
+}
+
+/// Time constant of the fade that rounds off a cut (see [`Declick`]).
+const DECLICK_SECS: f32 = 0.001;
+/// By now a rounded-off cut has faded below -100 dB and is dropped.
+const DECLICK_TAIL_SECS: f32 = 0.012;
+
+/// Rounds off cuts. Where a voice stops dead (the sample ends, or another
+/// note takes the voice) its last level fades out instead of dropping to
+/// zero in one frame. The samples themselves play unchanged.
+#[derive(Default)]
+struct Declick {
+    level: [f32; 2],
+    frames_left: u32,
+}
+
+impl Declick {
+    fn cut(&mut self, from: [f32; 2], sample_rate: f32) {
+        self.level[0] += from[0];
+        self.level[1] += from[1];
+        self.frames_left = (DECLICK_TAIL_SECS * sample_rate) as u32;
+    }
+
+    fn next(&mut self, decay: f32) -> [f32; 2] {
+        if self.frames_left == 0 {
+            return [0.0; 2];
+        }
+        self.frames_left -= 1;
+        if self.frames_left == 0 {
+            self.level = [0.0; 2];
+        }
+        self.level = self.level.map(|level| level * decay);
+        self.level
     }
 }
 
@@ -245,6 +294,7 @@ pub struct Sampler {
     /// key `slice_base_key + i` plays slice `i` at unity pitch.
     slices: Vec<Option<(u32, u32)>>,
     slice_base_key: u8,
+    declick: Declick,
 }
 
 impl Sampler {
@@ -306,6 +356,7 @@ impl Kernel for Sampler {
             one_shot: false,
             slices: Vec::new(),
             slice_base_key: 0,
+            declick: Declick::default(),
         }
     }
 
@@ -315,9 +366,11 @@ impl Kernel for Sampler {
             voice.stage = Stage::Idle;
             voice.env = 0.0;
             voice.slice = None;
+            voice.last = [0.0; 2];
             voice.filter_l.reset();
             voice.filter_r.reset();
         }
+        self.declick = Declick::default();
         self.bend_semitones = 0.0;
     }
 
@@ -401,6 +454,14 @@ impl Kernel for Sampler {
             .flatten();
         if let Some(index) = target {
             let voice = &mut self.voices[index];
+            if voice.active {
+                self.declick.cut(voice.last, self.sample_rate);
+            }
+            voice.last = [0.0; 2];
+            voice.read = [0.0; 2];
+            voice.movement = 0.0;
+            voice.wrapped = false;
+            voice.seam = [0.0; 2];
             voice.active = true;
             voice.key = key;
             voice.note_id = note_id;
@@ -483,6 +544,8 @@ impl Kernel for Sampler {
             for &(start, end) in self.slices.iter().flatten() {
                 tail = tail.max(f64::from(end.saturating_sub(start)) * output_per_source);
             }
+            // The end of the sample is rounded off, not cut.
+            tail += f64::from((DECLICK_TAIL_SECS * self.sample_rate) as u32);
         }
         tail.ceil() as u32
     }
@@ -513,6 +576,7 @@ impl Kernel for Sampler {
         let level = db_to_gain(params[LEVEL]);
         let dt = 1.0 / self.sample_rate.max(1.0);
         let sustain_slew = (dt / 0.003).min(1.0);
+        let declick_decay = (-dt / DECLICK_SECS).exp();
         let rate_ratio =
             f64::from(self.pcm_rate.max(1)) / f64::from(self.sample_rate.max(1.0) as u32);
 
@@ -534,8 +598,7 @@ impl Kernel for Sampler {
         }
 
         for frame in 0..left.len().min(right.len()) {
-            let mut mix_l = 0.0_f32;
-            let mut mix_r = 0.0_f32;
+            let [mut mix_l, mut mix_r] = self.declick.next(declick_decay);
             for voice in &mut self.voices {
                 if !voice.active {
                     continue;
@@ -598,17 +661,40 @@ impl Kernel for Sampler {
                 }
                 let frame_index = voice.pos.floor() as usize;
                 let frac = voice.pos - frame_index as f64;
-                let raw_l = Self::hermite(&self.pcm, frame_index, frac, 0, v_start, v_end);
-                let raw_r = Self::hermite(&self.pcm, frame_index, frac, 1, v_start, v_end);
-                let env = voice.env * voice.vel * level;
-                mix_l += voice.filter_l.process(raw_l).low * env.max(0.0);
-                mix_r += voice.filter_r.process(raw_r).low * env.max(0.0);
+                let read = [0, 1].map(|channel| {
+                    Self::hermite(&self.pcm, frame_index, frac, channel, v_start, v_end)
+                });
+                let step = (read[0] - voice.read[0])
+                    .abs()
+                    .max((read[1] - voice.read[1]).abs());
+                // A loop whose ends meet carries on like the rest of the
+                // sound. Only a jump that stands out from it is a click.
+                if std::mem::take(&mut voice.wrapped) && step > 2.0 * voice.movement {
+                    voice.seam[0] += voice.read[0] - read[0];
+                    voice.seam[1] += voice.read[1] - read[1];
+                } else {
+                    voice.movement = step.max(voice.movement * 0.999);
+                }
+                voice.read = read;
+                let env = (voice.env * voice.vel * level).max(0.0);
+                voice.last = [
+                    voice.filter_l.process(read[0] + voice.seam[0]).low * env,
+                    voice.filter_r.process(read[1] + voice.seam[1]).low * env,
+                ];
+                voice.seam = voice.seam.map(|seam| {
+                    let faded = seam * declick_decay;
+                    if faded.abs() < 1e-6 { 0.0 } else { faded }
+                });
+                mix_l += voice.last[0];
+                mix_r += voice.last[1];
                 voice.pos += ratio;
                 if voice.pos >= v_end as f64 {
                     if looping && !voice.one_shot && v_end > v_start {
                         let span = (v_end - v_start) as f64;
                         voice.pos = v_start as f64 + (voice.pos - v_start as f64) % span;
+                        voice.wrapped = true;
                     } else {
+                        self.declick.cut(voice.last, self.sample_rate);
                         voice.active = false;
                         voice.stage = Stage::Idle;
                     }
@@ -754,12 +840,13 @@ mod tests {
         sampler.sync_params(params);
         sampler.note_on(key, 1.);
         sampler.note_off(key);
-        let mut left = vec![0.; expected + 8];
+        let faded = expected + (DECLICK_TAIL_SECS * sampler.sample_rate) as usize;
+        let mut left = vec![0.; faded + 8];
         let mut right = left.clone();
         sampler.render(params, &mut left, &mut right);
         assert!(left[expected - 2].abs() > 0.01, "actual voice ended early");
-        assert!(left[expected + 2..].iter().all(|&v| v == 0.));
-        assert_eq!(sampler.tail_frames(params) as usize, expected);
+        assert!(left[faded + 2..].iter().all(|&v| v == 0.));
+        assert_eq!(sampler.tail_frames(params) as usize, faded);
     }
 
     #[test]
@@ -1061,5 +1148,103 @@ mod tests {
                 .filter(|voice| voice.note_id == Some(12))
                 .all(|voice| voice.stage == Stage::Release)
         );
+    }
+
+    /// Largest sample-to-sample jump of the left channel.
+    fn biggest_step(samples: &[f32]) -> f32 {
+        samples
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0., f32::max)
+    }
+
+    /// A sampler holding `pcm`, and parameters with a soft attack.
+    fn sampler_with(pcm: &[f32]) -> (Sampler, Vec<f32>) {
+        let mut params: Vec<f32> = PARAMS.iter().map(|s| s.default as f32).collect();
+        params[ATTACK] = 0.02;
+        params[SUSTAIN] = 1.;
+        let mut sampler = Sampler::new(48_000., 512);
+        sampler.load_extra(&pack_sample_state(48_000, pcm, pcm));
+        (sampler, params)
+    }
+
+    fn render(sampler: &mut Sampler, params: &[f32], frames: usize) -> Vec<f32> {
+        let (mut l, mut r) = (vec![0.; frames], vec![0.; frames]);
+        sampler.sync_params(params);
+        assert_no_alloc(|| sampler.render(params, &mut l, &mut r));
+        l
+    }
+
+    #[test]
+    fn a_sample_that_stops_above_silence_does_not_click() {
+        let (mut sampler, mut params) = sampler_with(&vec![0.5; 9_600]);
+        params[ONE_SHOT] = 1.;
+        sampler.sync_params(&params);
+        sampler.note_on(60, 1.);
+        let out = render(&mut sampler, &params, 12_000);
+        assert!(out[9_000] > 0.3, "the sample itself is untouched");
+        assert!(biggest_step(&out) < 0.03, "{}", biggest_step(&out));
+        assert!(out[11_000..].iter().all(|&s| s == 0.), "and then silent");
+    }
+
+    #[test]
+    fn retriggering_or_stealing_a_voice_does_not_click() {
+        let (mut sampler, params) = sampler_with(&vec![0.5; 48_000]);
+        sampler.note_on(60, 1.);
+        let mut out = render(&mut sampler, &params, 4_800);
+        sampler.note_on(60, 1.);
+        out.extend(render(&mut sampler, &params, 4_800));
+        assert!(
+            biggest_step(&out) < 0.03,
+            "retrigger {}",
+            biggest_step(&out)
+        );
+
+        let (mut sampler, params) = sampler_with(&vec![0.5; 48_000]);
+        let voices = sampler.voices.len() as u32;
+        for id in 0..voices {
+            sampler.note_on_with_id(60, 1., Some(id));
+        }
+        let mut out = render(&mut sampler, &params, 4_800);
+        sampler.note_on_with_id(60, 1., Some(voices));
+        out.extend(render(&mut sampler, &params, 480));
+        let steal = biggest_step(&out[4_700..4_900]);
+        assert!(steal < 0.03, "steal {steal}");
+    }
+
+    #[test]
+    fn a_loop_whose_ends_do_not_meet_does_not_click() {
+        // 1.25 cycles of 100 Hz: the loop jumps from the crest back to zero.
+        let pcm: Vec<f32> = (0..600)
+            .map(|i| 0.5 * (std::f32::consts::TAU * 100. * i as f32 / 48_000.).sin())
+            .collect();
+        let (mut sampler, mut params) = sampler_with(&pcm);
+        params[LOOP] = 1.;
+        sampler.note_on(60, 1.);
+        let out = render(&mut sampler, &params, 9_600);
+        assert!(biggest_step(&out) < 0.03, "{}", biggest_step(&out));
+        assert!(out[9_000..].iter().any(|s| s.abs() > 0.2), "still looping");
+    }
+
+    #[test]
+    fn a_seamless_loop_is_left_alone() {
+        for hz in [100., 5_000.] {
+            let wave = |i: usize| 0.5 * (std::f32::consts::TAU * hz * i as f32 / 48_000.).sin();
+            let pcm: Vec<f32> = (0..4_800).map(wave).collect();
+            let (mut looped, mut params) = sampler_with(&pcm);
+            params[LOOP] = 1.;
+            let whole: Vec<f32> = (0..14_400).map(wave).collect();
+            let (mut straight, plain) = sampler_with(&whole);
+            looped.note_on(60, 1.);
+            straight.note_on(60, 1.);
+            let a = render(&mut looped, &params, 14_000);
+            let b = render(&mut straight, &plain, 14_000);
+            let worst = a
+                .iter()
+                .zip(&b)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0., f32::max);
+            assert!(worst < 0.08, "{hz} Hz differs by {worst}");
+        }
     }
 }

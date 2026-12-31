@@ -830,17 +830,11 @@ fn bounce_with_stem_renderers(
             "dependency_source_ids": deps.iter().filter(|id| source_ids.contains(id)).copied().collect::<Vec<_>>(),
             "interpretation":"native isolated tap dependencies (may include detector-only or indirect sources); use these IDs for a smaller targeted page"}))
     }).collect();
-    let bus_covered_sources: std::collections::HashSet<u64> = bus_routes
-        .iter()
-        .filter_map(|row| row["dependency_source_ids"].as_array())
-        .flatten()
-        .filter_map(Value::as_u64)
-        .collect();
     let uncovered_direct_source_ids: Vec<u64> = if stem_scope == "buses" && analyze_tracks {
-        source_ids
+        eligible
             .iter()
-            .copied()
-            .filter(|id| !bus_covered_sources.contains(id))
+            .filter(|t| !stems::plays_through_bus(project, t))
+            .map(|t| t.id)
             .collect()
     } else {
         Vec::new()
@@ -1659,6 +1653,43 @@ mod tests {
         let report = bounce_and_analyze_project(&p, None, args.as_object().unwrap()).unwrap();
         assert_eq!(report["stem_coverage"]["scope"], "tracks");
         assert_eq!(report["tracks"].as_array().unwrap().len(), 16);
+    }
+
+    #[test]
+    fn auto_scope_measures_tracks_unless_buses_carry_every_source() {
+        let mut p = short_loop();
+        let grouped = p.tracks[0].id;
+        let bus = p.add_group_track("Group").unwrap();
+        assert!(p.set_output_bus(grouped, Some(bus)));
+        let reverb = p.add_return_track("Reverb").unwrap();
+        let direct: Vec<u64> = (0..17)
+            .map(|i| p.add_track(format!("Direct {i}")).unwrap())
+            .collect();
+        // A reverb send does not put a track's own sound on a bus.
+        assert!(p.set_send_level(direct[0], reverb, 0.3));
+        let dir = tempfile::tempdir().unwrap();
+        let run = |p: &Project, name: &str, scope: &str| {
+            let args =
+                json!({"output_path": dir.path().join(name), "tail_secs": 0, "stem_scope": scope});
+            bounce_and_analyze_project(p, None, args.as_object().unwrap()).unwrap()
+        };
+        let partial = run(&p, "partial.wav", "auto");
+        assert_eq!(partial["stem_coverage"]["scope"], "tracks");
+        assert_ne!(partial["stem_coverage"]["status"], "complete");
+        assert_eq!(partial["stem_coverage"]["next_offset"], 16);
+        let buses = run(&p, "buses.wav", "buses");
+        assert_eq!(
+            buses["stem_coverage"]["uncovered_direct_source_ids"]
+                .as_array()
+                .unwrap()
+                .len(),
+            17
+        );
+        for id in &direct {
+            assert!(p.set_output_bus(*id, Some(bus)));
+        }
+        let covered = run(&p, "covered.wav", "auto");
+        assert_eq!(covered["stem_coverage"]["scope"], "buses");
     }
 
     #[test]
