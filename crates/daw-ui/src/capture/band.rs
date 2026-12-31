@@ -2,7 +2,8 @@
 //! audio and a return. The starter demo is too small and tidy to show what
 //! breaks on a real session (crowded rows, group members, imported audio).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use daw_core::{Project, Waveform};
 
@@ -167,9 +168,18 @@ impl DawApp {
     /// Opens the song in the view `scenario` asks for.
     pub(super) fn capture_band(&mut self, scenario: Scenario) -> Option<()> {
         let dir = std::env::var_os("OVERDAW_CAPTURE_PROJECT_DIR")
-            .map_or_else(std::env::temp_dir, std::path::PathBuf::from);
-        let path = dir.join("Capture Band Vocal.wav");
-        daw_engine::write_recording_wav(&path, 48_000, &super::vocal_take(48_000)).ok()?;
+            .map_or_else(std::env::temp_dir, PathBuf::from);
+        // Written once: tests open the song at the same time, and Windows
+        // refuses to rewrite a file another one is reading.
+        static VOCAL: OnceLock<Option<PathBuf>> = OnceLock::new();
+        let path = VOCAL
+            .get_or_init(|| {
+                let path = dir.join("Capture Band Vocal.wav");
+                let take = super::vocal_take(48_000);
+                daw_engine::write_recording_wav(&path, 48_000, &take).ok()?;
+                Some(path)
+            })
+            .clone()?;
         let band = band(&path)?;
         self.project = band.project;
         self.doc.path = Some(dir.join("Capture.json"));
