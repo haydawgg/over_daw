@@ -55,12 +55,7 @@ struct Cue {
 use theme::{palette::text_muted as muted, role::accent as highlight};
 
 fn eyebrow(ui: &mut egui::Ui, text: &str, color: egui::Color32) {
-    ui.label(
-        egui::RichText::new(text)
-            .monospace()
-            .size(12.0)
-            .color(color),
-    );
+    ui.label(theme::micro_heading(text).color(color));
 }
 
 impl DawApp {

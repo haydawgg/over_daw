@@ -385,6 +385,7 @@ impl TimelineView {
                 });
             } else if let Some((owner, tick)) = self.menu_lane
                 && owner == track_id
+                && project.tracks[track_idx].accepts_clips()
                 && !frozen
             {
                 lane_resp.context_menu(|ui| {
@@ -758,11 +759,11 @@ impl TimelineView {
                     frame.rename_rect = Some(header_rect.intersect(lp.clip_rect()));
                 }
                 let mut title_label = if missing {
-                    format!("AUD · {} (missing)", ac.name)
+                    format!("{} (missing)", ac.name)
                 } else if ac.muted {
-                    format!("[Muted] AUD · {}", ac.name)
+                    format!("[Muted] {}", ac.name)
                 } else {
-                    format!("AUD · {}", ac.name)
+                    ac.name.clone()
                 };
                 if ac.has_pitch_shift() {
                     let semis = i32::from(ac.pitch_semitones);
@@ -801,9 +802,7 @@ impl TimelineView {
                     );
                 }
                 if short_clip(cr) {
-                    // The waveform right behind the name already says "audio".
-                    let title = title_label.replacen("AUD · ", "", 1);
-                    paint_clip_title(&lp, header_rect, title, Some(fill));
+                    paint_clip_title(&lp, header_rect, title_label, Some(fill));
                 }
                 paint_fades(&lp, cr, ac, px_per_tick);
                 if !ac.recording_gaps.is_empty() {

@@ -454,19 +454,19 @@ impl Parts {
                     for &i in &pick.stack {
                         let n = self.notes[i];
                         let mut selected = pick.indices.contains(&i);
-                        if ui
-                            .checkbox(
-                                &mut selected,
-                                format!(
-                                    "#{} · {} · {:?} · {} · velocity {}",
-                                    n.note_id,
-                                    daw_mcp::music::format_pitch(n.pitch),
-                                    n.role,
-                                    n.source(),
-                                    n.velocity
-                                ),
-                            )
-                            .changed()
+                        if crate::theme::checkbox(
+                            ui,
+                            &mut selected,
+                            format!(
+                                "#{} · {} · {:?} · {} · velocity {}",
+                                n.note_id,
+                                daw_mcp::music::format_pitch(n.pitch),
+                                n.role,
+                                n.source(),
+                                n.velocity
+                            ),
+                        )
+                        .changed()
                         {
                             if selected {
                                 pick.indices.insert(i);

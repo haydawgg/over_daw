@@ -22,6 +22,11 @@ pub(super) struct Output {
     pub safe_mode: bool,
 }
 
+/// A sample rate the way the status bar and the export dialog write it: "44.1 kHz".
+fn khz(rate: u32) -> String {
+    format!("{} kHz", f64::from(rate) / 1000.0)
+}
+
 impl Output {
     pub fn from_settings(settings: &AppSettings) -> Self {
         Self {
@@ -172,13 +177,16 @@ impl Draft {
         &mut self,
         ui: &mut egui::Ui,
         applied: &Choices,
-        audio_error: Option<&str>,
+        audio_error: Option<(&str, Option<&str>)>,
         locked: bool,
         offline: bool,
     ) {
         let ms = self.choices.offset_ms;
         let changed = self.choices != *applied;
-        let error = self.message.as_deref().or(audio_error);
+        let error = self
+            .message
+            .as_deref()
+            .or(audio_error.map(|(text, _)| text));
         let (text, color) = if self.choices.stale(applied) {
             ui.horizontal(|ui| {
                 if ui.button("Keep as manual").clicked() {
@@ -220,8 +228,12 @@ impl Draft {
         } else {
             return;
         };
-        ui.add(egui::Label::new(egui::RichText::new(&text).color(color)).truncate())
-            .on_hover_text(text);
+        let shown = ui.add(egui::Label::new(egui::RichText::new(&text).color(color)).truncate());
+        let detail = audio_error.and_then(|(_, detail)| detail);
+        shown.on_hover_text(match detail {
+            Some(detail) if offline => format!("{text}\n{detail}"),
+            _ => text,
+        });
     }
 
     fn offline_output(&mut self, app: &mut DawApp, ui: &mut egui::Ui) {
@@ -716,7 +728,8 @@ impl DawApp {
                     .exact_size(actions_height)
                     .show_separator_line(false)
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
+                        // The main action sits bottom right, as in every dialog.
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let can_apply = !locked && (first || changed || offline);
                             let apply_label = if first { "Continue" } else { "Apply" };
                             let button = theme::Button::primary(apply_label);
@@ -813,7 +826,8 @@ impl DawApp {
                                 );
                             }
                             if first {
-                                ui.checkbox(
+                                crate::theme::checkbox(
+ ui,
                                     &mut d.choices.output.safe_mode,
                                     "Safe mode (skip third-party plug-ins)",
                                 );
@@ -843,7 +857,7 @@ impl DawApp {
                         }
                         reveal_focused_setting(ui);
                     });
-                d.show_feedback(ui, &applied, self.audio.error.as_deref(), locked, offline);
+                d.show_feedback(ui, &applied, self.audio.error.as_deref().map(|text| (text, self.audio.error_detail.as_deref())), locked, offline);
             });
             if apply || reconnect {
                 d.message = self.apply_audio_choices(&mut d, reconnect).err();
@@ -876,7 +890,7 @@ impl DawApp {
                     // One line of facts, one separator style, so it wraps as a unit.
                     let mut facts = vec![
                         host.host_id.name().to_string(),
-                        format!("{} Hz", host.sample_rate),
+                        khz(host.sample_rate),
                         format!("{} ch", host.channels),
                     ];
                     if let Some(s) = self.latest_telemetry.filter(|s| s.block_frames > 0) {
@@ -1002,11 +1016,8 @@ impl DawApp {
                 self.audio.caps_cache = Some((id, output.device.clone(), caps));
             }
             let caps = &self.audio.caps_cache.as_ref().unwrap().2;
-            let rates = caps
-                .supported_rates
-                .iter()
-                .map(|r| (Some(*r), format!("{r} Hz")));
-            let rate = output.rate.map(|r| format!("{r} Hz"));
+            let rates = caps.supported_rates.iter().map(|r| (Some(*r), khz(*r)));
+            let rate = output.rate.map(khz);
             choose(
                 ui,
                 "Rate",
@@ -1031,7 +1042,8 @@ impl DawApp {
             );
             if self.audio.setup_complete {
                 // One line, so the explanation is never clipped below the panel.
-                ui.checkbox(
+                crate::theme::checkbox(
+                    ui,
                     &mut output.safe_mode,
                     "Safe mode (skip third-party plug-ins)",
                 )
@@ -1127,7 +1139,11 @@ impl DawApp {
                 level(ui, d.input_peak, "Input");
             });
             if let Some(input) = d.test.as_ref().or(self.recording.live_input.as_ref()) {
-                ui.weak(format!("{} · {} Hz", input.device_name, input.sample_rate));
+                ui.weak(format!(
+                    "{} · {}",
+                    input.device_name,
+                    khz(input.sample_rate)
+                ));
             } else if let Some(name) = &d.choices.input
                 && missing
             {
@@ -1286,7 +1302,7 @@ impl DawApp {
                             }
                         }
                         let mut invert = mapping.invert;
-                        if ui.checkbox(&mut invert, "Invert").changed() {
+                        if crate::theme::checkbox(ui, &mut invert, "Invert").changed() {
                             let before = self.project.clone();
                             if let Some(stored) = self.project.midi_mappings.get_mut(index) {
                                 stored.invert = invert;
@@ -1339,7 +1355,7 @@ fn ports(ui: &mut egui::Ui, title: &str, available: &[String], enabled: &mut Vec
             } else {
                 format!("{port} (offline)")
             };
-            if ui.checkbox(&mut on, label).changed() {
+            if crate::theme::checkbox(ui, &mut on, label).changed() {
                 if on {
                     enabled.push(port);
                 } else {

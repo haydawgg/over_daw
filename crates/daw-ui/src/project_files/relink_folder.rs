@@ -455,7 +455,8 @@ impl DawApp {
                         for row in &mut plan.rows {
                             match &row.candidate {
                                 Ok(c) => {
-                                    ui.checkbox(
+                                    crate::theme::checkbox(
+                                        ui,
                                         &mut row.selected,
                                         row.source.display().to_string(),
                                     );

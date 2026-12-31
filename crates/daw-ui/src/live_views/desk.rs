@@ -596,11 +596,21 @@ impl DawApp {
                         let inset = if shortcut { 20. + 18. * key_scale } else { 14. };
                         let text_width = pad_size.x - inset - 8.;
                         let title = if shortcut { s.name.clone() } else { title };
-                        let title_font = FontId::proportional(if large {
+                        // A long name gets smaller letters before it loses any.
+                        let mut title_size = if large {
                             (pad_size.y * 0.22).clamp(15., 32.)
                         } else {
                             13.
-                        });
+                        };
+                        let title_font = loop {
+                            let font = FontId::proportional(title_size);
+                            if title_size <= 13.
+                                || theme::fit_label(ui, &title, font.clone(), text_width) == title
+                            {
+                                break font;
+                            }
+                            title_size = (title_size - 1.).max(13.);
+                        };
                         let detail_font = FontId::proportional(if large {
                             (pad_size.y * 0.13).clamp(12., 18.)
                         } else {

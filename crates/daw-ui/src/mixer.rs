@@ -877,11 +877,11 @@ impl MixerView {
                                                                     move_request = Some((track.id, strip_index + 1));
                                                                     ui.close();
                                                                 }
-                                                                ui.separator();
                                                                 if let Some(action) = crate::track_render::track_render_menu(ui, track, track_count) {
                                                                     out.track_render_action = Some(action);
                                                                     ui.close();
                                                                 }
+                                                                ui.separator();
                                                                 if let Some(color) = crate::color_swatches(ui, track.color) {
                                                                     track.color = Some(color);
                                                                     out.discrete_edited = true;
@@ -1993,13 +1993,14 @@ for (text, name, tip, on) in [
                                                             None;
                                                         theme::Dropdown::new(
                                                             format!("mixer_output_{}", track.id),
-                                                            format!("Output: {current}"),
+                                                            current.clone(),
                                                         )
                                                         .small()
                                                         .width(118.0)
-                                                        .tooltip(
-                                                            "Route to Master, a group/return bus, or a direct hardware output pair (bypasses Master), and choose the VCA that scales this track",
-                                                        )
+                                                        .accessible_label(format!("Output: {current}"))
+                                                        .tooltip(format!(
+                                                            "Output: {current}. Route to Master, a group/return bus, or a direct hardware output pair (bypasses Master), and choose the VCA that scales this track",
+                                                        ))
                                                         .show(ui, |ui| {
                                                             let master_selected = current_hw
                                                                 .is_none()
@@ -2370,7 +2371,7 @@ for (text, name, tip, on) in [
             // Pinned Master Bus Strip (right). The MASTER micro-heading sits on the
             // same row as TRACKS so the sections line up.
             ui.vertical(|ui| {
-            ui.label(theme::micro_heading("Master"));
+            ui.horizontal(|ui| ui.label(theme::micro_heading("Master")));
             ui.add_space(2.0);
             let master_frame = egui::Frame::new()
                 .fill(palette::bg2())
@@ -3031,17 +3032,31 @@ fn compact_send_row(
                     egui::Stroke::new(2.0, theme::role::AUTO_VOLUME),
                 );
             }
-            let label = format!("{name} {:.0}%", *level * 100.0);
+            let font = egui::FontId::proportional(10.5);
+            let ink = if *level > 0.001 {
+                palette::text()
+            } else {
+                palette::text_faint()
+            };
+            // The amount is what a glance is for, so a long name gives way to it.
+            // A send that was never used says nothing instead of "0%".
+            let mut room = rect.width() - 10.0;
+            if *level > 0.001 || pre_fader.is_some() {
+                let amount = painter.text(
+                    egui::pos2(rect.right() - 5.0, rect.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    format!("{:.0}%", *level * 100.0),
+                    font.clone(),
+                    ink,
+                );
+                room -= amount.width() + 4.0;
+            }
             painter.text(
                 egui::pos2(rect.left() + 5.0, rect.center().y),
                 egui::Align2::LEFT_CENTER,
-                label,
-                egui::FontId::proportional(10.5),
-                if *level > 0.001 {
-                    palette::text()
-                } else {
-                    palette::text_faint()
-                },
+                theme::fit_label(ui, name, font.clone(), room),
+                font,
+                ink,
             );
             if let Some(pre) = pre_fader {
                 let lbl = if *pre { "Pre" } else { "Post" };
@@ -3105,7 +3120,7 @@ fn paint_fader(
         if ty - last_label_y >= 13.0 {
             last_label_y = ty;
             painter.text(
-                egui::pos2(x + 12.0, ty),
+                egui::pos2(x + 15.0, ty),
                 egui::Align2::LEFT_CENTER,
                 format!("{}", db as i32),
                 egui::FontId::monospace(10.5),
@@ -3246,7 +3261,7 @@ fn draw_vertical_stereo_meter(ui: &mut egui::Ui, meter: &mut StereoMeterState, s
 
 /// Highest fader / typed level. Kept under the engine's 1.5x (~+3.5 dB) volume clamp.
 const MAX_DB: f32 = 3.5;
-/// Lowest finite level; anything at or below it is silence ("-inf").
+/// Lowest finite level; anything at or below it is silence ("-∞").
 const MIN_DB: f32 = -60.0;
 /// Width reserved to the right of a meter for its dB scale.
 const METER_SCALE_W: f32 = 28.0;
@@ -3283,11 +3298,11 @@ pub(crate) fn gain_to_fader(gain: f32) -> f32 {
     1.0 - ((MAX_DB - db) / (MAX_DB - MIN_DB)).max(0.0).sqrt()
 }
 
-/// "-3.2 dB" / "-inf dB".
+/// "-3.2 dB" / "-∞ dB".
 pub(crate) fn format_db(gain: f32) -> String {
     let db = gain_to_db(gain);
     if db <= MIN_DB {
-        "-inf dB".to_owned()
+        "-∞ dB".to_owned()
     } else {
         format!("{db:+.1} dB")
     }
@@ -3295,7 +3310,7 @@ pub(crate) fn format_db(gain: f32) -> String {
 
 fn format_db_value(value: f64) -> String {
     if value <= f64::from(MIN_DB) {
-        "-inf dB".to_owned()
+        "-∞ dB".to_owned()
     } else {
         format!("{value:+.1} dB")
     }
@@ -3317,7 +3332,11 @@ pub(crate) fn parse_db(text: &str) -> Option<f64> {
         .trim_end_matches("dB")
         .trim_end_matches("db")
         .trim();
-    if text.eq_ignore_ascii_case("-inf") || text.eq_ignore_ascii_case("inf") {
+    // Shown as "-∞", typed as "-inf".
+    if ["-inf", "inf", "-∞", "∞"]
+        .iter()
+        .any(|silence| text.eq_ignore_ascii_case(silence))
+    {
         return Some(f64::from(MIN_DB));
     }
     text.parse::<f64>().ok()
@@ -3385,9 +3404,9 @@ pub(crate) fn format_pan(pan: f32) -> String {
 }
 
 fn format_peak_db(amp: f32) -> String {
-    // Silence reads as "-inf", matching the faders, instead of a made-up floor.
+    // Silence reads as "-∞", matching the faders, instead of a made-up floor.
     if amp <= 1e-5 {
-        " -inf".to_owned()
+        "   -∞".to_owned()
     } else {
         format!("{:>5.1}", 20.0 * amp.log10())
     }

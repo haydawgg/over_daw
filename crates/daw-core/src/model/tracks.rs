@@ -46,7 +46,7 @@ impl Project {
         self.tracks.push(Shared::new(Track {
             id,
             name,
-            volume: 0.8,
+            volume: 1.0,
             pan: 0.0,
             muted: false,
             solo: false,

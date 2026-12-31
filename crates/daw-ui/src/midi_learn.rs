@@ -1115,7 +1115,7 @@ mod tests {
 
         let undone = app.edits.undo_project(&app.project).unwrap();
         assert_eq!(undone.midi_mappings.len(), 1, "volume edit undone first");
-        assert!((undone.track(track).unwrap().volume - 0.8).abs() < 1e-4);
+        assert!((undone.track(track).unwrap().volume - 1.0).abs() < 1e-4);
         let undone = app.edits.undo_project(&undone).unwrap();
         assert!(undone.midi_mappings.is_empty(), "mapping removed too");
     }

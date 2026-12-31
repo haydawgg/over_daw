@@ -555,8 +555,8 @@ impl Editor {
             } else {
                 "Isolated stem"
             });
-            ui.checkbox(&mut self.looping, "Loop");
-            ui.checkbox(&mut self.spectrum, "Spectrum");
+            crate::theme::checkbox(ui, &mut self.looping, "Loop");
+            crate::theme::checkbox(ui, &mut self.spectrum, "Spectrum");
             ui.monospace(format!("{:.2} – {:.2} s", self.region.0, self.region.1));
             if ui.button("Play source").clicked() {
                 action = Action::Play(false);
@@ -998,7 +998,7 @@ impl Editor {
             };
             let mut n = self.notes[i];
             let mut protect = self.locks.contains(&n);
-            if ui.checkbox(&mut protect, "Lock").changed() {
+            if crate::theme::checkbox(ui, &mut protect, "Lock").changed() {
                 self.checkpoint();
                 if protect {
                     self.locks.push(n);

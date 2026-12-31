@@ -123,7 +123,7 @@ commands! {
     AudioSettings, General, "Audio Settings";
     Shortcuts, General, "Keyboard Shortcuts", plain(Key::F1);
     Guide, General, "Quick Guide";
-    SampleBrowser, General, "Toggle Sample Browser", cmd(Key::B);
+    SampleBrowser, General, "Toggle Browser", cmd(Key::B);
     CollectMedia, General, "Collect All Media…";
     #[cfg(feature = "youtube")]
     AudioToMidi, General, "Import Audio / YouTube to MIDI…";
@@ -297,7 +297,7 @@ impl CommandId {
             Delete => "Delete",
             Rename => "Rename Clip",
             Split => "Split at Playhead",
-            SampleBrowser => "Sample Browser",
+            SampleBrowser => "Browser",
             Metronome => "Metronome",
             ToggleLoop => "Loop",
             TogglePunch => "Auto Punch",

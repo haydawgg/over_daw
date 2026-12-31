@@ -3,6 +3,9 @@ use crate::app_state::Panes;
 
 mod live_take;
 
+/// What the "Devices below" button takes at the right end of the editor's tab row.
+const DEVICES_BELOW_ROOM: f32 = 106.0;
+
 impl DawApp {
     fn play_from_take(&mut self, tick: u64, ctx: &egui::Context, ui_time: f64) {
         self.transport.issue_seek_tick(
@@ -254,7 +257,16 @@ impl DawApp {
                     self.studio.show_takes();
                 }
                 if ui
-                    .add(crate::theme::Button::new("Play song from here").small())
+                    // A small window needs the words' room for the chips beside it.
+                    .add(
+                        if ui.max_rect().width() < 800. {
+                            theme::Button::icon(theme::Icon::Play)
+                        } else {
+                            theme::Button::new("Play Song from Here")
+                        }
+                        .small()
+                        .accessible_label("Play Song from Here"),
+                    )
                     .on_hover_text("Play the whole song from this clip's start")
                     .clicked()
                 {
@@ -263,11 +275,32 @@ impl DawApp {
             }
             if self.bottom_tab == BottomTab::PianoRoll && !self.desk.open {
                 ui.add_space(6.0);
-                self.draw_target_chips(ui);
+                self.draw_target_chips(ui, DEVICES_BELOW_ROOM);
+            }
+            if self.bottom_tab == BottomTab::Devices {
+                let name = if self.selected_track_id == Some(daw_core::MASTER_BUS_ID) {
+                    Some("Master".to_owned())
+                } else {
+                    self.active_track_id()
+                        .and_then(|id| self.project.track(id))
+                        .map(|t| t.name.clone())
+                };
+                if let Some(name) = name {
+                    // Whose devices these are, on the tabs' own row.
+                    let font = theme::typography::label();
+                    let room = ui.available_size_before_wrap().x - DEVICES_BELOW_ROOM;
+                    let shown = theme::fit_label(ui, &name, font.clone(), room.max(40.));
+                    ui.label(
+                        egui::RichText::new(shown)
+                            .font(font)
+                            .color(theme::palette::text_muted()),
+                    )
+                    .on_hover_text(name);
+                }
             }
             // A right-to-left child cannot wrap itself out of the preceding
             // target chips when the dock takes most of the available width.
-            if ui.available_size_before_wrap().x < 116. {
+            if ui.available_size_before_wrap().x < DEVICES_BELOW_ROOM {
                 ui.end_row();
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -292,22 +325,6 @@ impl DawApp {
                     self.run_command(CommandId::DevicesUnderEditor, &ctx, ui_time);
                 }
             });
-            if self.bottom_tab == BottomTab::Devices {
-                let name = if self.selected_track_id == Some(daw_core::MASTER_BUS_ID) {
-                    Some("Master".to_owned())
-                } else {
-                    self.active_track_id()
-                        .and_then(|id| self.project.track(id))
-                        .map(|t| t.name.clone())
-                };
-                if let Some(name) = name {
-                    ui.label(
-                        egui::RichText::new(name)
-                            .font(theme::typography::label())
-                            .color(theme::palette::text_muted()),
-                    );
-                }
-            }
         });
         ui.add_space(2.0);
     }

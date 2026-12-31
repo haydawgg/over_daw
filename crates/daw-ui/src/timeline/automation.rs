@@ -633,8 +633,7 @@ impl TimelineView {
                         ui.separator();
                     }
                     let mut read = lane.enabled;
-                    if ui
-                        .checkbox(&mut read, "Read (the lane drives the parameter)")
+                    if crate::theme::checkbox(ui, &mut read, "Read (the lane drives the parameter)")
                         .changed()
                     {
                         lane.enabled = read;

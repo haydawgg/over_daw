@@ -126,7 +126,7 @@ pub(super) fn picker(
                     ui.horizontal_wrapped(|ui| {
                         ui.strong(&t.name).on_hover_text(format!("Track {}",t.id));
                         if can_split {
-                            ui.checkbox(&mut choice.split,"Split MIDI");
+                            crate::theme::checkbox(ui, &mut choice.split,"Split MIDI");
                         }
                         if choice.split {
                             ui.selectable_value(&mut choice.manual,false,"Auto").on_hover_text("Use remembered roles first. Infer unlabeled notes from phrasing and pitch movement. Hover over a source to see the breakdown.");

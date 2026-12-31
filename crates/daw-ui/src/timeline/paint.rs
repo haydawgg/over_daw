@@ -385,22 +385,28 @@ pub(super) fn paint_clip_title(
 ) {
     let painter = painter.with_clip_rect(header.intersect(painter.clip_rect()));
     let at = header.min + egui::vec2(6.0, 1.0);
-    let galley = painter.layout_no_wrap(
+    let room = header.width() - 12.0;
+    // On top of a preview the name leaves a third of it in view.
+    let room = if backing.is_some() {
+        room.min((header.width() * 0.65).max(48.0))
+    } else {
+        room
+    };
+    if room < 10.0 {
+        return;
+    }
+    let mut job = egui::text::LayoutJob::simple_singleline(
         title,
         egui::FontId::proportional(12.0),
         theme::palette::HIGHLIGHT,
     );
+    job.wrap = egui::text::TextWrapping::truncate_at_width(room);
+    let galley = painter.layout_job(job);
     if let Some(fill) = backing {
-        // A name nearly as long as the clip lets the preview show through.
-        let opacity = if galley.size().x < header.width() * 0.6 {
-            225
-        } else {
-            130
-        };
         painter.rect_filled(
             egui::Rect::from_min_size(at, galley.size()).expand2(egui::vec2(3.0, 0.0)),
             2.0,
-            theme::alpha(fill, opacity),
+            theme::alpha(fill, 200),
         );
     }
     painter.galley(at, galley, theme::palette::HIGHLIGHT);

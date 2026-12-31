@@ -72,7 +72,7 @@ impl DawApp {
         if ui
             .add_enabled(
                 self.command_enabled(id, ui.ctx()),
-                egui::Checkbox::new(
+                crate::theme::Check::new(
                     &mut checked,
                     (
                         id.menu_label(),
@@ -498,10 +498,15 @@ impl DawApp {
                             self.doc.title_draft = Some(self.project.name.clone());
                         }
                     }
-                    if self.edits.is_dirty() {
+                    // The dot keeps its room when the song is saved, so the first
+                    // edit does not push the view switch aside.
+                    let dot_size = egui::vec2(10.0, 20.0);
+                    if !self.edits.is_dirty() {
+                        ui.allocate_space(dot_size);
+                    } else {
                         let save_tip = Id::Save.hint(&ctx, "Unsaved changes — click to save");
                         let (dot_rect, dot) =
-                            ui.allocate_exact_size(egui::vec2(10.0, 20.0), egui::Sense::click());
+                            ui.allocate_exact_size(dot_size, egui::Sense::click());
                         dot.widget_info(|| {
                             egui::WidgetInfo::labeled(egui::Role::Button, true, "Unsaved changes")
                         });
@@ -527,6 +532,11 @@ impl DawApp {
                     // yields its label first, then the panel icons give way.
                     let wide_nav = width >= 1152.;
                     self.layout.wide_nav = wide_nav;
+                    // MIDI Learn needs room the row has to spare only in a wide window.
+                    // Elsewhere the panel icons and search step aside while it is on.
+                    let learning = quick_learn && self.midi_learn.mode;
+                    let tight_learn = learning && row.width() < 1400.;
+                    let learn_label = if tight_learn { "Learn" } else { "MIDI Learn" };
                     let view_labels: &[&str] = if wide_nav {
                         &["Arrange", "Patterns", "Mixer", "Perform"]
                     } else {
@@ -534,7 +544,7 @@ impl DawApp {
                     };
                     let view_size = if micro { theme::Size::Small } else { theme::Size::Medium };
                     let view_w = theme::segmented_width(ui, view_labels, view_size);
-                    let show_panel_icons = row.width() > 1180.;
+                    let show_panel_icons = row.width() > 1180. && !tight_learn;
                     // Right group: status/actions, panel toggles, then search. Widths
                     // follow the window only, so the view switch never shifts when the
                     // project name changes length.
@@ -546,6 +556,11 @@ impl DawApp {
                     // carries a word, not just an icon, whenever the row has room.
                     let label_browser = row.width() >= 1400.0;
                     let actions_w = actions_w + if full_ai { 120. } else if quick_ai { 54. } else { 0. };
+                    let actions_w = actions_w + if learning {
+                        theme::Button::new(learn_label).width(ui) + ui.spacing().item_spacing.x
+                    } else {
+                        0.
+                    };
                     let icons_w = match (show_panel_icons, label_browser) {
                         (false, _) => 0.,
                         (true, false) => 116.,
@@ -557,7 +572,7 @@ impl DawApp {
                         220.0
                     } else if search_room >= 150.0 {
                         search_room.floor()
-                    } else if row.width() >= 1120.0 {
+                    } else if row.width() >= 1120.0 && !tight_learn {
                         24.0
                     } else {
                         0.0
@@ -636,9 +651,9 @@ impl DawApp {
                         }
                         // Only while it is on: it takes over every click, so the way
                         // out has to be in sight. Transport > MIDI Learn starts it.
-                        if quick_learn && self.midi_learn.mode && ui
+                        if learning && ui
                             .add(
-                                Button::new(if narrow { "Learn" } else { "MIDI Learn" })
+                                Button::new(learn_label)
                                     .toggled(self.midi_learn.mode, role::AUTO_PARAM, OnStyle::Tint)
                                     .tooltip(Id::MidiLearn.hint(&ctx, "MIDI Learn: click a highlighted control, then move a hardware knob or key")),
                             )
@@ -693,8 +708,8 @@ impl DawApp {
                                     }
                                         .kind(Kind::Ghost)
                                         .toggled(self.samples.open, role::accent(), OnStyle::Tint)
-                                        .accessible_label("Sample Browser")
-                                        .tooltip(Id::SampleBrowser.hint(&ctx, "Show or hide the sample browser")),
+                                        .accessible_label("Browser")
+                                        .tooltip(Id::SampleBrowser.hint(&ctx, "Show or hide the Browser: samples, instruments, effects and templates")),
                                 )
                                 .clicked()
                             {
@@ -1457,7 +1472,7 @@ mod tests {
         assert!(
             header
                 .labels()
-                .contains(&"Recording options: TAKE TO · Keys")
+                .contains(&"Recording options: RECORDING TO · Keys")
         );
         assert_eq!(record, header.bounds("Stop recording"));
         assert_eq!(options, header.bounds("Recording options:"));

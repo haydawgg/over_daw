@@ -89,6 +89,18 @@ struct ShownKey {
     favorites: Option<Vec<PathBuf>>,
 }
 
+/// One line of any Browser list: the name on the left, lit while it is picked or open,
+/// and a place to grab it. Every tab uses it, so their lists look and work alike.
+fn library_row(ui: &egui::Ui, name: String, lit: bool) -> egui::Button<'static> {
+    egui::Button::selectable(lit, (name, egui::Atom::grow()))
+        .truncate()
+        .sense(egui::Sense::click_and_drag())
+        .min_size(egui::vec2(
+            ui.available_width(),
+            ui.spacing().interact_size.y,
+        ))
+}
+
 impl Default for SampleBrowser {
     fn default() -> Self {
         Self {
@@ -530,7 +542,7 @@ pub(crate) fn effect_picker(
         .max_height(330.0)
         .show(ui, |ui| {
             if matches.is_empty() {
-                ui.weak("No matching effects. Try another search or Scan in the Library.");
+                ui.weak("No matching effects. Try another search or Scan in the Browser.");
             }
             for (heading, items) in &groups {
                 if items.is_empty() {
@@ -670,15 +682,15 @@ impl DawApp {
                     action = Some(PluginRowAction::ToggleFavorite(plugin.id.clone()));
                 }
                 let resp = ui
-                    .add(
-                        egui::Button::new(if is_builtin {
+                    .add(library_row(
+                        ui,
+                        if is_builtin {
                             plugin.name.clone()
                         } else {
                             format!("{}  [{}]", plugin.name, plugin.format_name())
-                        })
-                        .sense(egui::Sense::click_and_drag())
-                        .min_size(egui::vec2((ui.available_width() - 8.0).max(80.0), 22.0)),
-                    )
+                        },
+                        false,
+                    ))
                     .on_hover_text(plugin.description.as_deref().unwrap_or(
                         "Click to insert on the selected channel, or drag onto a track or Devices",
                     ));
@@ -712,15 +724,7 @@ impl DawApp {
                 action = Some(PluginRowAction::ToggleFavorite(plugin.id.clone()));
             }
             let title = ui
-                .add(
-                    egui::Button::selectable(
-                        open,
-                        (theme::heading(&plugin.name), egui::Atom::grow()),
-                    )
-                        .truncate()
-                        .sense(egui::Sense::click_and_drag())
-                        .min_size(egui::vec2(ui.available_width(), 24.0)),
-                )
+                .add(library_row(ui, plugin.name.clone(), open))
                 .on_hover_text(
                     "Click for its sounds, Replace and + Track\nDrag onto a track, a mixer strip, + Add Track or Devices",
                 );
@@ -1055,7 +1059,7 @@ impl DawApp {
             .max_size(440.0)
             .show_collapsible(ui, &mut open, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(theme::heading("Library"));
+                    ui.label(theme::heading("Browser"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if matches!(self.samples.tab, BrowserTab::Instruments | BrowserTab::Effects) {
                             let scanning = self.clap.scan_rx.is_some();
@@ -1129,9 +1133,11 @@ impl DawApp {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui
                                 .add(
-                                    theme::Button::icon(theme::Icon::Close)
+                                    // A word, not an ×: that would read as closing the panel.
+                                    theme::Button::new("Remove")
                                         .small()
-                                        .tooltip("Remove this folder from the browser"),
+                                        .kind(theme::Kind::Ghost)
+                                        .tooltip("Take this folder off the list. Its files stay where they are"),
                                 )
                                 .clicked()
                             {
@@ -1315,11 +1321,7 @@ BrowserTab::Templates => {
             }
             for entry in &entries {
                 let resp = ui
-                    .add(
-                        egui::Button::new(&entry.name)
-                            .sense(egui::Sense::click_and_drag())
-                            .min_size(egui::vec2(ui.available_width(), 22.0)),
-                    )
+                    .add(library_row(ui, entry.name.clone(), false))
                     .on_hover_text("Click to add below the selected track, or drag onto a track or + Add Track");
                 if resp.clicked() {
                     load_path = Some(entry.path.clone());
@@ -1468,11 +1470,7 @@ BrowserTab::Templates => {
                                 }
                                 ui.scope(|ui| {
                                     ui.set_max_width(room);
-                                    ui.add(
-                                        egui::Button::selectable(is_selected, label)
-                                            .truncate()
-                                            .sense(egui::Sense::click_and_drag()),
-                                    )
+                                    ui.add(library_row(ui, label, is_selected))
                                 })
                                 .inner
                                 .on_hover_text(hover)

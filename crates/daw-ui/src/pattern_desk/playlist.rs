@@ -96,7 +96,7 @@ impl DawApp {
                         .map_or(0, |(t, _)| meter.bar_index(t) / columns * columns);
                 }
                 if ui
-                    .add(crate::theme::Button::new("To target").small())
+                    .add(crate::theme::Button::new("To Target").small())
                     .clicked()
                 {
                     self.desk.first_bar = dest / columns * columns;

@@ -1251,6 +1251,6 @@ mod tests {
         assert!(!edits.dragging());
         assert_eq!(edits.undo_len(), 1);
         let undone = edits.undo_project(&project).unwrap();
-        assert_eq!(undone.tracks[0].volume, 0.8);
+        assert_eq!(undone.tracks[0].volume, 1.0);
     }
 }

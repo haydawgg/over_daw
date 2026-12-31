@@ -26,7 +26,7 @@ impl PianoRollView {
         let mut remove = None;
         let mut add = false;
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut self.show_raw_values, "Raw ticks/MIDI");
+            crate::theme::checkbox(ui, &mut self.show_raw_values, "Raw ticks/MIDI");
             if !clip.notes.is_empty() {
                 let label_of = |index: usize| {
                     let note = &clip.notes[index];
@@ -289,7 +289,8 @@ impl PianoRollView {
             project.clip(track_id, clip_id).map_or((0, 0, false), |c| {
                 (c.start_tick, editable_clip_ticks(c), !c.notes.is_empty())
             });
-        ui.set_min_width(240.0);
+        // Room for the longest row beside the scroll bar of a small window.
+        ui.set_min_width(256.0);
         let has_selection = !self.selected_notes.is_empty();
         ui.horizontal(|ui|{
             if ui.add_enabled(has_notes,egui::Button::new("Capture groove")).on_hover_text(Id::Quantize.hint(ui.ctx(), "Use the selection or clip as a 1/16 timing template across tracks. Quantize on the 1/16 grid")).clicked(){

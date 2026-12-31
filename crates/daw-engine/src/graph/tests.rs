@@ -649,6 +649,7 @@ fn transport_resets_the_control_grid_after_an_odd_idle_buffer() {
 fn multitrack_pan_mute_and_solo_isolate_channels_click_free() {
     let mut project = Project::demo_4bar();
     project.tracks[0].pan = -1.0; // Track 1 hard left
+    project.tracks[0].volume = 0.8;
     let t2 = project.add_track("Right Track").unwrap();
     let c2 = project.add_clip(t2, "Right Clip", 0, 3_840).unwrap();
     project.add_note(t2, c2, 72, 110, 0, 1_920).unwrap();

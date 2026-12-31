@@ -265,16 +265,18 @@ impl PianoRollView {
             }
         }
         grid_resp.context_menu(|ui| {
-            self.draw_notes_menu(
-                ui,
-                project,
-                track_id,
-                clip_id,
-                editor_focus,
-                playhead_tick,
-                snap_step,
-                out,
-            );
+            theme::scroll_menu(ui, |ui| {
+                self.draw_notes_menu(
+                    ui,
+                    project,
+                    track_id,
+                    clip_id,
+                    editor_focus,
+                    playhead_tick,
+                    snap_step,
+                    out,
+                );
+            });
         });
 
         // Erase tool: every note the pointer touches while the button is held is deleted.

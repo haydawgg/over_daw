@@ -512,7 +512,7 @@ impl Track {
         Self {
             id,
             name: name.into(),
-            volume: 0.8,
+            volume: 1.0,
             pan: 0.0,
             muted: false,
             solo: false,

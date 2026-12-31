@@ -2,6 +2,21 @@
 
 use super::*;
 
+/// Why sound didn't start, for someone who only wants it back. The driver's own words
+/// stay in the tooltip.
+fn start_failure(err: &daw_engine::AudioHostError) -> String {
+    use daw_engine::AudioHostError as E;
+    match err {
+        E::DeviceNotFound(name) => {
+            format!("“{name}” isn't connected. Choose another output or plug it in.")
+        }
+        _ if list_output_devices(None).is_ok_and(|devices| !devices.is_empty()) => {
+            "The sound device didn't open. Another app may be using it.".to_owned()
+        }
+        _ => "No sound device found. Connect one, then Reconnect.".to_owned(),
+    }
+}
+
 impl DawApp {
     /// Stereo hardware output pairs currently available to the mixer. The
     /// first pair (main 1/2) is always offered so headless/offline sessions
@@ -63,6 +78,7 @@ impl DawApp {
         self.clap.failed_mounts.clear();
         self.clap.error = None;
         self.audio.error = None;
+        self.audio.error_detail = None;
         self.latest_telemetry = None;
         self.status_bar.reset_engine_load();
         let requested_options = daw_engine::AudioOutputOptions {
@@ -104,16 +120,18 @@ impl DawApp {
                                 ))
                             }
                             Err(fallback_err) => {
-                                let reason = format!(
-                                    "Audio failed to start. {err}. Could not restore {prev_name}. {fallback_err}"
-                                );
+                                self.audio.error_detail = Some(format!(
+                                    "{err}. Could not restore {prev_name}. {fallback_err}"
+                                ));
+                                let reason = start_failure(&err);
                                 self.audio.error = Some(reason.clone());
                                 Err(reason)
                             }
                         }
                     }
                     None => {
-                        let reason = format!("Audio failed to start. {err}");
+                        self.audio.error_detail = Some(err.to_string());
+                        let reason = start_failure(&err);
                         self.audio.error = Some(reason.clone());
                         Err(reason)
                     }

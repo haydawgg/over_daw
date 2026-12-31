@@ -122,6 +122,22 @@ fn text_colors_meet_wcag_aa_on_the_surfaces_they_sit_on() {
 }
 
 #[test]
+fn an_empty_checkbox_can_be_seen_on_every_surface() {
+    // WCAG asks 3:1 for the edge that tells a control apart.
+    in_every_appearance(|name| {
+        for bg in [
+            palette::bg0(),
+            palette::bg1(),
+            palette::bg2(),
+            palette::card(),
+        ] {
+            let ratio = contrast(checkbox_outline(), bg);
+            assert!(ratio >= 3.0, "{name}: {ratio:.2} on {bg:?}");
+        }
+    });
+}
+
+#[test]
 fn every_theme_steps_its_surfaces_from_dark_to_light() {
     use palette::*;
     in_every_appearance(|name| {

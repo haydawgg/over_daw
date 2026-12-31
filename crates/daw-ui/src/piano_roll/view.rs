@@ -281,7 +281,7 @@ impl PianoRollView {
                             ui.close();
                         }
                         ui.add_enabled_ui(self.scale.is_some(), |ui| {
-                            ui.checkbox(&mut self.scale_lock, "Lock notes to the scale")
+                            crate::theme::checkbox(ui, &mut self.scale_lock, "Lock notes to the scale")
                                 .on_hover_text(
                                     "Snap new, moved, and nudged notes into the highlighted scale",
                                 );
@@ -456,14 +456,14 @@ impl PianoRollView {
                             }
                         }
                         ui.separator();
-                        ui.checkbox(&mut self.link_seeks, "Follow the playhead when seeking")
+                        crate::theme::checkbox(ui, &mut self.link_seeks, "Follow the playhead when seeking")
                             .on_hover_text(
                                 "Reveal the playhead in this clip when seeking in the arrangement or Cue Desk",
                             );
-                        ui.checkbox(&mut self.show_ghosts, "Ghost notes").on_hover_text(
+                        crate::theme::checkbox(ui, &mut self.show_ghosts, "Ghost notes").on_hover_text(
                             "Show notes from other clips that play at the same time as faint outlines",
                         );
-                        ui.checkbox(&mut self.show_note_editor, "Note editor").on_hover_text(
+                        crate::theme::checkbox(ui, &mut self.show_note_editor, "Note editor").on_hover_text(
                             "Edit the selected note's pitch, position, length, and velocity as numbers",
                         );
                     });
@@ -787,7 +787,7 @@ impl PianoRollView {
                     .tooltip("Bottom lane: velocity stems or an editable MIDI controller lane")
                     .show(ui, |ui| {
                         ui.set_min_width(190.0);
-                        ui.checkbox(&mut self.follow_note_channel,"Follow selected note channel").on_hover_text("Draw and edit only this note’s MIDI channel. MPE tracks always follow the selected note.");
+                        crate::theme::checkbox(ui, &mut self.follow_note_channel,"Follow selected note channel").on_hover_text("Draw and edit only this note’s MIDI channel. MPE tracks always follow the selected note.");
                         for lane in ControllerLane::ALL {
                             if ui
                                 .selectable_label(self.controller_lane == lane, lane.label())

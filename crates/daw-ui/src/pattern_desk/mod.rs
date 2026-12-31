@@ -10,7 +10,7 @@ mod tests;
 
 use super::*;
 use egui::{RichText, Ui};
-use theme::pattern_desk::{BRASS, CORAL, edge, ink, mint, paper, slate, soft, stripe};
+use theme::pattern_desk::{BRASS, CORAL, edge, ink, mint, paper, slate, soft};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Board {
     Rack,
@@ -72,7 +72,7 @@ fn caption(ui: &mut Ui, text: impl Into<String>) {
     ui.label(RichText::new(text).size(12.0).color(soft()));
 }
 fn heading(ui: &mut Ui, text: &str) {
-    ui.label(RichText::new(text).size(20.0).strong().color(paper()));
+    ui.label(theme::heading(text));
 }
 fn chip(ui: &mut Ui, label: &str, selected: bool, hint: &str) -> egui::Response {
     ui.add(
@@ -309,7 +309,11 @@ impl DawApp {
                         (DeskView::Playlist, "Playlist"),
                         (DeskView::Clip, "Clip Editor"),
                     ];
-                    if ui.ctx().content_rect().width() < 1400. {
+                    // The header's own switch and Browser button cover these from the
+                    // widths where it shows all four views.
+                    let header_has_views = self.layout.wide_nav;
+                    let header_has_browser = ui.ctx().content_rect().width() >= 1200.;
+                    if !header_has_views {
                         views.push((DeskView::Mixer, "Mixer"));
                     }
                     let mut view = match (self.on_desk_board(), self.bottom_tab) {
@@ -338,11 +342,11 @@ impl DawApp {
                             DeskView::Mixer => self.desk_native(BottomTab::Mixer),
                         }
                     }
-                    if ui.ctx().content_rect().width() < 1400. && chip(
+                    if !header_has_browser && chip(
                         ui,
-                        "Sounds",
+                        "Browser",
                         self.samples.open,
-                        "Show or hide the instrument and sample browser",
+                        "Show or hide the Browser: samples, instruments, effects and templates",
                     )
                     .clicked()
                     {
@@ -369,7 +373,7 @@ impl DawApp {
                     {
                         self.desk.show_channels = !self.desk.show_channels;
                     }
-                    if ui.ctx().content_rect().width() < 1400. && chip(
+                    if !header_has_views && chip(
                         ui,
                         "Classic View",
                         false,
@@ -379,7 +383,7 @@ impl DawApp {
                     {
                         self.set_desk_open(false);
                     }
-                    self.draw_target_chips(ui);
+                    self.draw_target_chips(ui, 0.);
                 });
             });
         ui.add_space(5.);

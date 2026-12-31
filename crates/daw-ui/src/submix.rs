@@ -208,7 +208,7 @@ impl DawApp {
                                                 |ui| {
                                                     ui.set_width(channel_width);
                                                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                                                    if ui.add(egui::Checkbox::new(&mut chosen, &track.name))
+                                                    if ui.add(crate::theme::Check::new(&mut chosen, &track.name))
                                                         .on_hover_text(&track.name).changed()
                                                     {
                                                         if chosen {
@@ -263,15 +263,13 @@ impl DawApp {
                         theme::palette::text_muted()
                     }),
                 );
-                ui.horizontal(|ui| {
+                theme::footer(ui, |ui| {
+                    if ui.add_enabled(reason.is_none(), theme::Button::primary("Create Submix")).clicked() {
+                        create = Some((name.to_owned(), sources));
+                    }
                     if ui.add(theme::Button::new("Cancel")).clicked() {
                         ui.close();
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add_enabled(reason.is_none(), theme::Button::primary("Create Submix")).clicked() {
-                            create = Some((name.to_owned(), sources));
-                        }
-                    });
                 });
             });
         let cancel = self.focus.modal_should_close(&modal, Modal::Submix);

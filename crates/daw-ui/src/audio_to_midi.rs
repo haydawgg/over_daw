@@ -91,6 +91,9 @@ pub(crate) struct AudioToMidiPanel {
     sf_download_cancel: Option<Arc<AtomicBool>>,
 }
 
+/// Room for this window's longest setting name, so its sliders line up.
+const LONG_CAPTION: f32 = 100.0;
+
 impl Default for AudioToMidiPanel {
     fn default() -> Self {
         Self {
@@ -235,12 +238,12 @@ impl AudioToMidiPanel {
         if mode == TranscriptionMode::SixStemHybrid {
             ui.label(egui::RichText::new("Stems to extract (6-stem)").strong());
             ui.horizontal_wrapped(|ui| {
-                ui.checkbox(&mut self.stem_drums, "Drums");
-                ui.checkbox(&mut self.stem_bass, "Bass");
-                ui.checkbox(&mut self.stem_guitar, "Guitar");
-                ui.checkbox(&mut self.stem_piano, "Piano");
-                ui.checkbox(&mut self.stem_other, "Other / Synth");
-                ui.checkbox(&mut self.stem_vocals, "Vocals");
+                crate::theme::checkbox(ui, &mut self.stem_drums, "Drums");
+                crate::theme::checkbox(ui, &mut self.stem_bass, "Bass");
+                crate::theme::checkbox(ui, &mut self.stem_guitar, "Guitar");
+                crate::theme::checkbox(ui, &mut self.stem_piano, "Piano");
+                crate::theme::checkbox(ui, &mut self.stem_other, "Other / Synth");
+                crate::theme::checkbox(ui, &mut self.stem_vocals, "Vocals");
             });
         }
         if mode == TranscriptionMode::MuScriptorMultiInstrument {
@@ -276,17 +279,28 @@ impl AudioToMidiPanel {
 
         ui.add(
             crate::theme::ValueSlider::new(&mut self.onset_threshold, 0.05..=0.95)
-                .text("Onset threshold"),
+                .text("Onset threshold")
+                .label_width(LONG_CAPTION),
         );
         if mode != TranscriptionMode::Drums {
             ui.add(
                 crate::theme::ValueSlider::new(&mut self.frame_threshold, 0.05..=0.9)
-                    .text("Frame threshold"),
+                    .text("Frame threshold")
+                    .label_width(LONG_CAPTION),
             );
-            let min_ms = self.min_note_secs * 1000.0;
+            let original = f64::from(self.min_note_secs);
             ui.add(
                 crate::theme::ValueSlider::new(&mut self.min_note_secs, 0.02..=0.5)
-                    .text(format!("Min note length ({min_ms:.0} ms)")),
+                    .text("Min note length")
+                    .label_width(LONG_CAPTION)
+                    .custom_formatter(|v, _| {
+                        crate::theme::format_unit(v, crate::theme::Unit::Seconds)
+                    })
+                    .custom_parser(crate::theme::keep_unedited(
+                        original,
+                        crate::theme::format_unit(original, crate::theme::Unit::Seconds),
+                        |text| crate::theme::parse_unit(text, crate::theme::Unit::Seconds),
+                    )),
             );
         }
         ui.small("Raise thresholds to reduce extra notes. Lower them to recover quieter notes.");
@@ -294,7 +308,8 @@ impl AudioToMidiPanel {
 
     fn draw_beatbox_options(&mut self, ui: &mut egui::Ui) {
         if let Some(voice) = self.voice {
-            ui.checkbox(
+            crate::theme::checkbox(
+                ui,
                 &mut self.teach,
                 "This recording starts by teaching my sounds",
             )
@@ -326,7 +341,8 @@ impl AudioToMidiPanel {
         ui.add_space(4.0);
         ui.add(
             crate::theme::ValueSlider::new(&mut self.onset_threshold, 0.05..=0.95)
-                .text("Onset threshold"),
+                .text("Onset threshold")
+                .label_width(LONG_CAPTION),
         );
         ui.small("Raise it if breaths become hits. Lower it if soft hits go missing.");
     }
@@ -1279,7 +1295,7 @@ impl DawApp {
                                 .inner_margin(egui::Margin::symmetric(8, 6))
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                        ui.checkbox(&mut review.enabled[idx], "");
+                                        crate::theme::checkbox(ui, &mut review.enabled[idx], "");
                                         let midi= !matches!(review.choices[idx],InstrumentChoice::AudioStem|InstrumentChoice::SampledDrumKit);
                                         if ui.add_enabled(midi && review.result.source_audio.is_some(),egui::Button::new("Edit notes").small())
                                             .on_disabled_hover_text("Choose a MIDI instrument first. Sampled kits use a separate pad mapping.")
@@ -1416,25 +1432,29 @@ impl DawApp {
 
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.checkbox(
+                    crate::theme::checkbox(
+ ui,
                         &mut self.audio_to_midi.replace_existing,
                         "Replace current tracks",
                     )
                     .on_hover_text(
                         "Clears existing tracks (like the starter demo) and sets project BPM & loop to the song",
                     );
-                    ui.checkbox(&mut self.audio_to_midi.adopt_bpm, "Adopt BPM");
-                    ui.checkbox(&mut self.audio_to_midi.align_to_beat, "Align beat 1");
-                    ui.checkbox(
+                    crate::theme::checkbox(ui, &mut self.audio_to_midi.adopt_bpm, "Adopt BPM");
+                    crate::theme::checkbox(ui, &mut self.audio_to_midi.align_to_beat, "Align beat 1");
+                    crate::theme::checkbox(
+ ui,
                         &mut self.audio_to_midi.match_mix_levels,
                         "Match stem volume & pan",
                     );
-                    ui.checkbox(
+                    crate::theme::checkbox(
+ ui,
                         &mut self.audio_to_midi.include_muted_audio_stems,
                         "Add muted original audio stems (A/B compare)",
                     );
                     if !review.result.tempo_points.is_empty() {
-                        ui.checkbox(
+                        crate::theme::checkbox(
+ ui,
                             &mut self.audio_to_midi.follow_tempo_drift,
                             "Follow tempo drift (tempo map)",
                         );
@@ -1577,13 +1597,15 @@ impl DawApp {
                         ui.add_space(6.0);
                         self.audio_to_midi.draw_source_options(ui);
                         ui.horizontal_wrapped(|ui| {
-                            ui.checkbox(
+                            crate::theme::checkbox(
+ ui,
                                 &mut self.audio_to_midi.replace_existing,
                                 "Replace current tracks",
                             );
-                            ui.checkbox(&mut self.audio_to_midi.adopt_bpm, "Adopt BPM");
-                            ui.checkbox(&mut self.audio_to_midi.align_to_beat, "Align beat 1");
-                            ui.checkbox(
+                            crate::theme::checkbox(ui, &mut self.audio_to_midi.adopt_bpm, "Adopt BPM");
+                            crate::theme::checkbox(ui, &mut self.audio_to_midi.align_to_beat, "Align beat 1");
+                            crate::theme::checkbox(
+ ui,
                                 &mut self.audio_to_midi.prune_out_of_key_bleed,
                                 "Clean out-of-key bleed",
                             )
@@ -1592,7 +1614,7 @@ impl DawApp {
                             );
                             ui.add_enabled(
                                 self.audio_to_midi.mode == TranscriptionMode::SixStemHybrid,
-                                egui::Checkbox::new(
+                                crate::theme::Check::new(
                                     &mut self.audio_to_midi.keep_stem_audio,
                                     "Offer stem audio & sampled drum kit",
                                 ),

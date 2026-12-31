@@ -12,6 +12,7 @@ mod live_views;
 mod pattern_desk;
 mod plugin_learn;
 mod plugin_picker;
+mod polish;
 mod sample_library;
 mod section_move;
 mod short_window;
@@ -375,7 +376,7 @@ fn offline_setup_keeps_recovery_actions_visible_at_high_zoom() {
         window.screen.set_height(h);
         window.settle();
         let mut previous_right = 0.;
-        for action in ["Continue", "Cancel", "Work offline", "Reconnect"] {
+        for action in ["Reconnect", "Work offline", "Cancel", "Continue"] {
             let rect = window.find(action);
             assert!(
                 window.screen.contains_rect(rect) && rect.left() >= previous_right,

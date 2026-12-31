@@ -812,8 +812,8 @@ mod tests {
         assert!(!history.end_gesture(&project));
         assert_eq!(history.undo_len(), 1);
 
-        // Undoing reverts directly to initial 0.8 volume.
+        // Undoing reverts directly to initial volume.
         let reverted = history.undo(&project).unwrap();
-        assert_eq!(reverted.tracks[0].volume, 0.8);
+        assert_eq!(reverted.tracks[0].volume, 1.0);
     }
 }

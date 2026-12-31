@@ -65,8 +65,39 @@ pub enum Unit {
     GmProgram,
     /// Delay grid index (Free, straight, triplet or dotted).
     DelayDivision,
+    /// MIDI key number shown as a note name (60 is C4).
+    Key,
     /// Plain number with two decimals.
     Plain,
+}
+
+const KEY_NAMES: [&str; 12] = [
+    "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
+];
+
+/// "c4", "f#3" or "bb2" as a MIDI key number.
+fn parse_key(text: &str) -> Option<f64> {
+    let mut chars = text.chars();
+    let letter = match chars.next()? {
+        'c' => 0,
+        'd' => 2,
+        'e' => 4,
+        'f' => 5,
+        'g' => 7,
+        'a' => 9,
+        'b' => 11,
+        _ => return None,
+    };
+    let rest = chars.as_str();
+    let (shift, octave) = if let Some(rest) = rest.strip_prefix('#') {
+        (1, rest)
+    } else if let Some(rest) = rest.strip_prefix('b') {
+        (-1, rest)
+    } else {
+        (0, rest)
+    };
+    let octave: i32 = octave.parse().ok()?;
+    Some(f64::from((octave + 1) * 12 + letter + shift))
 }
 
 /// Static description of one automatable parameter.
@@ -106,6 +137,11 @@ impl ParamSpec {
         self
     }
 
+    /// Two steps, 0 and 1: something that is on or off, not an amount.
+    fn is_switch(&self) -> bool {
+        self.stepped && self.min == 0.0 && self.max == 1.0
+    }
+
     fn clamp(&self, value: f64) -> f64 {
         if !value.is_finite() {
             return self.default;
@@ -116,6 +152,7 @@ impl ParamSpec {
 
     pub fn format(&self, value: f64, out: &mut impl std::fmt::Write) -> std::fmt::Result {
         match self.unit {
+            _ if self.is_switch() => out.write_str(if value >= 0.5 { "On" } else { "Off" }),
             Unit::Percent => write!(out, "{:.0} %", value * 100.0),
             Unit::Decibels => write!(out, "{value:+.1} dB"),
             Unit::Hertz if value >= 1000.0 => write!(out, "{:.2} kHz", value / 1000.0),
@@ -132,6 +169,11 @@ impl ParamSpec {
             }
             Unit::DelayDivision => {
                 out.write_str(crate::host_api::delay::DIVISIONS[self.clamp(value) as usize].0)
+            }
+            Unit::Key => {
+                let key = value.round() as i64;
+                let name = KEY_NAMES[key.rem_euclid(12) as usize];
+                write!(out, "{name}{}", key.div_euclid(12) - 1)
             }
             Unit::Plain => write!(out, "{value:.2}"),
         }
@@ -152,6 +194,14 @@ impl ParamSpec {
                 });
         }
         let lower = text.trim().to_ascii_lowercase();
+        if self.is_switch() && matches!(lower.as_str(), "on" | "off") {
+            return Some(f64::from(u8::from(lower == "on")));
+        }
+        if self.unit == Unit::Key
+            && let Some(key) = parse_key(&lower)
+        {
+            return Some(self.clamp(key));
+        }
         let number: String = lower
             .trim_start_matches('x')
             .chars()
@@ -1375,6 +1425,24 @@ mod tests {
         let stepped = ParamSpec::new(4, "Ratio", 1.0, 8.0, 2.0, Unit::Multiplier).stepped();
         assert_eq!(stepped.clamp(2.6), 3.0);
         assert_eq!(stepped.clamp(f64::NAN), 2.0);
+
+        let shown = |spec: &ParamSpec, value| {
+            let mut text = String::new();
+            spec.format(value, &mut text).unwrap();
+            text
+        };
+        let key = ParamSpec::new(5, "Root Key", 0.0, 127.0, 60.0, Unit::Key).stepped();
+        for (value, name) in [(0.0, "C-1"), (60.0, "C4"), (66.0, "F#4"), (127.0, "G9")] {
+            assert_eq!(shown(&key, value), name);
+            assert_eq!(key.parse(name), Some(value));
+        }
+        assert_eq!(key.parse("Bb2"), Some(46.0));
+        assert_eq!(key.parse("48"), Some(48.0));
+        assert_eq!(key.parse("H4"), None);
+        let switch = ParamSpec::new(6, "Loop", 0.0, 1.0, 0.0, Unit::Percent).stepped();
+        for value in [0.0, 1.0] {
+            assert_eq!(switch.parse(&shown(&switch, value)), Some(value));
+        }
     }
 
     #[test]

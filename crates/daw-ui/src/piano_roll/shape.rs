@@ -256,9 +256,12 @@ impl PianoRollView {
             60_000.0 / (tempo.bpm_at_tick(clip.start_tick) * f64::from(daw_core::PPQ));
         let ms = |ticks: f32| format!("{:.0} ms", f64::from(ticks.abs()) * ms_per_tick);
         let narrow = ui.available_width() < 1_150.0;
-        let (bar_width, value_width) = if narrow { (40.0, 34.0) } else { (72.0, 44.0) };
+        let (bar_width, value_width) = if narrow { (34.0, 34.0) } else { (72.0, 44.0) };
         let mut close = false;
-        ui.horizontal_wrapped(|ui| {
+        // The × has its own place at the right end, whatever wraps before it.
+        ui.horizontal_top(|ui| {
+        let room = egui::vec2(ui.available_width() - 28.0, ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(room, egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true), |ui| {
             ui.spacing_mut().item_spacing.x = if narrow { 4.0 } else { 5.0 };
             let scope = if narrow {
                 "Shape".to_owned()
@@ -387,6 +390,7 @@ impl PianoRollView {
                 *a = Amounts::default();
                 out.discrete_edited = true;
             }
+        });
             close = ui
                 .add(
                     Button::icon(Icon::Close)

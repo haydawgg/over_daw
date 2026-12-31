@@ -88,6 +88,19 @@ fn heard_frames(
     frame(start)..frame(end).max(frame(start))
 }
 
+/// A fade's name, curve menu and length. A row too full for all three starts a new one
+/// instead of leaving the name behind.
+const FADE_ROOM: f32 = 230.0;
+
+/// The line between two groups of a wrapping row, or the wrap itself.
+fn next_group(ui: &mut egui::Ui, room: f32) {
+    if ui.available_size_before_wrap().x < room {
+        ui.end_row();
+    } else {
+        ui.separator();
+    }
+}
+
 impl AudioClipEditor {
     #[allow(clippy::too_many_arguments)]
     pub fn ui(
@@ -163,7 +176,7 @@ impl AudioClipEditor {
             };
             ui.label(
                 egui::RichText::new(if snapshot.gain <= 0.0 {
-                    "-inf dB".to_owned()
+                    "-∞ dB".to_owned()
                 } else {
                     format!("{gain_db:.1} dB")
                 })
@@ -205,7 +218,8 @@ impl AudioClipEditor {
                 &mut out.discrete_edited,
             );
 
-            ui.separator();
+            next_group(ui, FADE_ROOM);
+            ui.horizontal(|ui| {
             ui.label("Fade In");
             let mut curve_in = snapshot.fade_in_curve;
             let before_in = curve_in;
@@ -232,8 +246,10 @@ impl AudioClipEditor {
                 out.discrete_edited = true;
             }
             ui.weak(fade_ms(snapshot.fade_in_ticks, true));
+            });
 
-            ui.separator();
+            next_group(ui, FADE_ROOM);
+            ui.horizontal(|ui| {
             ui.label("Fade Out");
             let mut curve_out = snapshot.fade_out_curve;
             let before_out = curve_out;
@@ -260,6 +276,7 @@ impl AudioClipEditor {
                 out.discrete_edited = true;
             }
             ui.weak(fade_ms(snapshot.fade_out_ticks, false));
+            });
 
             ui.separator();
             if ui
@@ -296,7 +313,7 @@ impl AudioClipEditor {
                     ui.set_min_width(220.0);
             let mut follow = snapshot.follow_tempo;
             if ui
-                .add(egui::Checkbox::new(&mut follow, "Follow Tempo"))
+                .add(crate::theme::Check::new(&mut follow, "Follow Tempo"))
                 .on_hover_text("Stretch the clip's audio when the tempo changes")
                 .changed()
                 && let Some(clip) = project.audio_clip_mut(track_id, clip_id)
@@ -383,7 +400,7 @@ impl AudioClipEditor {
                 }
             });
             ui.separator();
-            ui.checkbox(&mut self.show_transients, "Show Transients")
+            crate::theme::checkbox(ui, &mut self.show_transients, "Show Transients")
                 .on_hover_text("Show detected audio transients on the waveform");
             if ui
                 .button("Auto-Warp")
@@ -1856,17 +1873,18 @@ mod tests {
                 .unwrap()
                 .nodes
                 .iter();
-            for (_, node) in nodes {
-                if node.label() == Some(label)
-                    && let Some(bounds) = node.bounds()
-                {
-                    return egui::Rect::from_min_max(
+            // Two fades share their curve names: the first in reading order is meant.
+            nodes
+                .filter(|(_, node)| node.label() == Some(label))
+                .filter_map(|(_, node)| node.bounds())
+                .min_by(|a, b| a.y0.total_cmp(&b.y0).then(a.x0.total_cmp(&b.x0)))
+                .map(|bounds| {
+                    egui::Rect::from_min_max(
                         egui::pos2(bounds.x0 as f32, bounds.y0 as f32),
                         egui::pos2(bounds.x1 as f32, bounds.y1 as f32),
-                    );
-                }
-            }
-            panic!("no accesskit bounds for {label}");
+                    )
+                })
+                .unwrap_or_else(|| panic!("no accesskit bounds for {label}"))
         }
     }
 

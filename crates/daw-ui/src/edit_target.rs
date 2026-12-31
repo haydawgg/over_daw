@@ -58,7 +58,9 @@ impl DawApp {
         })
     }
 
-    pub(crate) fn draw_target_chips(&self, ui: &mut egui::Ui) {
+    /// `reserve` is room the row has to keep free after the chips. The loop chip gives
+    /// way to it, since the transport above shows the loop too.
+    pub(crate) fn draw_target_chips(&self, ui: &mut egui::Ui, reserve: f32) {
         if let Some((track, detail)) = self.editing_target() {
             let text = match detail {
                 Some((bar, clip)) => {
@@ -99,7 +101,8 @@ impl DawApp {
             );
         }
         let region = &self.project.transport.loop_region;
-        if region.enabled && region.is_valid() {
+        let room = reserve == 0. || ui.available_size_before_wrap().x >= reserve + 120.;
+        if region.enabled && region.is_valid() && room {
             let meter = self.project.signature_map();
             let first = meter.bar_index(region.start_tick);
             let end = meter.bar_index(region.end_tick);

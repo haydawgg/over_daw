@@ -1298,7 +1298,7 @@ impl DawApp {
                         ui.colored_label(theme::role::DANGER, e);
                     }
                     Some(Ok(audio)) => {
-                        ui.checkbox(&mut a.matched, "Match loudness");
+                        crate::theme::checkbox(ui, &mut a.matched, "Match loudness");
                         matched = a.matched;
                         if audio.protected {
                             ui.label(format!(

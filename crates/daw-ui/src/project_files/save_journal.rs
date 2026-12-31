@@ -49,7 +49,7 @@ impl DawApp {
             ui.label(crate::theme::heading("Save As · Creative Journal").size(15.));
             ui.add_space(4.);
             ui.label(format!("Saving as {}", media_name(&choice.destination)));
-            ui.checkbox(&mut choice.include, "Copy Creative Journal");
+            crate::theme::checkbox(ui, &mut choice.include, "Copy Creative Journal");
             ui.small("Off by default: the copy starts with an empty journal. On: the new song gets a separate copy of your current decisions and suggestions.");
             ui.small("The original journal is not changed. A destination with its own journal is never replaced.");
             ui.add_space(12.);

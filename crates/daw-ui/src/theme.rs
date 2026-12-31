@@ -60,9 +60,6 @@ pub mod pattern_desk {
     }
     pub const BRASS: Color32 = role::LOOP;
     pub const CORAL: Color32 = role::DANGER;
-    pub fn stripe() -> Color32 {
-        palette::bg4()
-    }
 }
 
 /// Surface and text colors (Material 3 Dark cool slate-navy tonal ramp).
@@ -1496,6 +1493,7 @@ pub fn search_field(ui: &mut Ui, id_salt: &str, query: &mut String, hint: &str) 
                     egui::TextEdit::singleline(query)
                         .id_salt(id_salt)
                         .hint_text(hint)
+                        .align(egui::Align2::LEFT_CENTER)
                         .frame(egui::Frame::NONE)
                         .desired_width(field_w),
                 );
@@ -2285,9 +2283,67 @@ pub fn menu_button<R>(
 ) -> (Response, Option<R>) {
     let response = ui.add(button.menu());
     let inner = egui::Popup::menu(&response)
-        .show(content)
+        .show(|ui| scroll_menu(ui, content))
         .map(|inner| inner.inner);
     (response, inner)
+}
+
+/// A menu long enough to run past a small window: it scrolls once it reaches the edge.
+pub fn scroll_menu<R>(ui: &mut Ui, content: impl FnOnce(&mut Ui) -> R) -> R {
+    let edges = ui.spacing().menu_margin.sum().y + 24.0;
+    let height = (ui.ctx().content_rect().height() - edges).max(96.0);
+    // The bar shows without hovering, or nothing would say that there is more.
+    let scroll = &mut ui.spacing_mut().scroll;
+    scroll.dormant_handle_opacity = scroll.active_handle_opacity;
+    // Its own strip, clear of the shortcuts at the right edge.
+    scroll.floating_allocated_width = 10.0;
+    egui::ScrollArea::vertical()
+        .max_height(height)
+        .min_scrolled_height(height)
+        .show(ui, content)
+        .inner
+}
+
+/// Muted help text that wraps. Menus justify their rows, which would spread the
+/// words of a wrapped line across the menu's full width.
+pub fn help_text(ui: &mut Ui, text: impl Into<String>) -> Response {
+    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+        ui.weak(text.into())
+    })
+    .inner
+}
+
+/// A checkbox whose empty box is outlined clearly enough to be seen: egui draws it with
+/// the hairline every button shares, which a button's fill makes up for and a box has not.
+pub struct Check<'a>(egui::Checkbox<'a>);
+
+impl<'a> Check<'a> {
+    pub fn new(checked: &'a mut bool, text: impl egui::IntoAtoms<'a>) -> Self {
+        Self(egui::Checkbox::new(checked, text))
+    }
+}
+
+impl Widget for Check<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        let shared = ui.visuals().widgets.inactive.bg_stroke;
+        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1.0, checkbox_outline());
+        let response = ui.add(self.0);
+        ui.visuals_mut().widgets.inactive.bg_stroke = shared;
+        response
+    }
+}
+
+/// [`Check`], for the many places that add one and read it back.
+pub fn checkbox<'a>(
+    ui: &mut Ui,
+    checked: &'a mut bool,
+    text: impl egui::IntoAtoms<'a>,
+) -> Response {
+    ui.add(Check::new(checked, text))
+}
+
+pub(crate) fn checkbox_outline() -> Color32 {
+    palette::text_faint()
 }
 
 /// A right-aligned button row (dialog footer) that only takes its own height.
@@ -2322,8 +2378,11 @@ pub fn caption(ui: &mut Ui, text: &str) -> Response {
 
 /// Caption in a fixed-width column so a stack of rows lines up on a single 72 px rail.
 pub fn caption_fixed(ui: &mut Ui, text: &str) {
-    let (rect, _) =
-        ui.allocate_exact_size(vec2(CAPTION_WIDTH, Size::Small.height()), Sense::hover());
+    caption_in(ui, text, CAPTION_WIDTH);
+}
+
+fn caption_in(ui: &mut Ui, text: &str, width: f32) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, Size::Small.height()), Sense::hover());
     let mut job = egui::text::LayoutJob::single_section(
         text.to_owned(),
         egui::TextFormat::simple(typography::label_regular(), palette::text_muted()),
@@ -2404,6 +2463,29 @@ pub fn parse_unit(text: &str, unit: Unit) -> Option<f64> {
             }
         }
     }
+}
+
+/// A plug-in parameter's row: name, slider, and the value in the plug-in's own words.
+pub fn readout_row(ui: &mut Ui, name: &str, slider: Slider<'_>, readout: &str) -> Response {
+    ui.horizontal(|ui| {
+        caption_fixed(ui, name);
+        let gap = ui.spacing().item_spacing.x;
+        let width = (ui.available_width() - VALUE_WIDTH - gap).max(40.0);
+        let slider = ui.add(slider.width(width));
+        let (rect, _) =
+            ui.allocate_exact_size(vec2(VALUE_WIDTH, Size::Small.height()), Sense::hover());
+        let font = FontId::monospace(10.5);
+        let shown = fit_label(ui, readout, font.clone(), rect.width());
+        ui.painter().text(
+            rect.right_center(),
+            egui::Align2::RIGHT_CENTER,
+            shown,
+            font,
+            palette::text_muted(),
+        );
+        slider
+    })
+    .inner
 }
 
 /// A parameter row: caption, slider, optional double-click reset, and a fixed-width value box.
@@ -3084,6 +3166,7 @@ pub struct ValueSlider<'a> {
     value: &'a mut f32,
     range: std::ops::RangeInclusive<f32>,
     text: String,
+    label_width: f32,
     suffix: &'static str,
     logarithmic: bool,
     decimals: Option<usize>,
@@ -3098,6 +3181,7 @@ impl<'a> ValueSlider<'a> {
             value,
             range,
             text: String::new(),
+            label_width: CAPTION_WIDTH,
             suffix: "",
             logarithmic: false,
             decimals: None,
@@ -3109,6 +3193,12 @@ impl<'a> ValueSlider<'a> {
 
     pub fn text(mut self, text: impl Into<String>) -> Self {
         self.text = text.into();
+        self
+    }
+
+    /// Room for the name, so the sliders of a stack with long names still line up.
+    pub fn label_width(mut self, width: f32) -> Self {
+        self.label_width = width;
         self
     }
 
@@ -3150,9 +3240,16 @@ impl Widget for ValueSlider<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         ui.horizontal(|ui| {
             let (lo, hi) = (*self.range.start(), *self.range.end());
+            // The name comes first, as in the inspector: name, slider, value.
+            if !self.text.is_empty() {
+                caption_in(ui, &self.text, self.label_width);
+            }
+            let room = ui.available_width() - VALUE_WIDTH - ui.spacing().item_spacing.x;
+            let width = ui.spacing().slider_width.min(room.max(40.0));
             let mut moved = *self.value;
             let mut slider = ui.add(
                 Slider::new(&mut moved, self.range.clone())
+                    .width(width)
                     .logarithmic(self.logarithmic)
                     .label(self.text.as_str()),
             );
@@ -3192,9 +3289,6 @@ impl Widget for ValueSlider<'_> {
                     ui.add(field)
                 })
                 .inner;
-            if !self.text.is_empty() {
-                ui.label(self.text);
-            }
             slider.union(field)
         })
         .inner

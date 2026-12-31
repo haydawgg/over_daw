@@ -671,7 +671,7 @@ fn param_dto_from_spec(spec: &ParamSpec, value: f64) -> ParamDto {
         Unit::Cents => "cents",
         Unit::GmProgram => "GM Program",
         Unit::DelayDivision => "division",
-        Unit::Plain => "",
+        Unit::Key | Unit::Plain => "",
     };
     let mut display = String::new();
     let _ = spec.format(final_val, &mut display);
