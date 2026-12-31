@@ -240,6 +240,8 @@ pub struct TimelineView {
     /// The Range tool's selection.
     pub(crate) range: Option<TimeRange>,
     range_drag: Option<range::RangeDrag>,
+    /// The track whose take lane is being swiped, and the tick it was pressed at.
+    take_swipe: Option<(u64, u64)>,
     /// Track whose bottom edge is being dragged to resize its row:
     /// `(track id, row height when the drag began)`.
     height_drag: Option<(u64, f32)>,
@@ -358,6 +360,7 @@ impl Default for TimelineView {
             edit_mode: EditMode::Clips,
             range: None,
             range_drag: None,
+            take_swipe: None,
             marker_renaming: None,
             selected_section: None,
             section_drag: None,
@@ -474,6 +477,7 @@ impl TimelineView {
         self.height_drag = None;
         self.range = None;
         self.range_drag = None;
+        self.take_swipe = None;
         self.tempo_lane = TempoLane::default();
     }
 

@@ -1083,28 +1083,47 @@ impl TimelineView {
                                 }
                             }
                             // Swipe-comp on drag release; plain click activates the take.
-                            let drag_range = if sub_resp.dragged() || sub_resp.drag_stopped() {
-                                let origin = ui.input(|i| i.pointer.press_origin());
-                                let current = sub_resp
-                                    .interact_pointer_pos()
-                                    .or_else(|| ui.input(|i| i.pointer.latest_pos()));
-                                match (origin, current) {
-                                    (Some(a), Some(b)) => {
-                                        let t0 = meter.floor(
-                                            pointer_tick(a, sub_rect, px_per_tick),
-                                            self.snap,
-                                        );
-                                        let t1 = meter.floor(
-                                            pointer_tick(b, sub_rect, px_per_tick),
-                                            self.snap,
-                                        );
-                                        Some((t0.min(t1), t0.max(t1)))
-                                    }
-                                    _ => None,
-                                }
-                            } else {
-                                None
-                            };
+                            // The pointer forgets where it was pressed on release, so
+                            // the swipe remembers it.
+                            if sub_resp.drag_started() {
+                                self.take_swipe = ui
+                                    .input(|i| i.pointer.press_origin())
+                                    .map(|at| (track_id, pointer_tick(at, sub_rect, px_per_tick)));
+                            }
+                            let drag_range = self
+                                .take_swipe
+                                .filter(|(track, _)| {
+                                    *track == track_id
+                                        && (sub_resp.dragged() || sub_resp.drag_stopped())
+                                })
+                                .zip(sub_resp.interact_pointer_pos())
+                                .map(|((_, from), at)| {
+                                    let from = meter.snap(from, self.snap);
+                                    let to = meter
+                                        .snap(pointer_tick(at, sub_rect, px_per_tick), self.snap);
+                                    (from.min(to), from.max(to))
+                                });
+                            if let Some((t0, t1)) = drag_range {
+                                let x = |tick: u64| sub_rect.left() + tick as f32 * px_per_tick;
+                                let swiped = egui::Rect::from_x_y_ranges(
+                                    x(t0)..=x(t1).max(x(t0) + 1.0),
+                                    sub_rect.y_range(),
+                                );
+                                lp.rect_filled(
+                                    swiped,
+                                    0.0,
+                                    theme::role::accent().gamma_multiply(0.18),
+                                );
+                                lp.rect_stroke(
+                                    swiped,
+                                    0.0,
+                                    egui::Stroke::new(1.0, theme::role::accent()),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            if sub_resp.drag_stopped() {
+                                self.take_swipe = None;
+                            }
                             if sub_resp.drag_stopped()
                                 && let Some((t0, t1)) = drag_range
                                 && t1 > t0
