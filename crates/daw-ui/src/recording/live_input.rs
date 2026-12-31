@@ -57,7 +57,23 @@ impl DawApp {
 
     /// Stops the shared input and detaches its monitor feed from the engine.
     pub(crate) fn close_live_input(&mut self) {
-        if self.recording.live_input.take().is_some()
+        drop(self.detach_live_input());
+    }
+
+    /// Closes an input whose device is gone. Closing waits for the device's
+    /// own thread, which may never answer once the sound server has stopped,
+    /// so the window must not wait with it.
+    pub(super) fn abandon_live_input(&mut self) {
+        if let Some(input) = self.detach_live_input() {
+            let _ = std::thread::Builder::new()
+                .name("overdaw-lost-input".into())
+                .spawn(move || drop(input));
+        }
+    }
+
+    fn detach_live_input(&mut self) -> Option<daw_engine::AudioInput> {
+        let input = self.recording.live_input.take();
+        if input.is_some()
             && let Some(ch) = &mut self.audio.engine
         {
             ch.clap_cmd_tx
@@ -66,6 +82,7 @@ impl DawApp {
                 .send(ClapTrackCommand::SetMonitorTrack { track_id: 0 });
         }
         self.recording.monitor_routes.clear();
+        input
     }
 
     /// Open one shared stream. Per-track monitor switches never affect capture.
