@@ -628,3 +628,21 @@ fn the_rack_fills_a_tall_window_and_scrolls_a_short_one() {
     assert_eq!(rack::rack_heights(280.).0, 21.);
     assert_eq!(rack::rack_heights(4000.), (44., 130.));
 }
+
+#[test]
+fn placed_copies_of_a_linked_pattern_are_independent() {
+    let (mut a, t, c) = seed();
+    a.desk_place(2).unwrap();
+    let (_, copy) = a.pattern_target().unwrap();
+    a.edit(crate::edit::Sync::NONE, |a| {
+        a.project.link_phrases(&[c, copy]).unwrap()
+    });
+    a.desk_place(5).unwrap();
+    let (_, placed) = a.pattern_target().unwrap();
+    assert!(a.project.linked_copies(placed).is_empty());
+    assert_eq!(a.project.linked_copies(c), [c, copy]);
+    // A hit in one linked pattern plays in both, and only there.
+    assert!(a.desk_hit(t, copy, hit(0, 1, false)));
+    assert_eq!(a.project.clip(t, c).unwrap().notes.len(), 1);
+    assert!(a.project.clip(t, placed).unwrap().notes.is_empty());
+}

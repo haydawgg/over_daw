@@ -108,6 +108,7 @@ impl Project {
         // track loop): the old fixed-size pool silently fell back to ID 0
         // for most right-half notes/controls, corrupting note identity.
         let mut next_id = self.next_id.max(1);
+        let mut split = Vec::new();
         for track_idx in 0..self.tracks.len() {
             let mut allocate = || {
                 let id = next_id;
@@ -133,6 +134,7 @@ impl Project {
                         clips.push(clip);
                         continue;
                     };
+                    split.push(left.id);
                     clips.push(left);
                     let mut right = right;
                     right.start_tick = right.start_tick.saturating_add(length_ticks);
@@ -199,6 +201,9 @@ impl Project {
             }
         }
         self.next_id = next_id;
+        for clip in split {
+            self.make_independent(clip);
+        }
         for point in &mut self.master_volume_automation.points {
             if point.tick >= at_tick {
                 point.tick = point.tick.saturating_add(length_ticks);
@@ -633,7 +638,7 @@ impl Project {
         let shift = |tick: u64| tick.saturating_sub(start_tick).saturating_add(dest_tick);
 
         // Snapshot the section (IDs are placeholders, reassigned on insert).
-        let mut midi_copies: Vec<(usize, Clip)> = Vec::new();
+        let mut midi_copies: Vec<(usize, Clip, u64)> = Vec::new();
         // Carry the known receiver state at the two copy seams, not just
         // the contents of clips intersecting the copied musical range.
         let mut state_work = MAX_COMPILED_CONTROL_EVENTS;
@@ -682,6 +687,13 @@ impl Project {
                     continue;
                 }
                 let mut copy = clip.clone();
+                // A linked clip that is copied whole stays part of its phrase,
+                // so keep what its edges hide and its loop as they are.
+                if (from, to) == (clip.start_tick, clip_end) && self.phrase_of(clip.id).is_some() {
+                    copy.start_tick = shift(from);
+                    midi_copies.push((index, copy, clip.id));
+                    continue;
+                }
                 if !copy.materialize_loop(&mut || 0) {
                     debug_assert!(false, "loop preflight must prevent this");
                     continue;
@@ -751,7 +763,7 @@ impl Project {
                 copy.offset_ticks = 0;
                 copy.looped = false;
                 copy.loop_length_ticks = None;
-                midi_copies.push((index, copy));
+                midi_copies.push((index, copy, clip.id));
             }
             for clip in &track.audio_clips {
                 let clip_end = clip.end_tick();
@@ -884,7 +896,15 @@ impl Project {
             self.tracks[index].frozen = None;
         }
 
-        for (index, mut copy) in midi_copies {
+        for (index, mut copy, source) in midi_copies {
+            if copy.id != 0 {
+                copy.id = self.allocate_id();
+                copy.reassign_note_ids(|| self.allocate_id());
+                let id = copy.id;
+                self.tracks[index].clips.push(copy);
+                self.link_copy(source, id);
+                continue;
+            }
             copy.id = self.allocate_id();
             let mut notes = std::mem::take(&mut copy.notes);
             for note in &mut notes {

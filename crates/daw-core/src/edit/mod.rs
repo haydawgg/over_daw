@@ -99,6 +99,7 @@ pub fn unsaved_change(a: &Project, b: &Project) -> bool {
     // Destructured so a new persistent field fails to compile until it is listed here.
     let Project {
         journal_id,
+        phrase_links,
         name,
         format_version: _,
         transport,
@@ -129,6 +130,7 @@ pub fn unsaved_change(a: &Project, b: &Project) -> bool {
         playhead_tick: _,
     } = transport;
     *journal_id != b.journal_id
+        || *phrase_links != b.phrase_links
         || *name != b.name
         || *tracks != b.tracks
         || *next_id != b.next_id

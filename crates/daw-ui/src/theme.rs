@@ -829,6 +829,8 @@ pub enum Icon {
     Sliders,
     /// Mini piano keys: Keyboard panel toggle.
     Piano,
+    /// Two chain links: clips that share a phrase.
+    Link,
 }
 
 /// A themed button, toggle, or icon button.
@@ -3423,6 +3425,16 @@ pub fn paint_icon(painter: &egui::Painter, icon: Icon, center: Pos2, size: f32, 
                 color,
                 Stroke::NONE,
             ));
+        }
+        Icon::Link => {
+            for x in [-0.22, 0.22] {
+                painter.rect_stroke(
+                    Rect::from_center_size(p(x, 0.0), vec2(0.56, 0.42) * size),
+                    size * 0.21,
+                    thin,
+                    egui::StrokeKind::Middle,
+                );
+            }
         }
         Icon::Metronome => {
             let body = [

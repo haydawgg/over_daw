@@ -8,6 +8,7 @@ mod browser_drop;
 mod devices_under;
 mod keyboard_focus;
 mod level_box;
+mod linked_phrases;
 mod live_views;
 mod pattern_desk;
 mod plugin_learn;

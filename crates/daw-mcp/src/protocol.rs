@@ -1164,6 +1164,8 @@ fn extend_tools(tools: &mut Vec<Value>) {
         ];
         if audio {
             ops.extend(["gain", "fade", "stretch"])
+        } else {
+            ops.push("make_independent");
         }
         let mut props = json!({"track":target,"clip_id":id,"operation":{"type":"string","enum":ops},"position":position,"length":{"description":"Musical duration for resize or stretch"}});
         if audio {
@@ -1180,7 +1182,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
             if audio {
                 "Edit an audio clip. Linked audio moves, mutes, splits, start trims and resizes apply atomically to all aligned group members. Linked edge edits return each track's piece IDs in affected; ambiguous or misaligned results are refused. Other linked edits require the timeline. Mute silences the clip without removing anything. Stretch preserves source duration on unlooped clips without warp pins. Resize/trim of warped clips preserves the retained source-to-tick curve; a resulting pin-free linear stretch follows tempo, and Undo restores removed pins. Move, duplicate, trim_start and split take timeline position."
             } else {
-                "Edit a MIDI clip. Move, duplicate, trim_start and split take timeline position. Split returns right clip_id. Mute silences the clip without removing anything."
+                "Edit a MIDI clip. Move, duplicate, trim_start and split take timeline position. Split returns right clip_id. Mute silences the clip without removing anything. Clips listed in linked_with share one phrase: an edit to the notes of one reaches all of them, so make it once. A duplicate of a linked clip is linked too; make_independent takes a clip out of its phrase before you vary it."
             },
             &["track", "clip_id", "operation"],
             props,

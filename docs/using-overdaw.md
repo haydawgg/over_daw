@@ -80,6 +80,30 @@ end stays clear. The last copy is selected. **Undo** removes all the copies
 together. No music is pushed aside or layered on occupied tracks.
 The per-edit limit is 64 repeats and 1,024 new clips.
 
+### Linked phrases
+
+When a part comes back, such as a chorus bass line, link its copies. Change
+the notes in one and the others follow.
+
+- To make a linked copy, select a MIDI or step clip and press **Alt+D**, or
+  right-click it and choose **Duplicate Linked**. Any later copy of a linked
+  clip is linked too, however you make it.
+- If the song already has identical copies, select them, right-click one and
+  choose **Link Matching Clips**.
+- Linked clips show a chain mark. Selecting one shows how many copies it has.
+- **Make Independent** lets one copy go its own way and leaves the others
+  linked.
+
+The copies share their notes, controllers, takes and step pattern. Position,
+track, length, loop, mute, color and name belong to each clip, so you can
+delete, move, mute or shorten one without touching the rest. A shortened copy
+hides the end of the phrase and still follows the part you can hear.
+
+Some edits can't stay shared: splitting a clip, trimming its front, joining
+it to another, or adding or removing time in the middle of it. The clip you
+edited becomes independent, the others stay linked, and the status bar says
+so. Undo links it again. Audio clips can't be linked.
+
 Press **Ctrl+G** (**⌘G** on Mac) or choose **Transport → Go to Bar…** to
 jump without a marker. Type `13` for the start of bar 13, `13.3` for beat 3,
 or `13:3:240` for a precise tick. Check the position, elapsed time and meter
