@@ -813,12 +813,20 @@ impl DawApp {
                             if editor_out.slice_to_sampler {
                                 self.slice_clip_to_sampler(tid, ac_id, ui_time);
                             }
-                            if editor_out.delete_clip && self.project.delete_audio_clip(tid, ac_id) {
-                                self.timeline.selection.clear();
-                                self.strip_silence = None;
-                                self.selected_clip = first_selected_clip(&self.project, Some(tid));
-                                audio_clips_dirty = true;
-                                edits.discrete = true;
+                            if editor_out.delete_clip {
+                                if let Some(members) = self.project.linked_audio_members(tid, ac_id) {
+                                    let clips: Vec<_> = members.into_iter()
+                                        .map(|(track, id)| (track, SelectedClip::Audio(id))).collect();
+                                    crate::clipboard::delete_clips(&mut self.project, &clips, self.timeline.auto_follow);
+                                    timeline_dirty |= self.timeline.auto_follow;
+                                    self.timeline.selection.clear();
+                                    self.strip_silence = None;
+                                    self.selected_clip = first_selected_clip(&self.project, Some(tid));
+                                    audio_clips_dirty = true;
+                                    edits.discrete = true;
+                                } else {
+                                    self.set_status(crate::timeline::LINK_WARNING, true, ui_time);
+                                }
                             }
                             if let Some(path) = editor_out.relink_path {
                                 self.files.picker = Some(FilePicker::RelinkAudio(path));

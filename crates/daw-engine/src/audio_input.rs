@@ -3,7 +3,8 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, HostId, SampleFormat, SizedSample, StreamConfig};
@@ -82,6 +83,36 @@ impl InputChannelMap {
     }
 }
 
+/// Callbacks only publish flags. The UI checks elapsed time, including on
+/// backends that stop calling us without first reporting an error.
+#[derive(Default)]
+struct InputHealth {
+    errors: AtomicU64,
+    failed: AtomicBool,
+    received: AtomicBool,
+}
+
+impl InputHealth {
+    fn report(&self, kind: cpal::ErrorKind) {
+        use cpal::ErrorKind::*;
+        self.errors.fetch_add(1, Ordering::Relaxed);
+        if matches!(
+            kind,
+            DeviceNotAvailable | HostUnavailable | StreamInvalidated | PermissionDenied
+        ) {
+            self.failed.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn lost(&self, last_data: &mut Instant, now: Instant) -> bool {
+        if self.received.swap(false, Ordering::Relaxed) {
+            *last_data = now;
+        }
+        self.failed.load(Ordering::Relaxed)
+            || now.duration_since(*last_data) >= Duration::from_secs(2)
+    }
+}
+
 /// A running input stream. Dropping it stops capture.
 pub struct AudioInput {
     _stream: cpal::Stream,
@@ -99,7 +130,8 @@ pub struct AudioInput {
     peak: Arc<AtomicU32>,
     /// Peak per hardware input channel, lock-free.
     channel_peaks: Arc<[AtomicU32; MAX_CAPTURE_CHANNELS]>,
-    errors: Arc<AtomicU64>,
+    health: Arc<InputHealth>,
+    last_data: Instant,
     /// The low-latency copy of the input for monitoring, until handed to the engine.
     monitor_feed: Option<MonitorFeed>,
     /// Live channel map, shared with the capture callback.
@@ -143,7 +175,7 @@ impl AudioInput {
         let peak = Arc::new(AtomicU32::new(0));
         let channel_peaks: Arc<[AtomicU32; MAX_CAPTURE_CHANNELS]> =
             Arc::new(std::array::from_fn(|_| AtomicU32::new(0)));
-        let errors = Arc::new(AtomicU64::new(0));
+        let health = Arc::new(InputHealth::default());
         let channel_map = Arc::new(AtomicU32::new(channel_map.encode()));
         let (monitor_producer, monitor_consumer) =
             RingBuffer::new(MONITOR_CAPACITY_FRAMES * capture_channels);
@@ -161,14 +193,14 @@ impl AudioInput {
             channel_map: Arc::clone(&channel_map),
         };
         let stream = match sample_format {
-            SampleFormat::F32 => build::<f32>(&device, config, shared, Arc::clone(&errors))?,
-            SampleFormat::I16 => build::<i16>(&device, config, shared, Arc::clone(&errors))?,
-            SampleFormat::U16 => build::<u16>(&device, config, shared, Arc::clone(&errors))?,
-            SampleFormat::I32 => build::<i32>(&device, config, shared, Arc::clone(&errors))?,
-            SampleFormat::U32 => build::<u32>(&device, config, shared, Arc::clone(&errors))?,
-            SampleFormat::F64 => build::<f64>(&device, config, shared, Arc::clone(&errors))?,
-            SampleFormat::I24 => build::<cpal::I24>(&device, config, shared, Arc::clone(&errors))?,
-            SampleFormat::U24 => build::<cpal::U24>(&device, config, shared, Arc::clone(&errors))?,
+            SampleFormat::F32 => build::<f32>(&device, config, shared, Arc::clone(&health))?,
+            SampleFormat::I16 => build::<i16>(&device, config, shared, Arc::clone(&health))?,
+            SampleFormat::U16 => build::<u16>(&device, config, shared, Arc::clone(&health))?,
+            SampleFormat::I32 => build::<i32>(&device, config, shared, Arc::clone(&health))?,
+            SampleFormat::U32 => build::<u32>(&device, config, shared, Arc::clone(&health))?,
+            SampleFormat::F64 => build::<f64>(&device, config, shared, Arc::clone(&health))?,
+            SampleFormat::I24 => build::<cpal::I24>(&device, config, shared, Arc::clone(&health))?,
+            SampleFormat::U24 => build::<cpal::U24>(&device, config, shared, Arc::clone(&health))?,
             other => return Err(AudioHostError::UnsupportedSampleFormat(other)),
         };
         stream
@@ -185,7 +217,8 @@ impl AudioInput {
             dropped,
             peak,
             channel_peaks,
-            errors,
+            health,
+            last_data: Instant::now(),
             monitor_feed: Some(monitor_feed),
             channel_map,
         })
@@ -274,7 +307,12 @@ impl AudioInput {
     /// Stream errors reported by the backend since the stream started.
     #[must_use]
     pub fn error_count(&self) -> u64 {
-        self.errors.load(Ordering::Relaxed)
+        self.health.errors.load(Ordering::Relaxed)
+    }
+
+    /// Poll on the UI thread. Silent buffers count as a working input.
+    pub fn input_lost(&mut self) -> bool {
+        self.health.lost(&mut self.last_data, Instant::now())
     }
 
     /// Peak input level since the last call (for an input meter).
@@ -381,19 +419,23 @@ fn build<T>(
     device: &cpal::Device,
     config: StreamConfig,
     mut capture: Capture,
-    errors: Arc<AtomicU64>,
+    health: Arc<InputHealth>,
 ) -> Result<cpal::Stream, AudioHostError>
 where
     T: SizedSample,
     f32: FromSample<T>,
 {
+    let data_health = Arc::clone(&health);
     device
         .build_input_stream(
             config,
-            move |data: &[T], _info: &cpal::InputCallbackInfo| capture.push(data),
-            move |_err| {
-                errors.fetch_add(1, Ordering::Relaxed);
+            move |data: &[T], _info: &cpal::InputCallbackInfo| {
+                if !data.is_empty() {
+                    data_health.received.store(true, Ordering::Relaxed);
+                }
+                capture.push(data);
             },
+            move |err| health.report(err.kind()),
             None,
         )
         .map_err(|e| AudioHostError::BuildStream(e.to_string()))
@@ -763,6 +805,22 @@ fn write_stereo_wav_with_overwrite(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lost_input_distinguishes_disconnects_and_stalls_from_recoverable_events() {
+        let health = InputHealth::default();
+        let start = Instant::now();
+        let mut last = start;
+        health.report(cpal::ErrorKind::Xrun);
+        health.report(cpal::ErrorKind::DeviceChanged);
+        health.received.store(true, Ordering::Relaxed);
+        assert!(!health.lost(&mut last, start + Duration::from_secs(3)));
+        assert!(!health.lost(&mut last, start + Duration::from_secs(4)));
+        assert!(health.lost(&mut last, start + Duration::from_secs(5)));
+        health.received.store(true, Ordering::Relaxed);
+        health.report(cpal::ErrorKind::DeviceNotAvailable);
+        assert!(health.lost(&mut last, start + Duration::from_secs(6)));
+    }
 
     #[test]
     fn recorded_takes_round_trip_through_wav() {

@@ -297,19 +297,30 @@ impl DawApp {
                 let end = tempo.tick_to_sample(end, take.sample_rate);
                 usize::try_from(end.saturating_sub(start).max(1)).unwrap_or(usize::MAX)
             });
+            // Drain the residual ring (captured since the last poll) once,
+            // demuxing it into the primary and every extra take by their
+            // own channel maps, so extra tracks keep the final tail.
+            let input_counters = self.drain_finish_residual(&mut take, &mut extras, start_tick);
             // Passes become takes over the loop wherever Record was pressed,
             // once playback has wrapped. Without a wrap a recording from
             // elsewhere is one ordinary clip.
             let region = self.project.transport.loop_region;
-            let wrapped = audio_pass_frames
-                .first()
-                .is_some_and(|&frame| max_frames.is_none_or(|limit| frame < limit));
+            // The transport can keep wrapping while a disconnected input
+            // delivers nothing. Only count boundaries reached by the audio.
+            let captured = take.captured_frames();
+            let wrapped = audio_pass_frames.first().is_some_and(|&frame| {
+                frame as u64 <= captured && max_frames.is_none_or(|limit| frame < limit)
+            });
             let loop_span = (loop_len_ticks > 0
                 && region.enabled
                 && region.is_valid()
                 && region.length_ticks() == loop_len_ticks
                 && if region.start_tick == start_tick {
-                    punch_limit.is_none_or(|limit| limit >= loop_len_ticks)
+                    let cycle_frames = tempo
+                        .tick_to_sample(region.end_tick, take.sample_rate)
+                        .saturating_sub(tempo.tick_to_sample(region.start_tick, take.sample_rate));
+                    (wrapped || (rel_end >= loop_len_ticks && captured >= cycle_frames))
+                        && punch_limit.is_none_or(|limit| limit >= loop_len_ticks)
                 } else {
                     wrapped && start_tick < region.end_tick
                 })
@@ -322,10 +333,6 @@ impl DawApp {
                     pickup_secs: (-from_start).max(0.0),
                 }
             });
-            // Drain the residual ring (captured since the last poll) once,
-            // demuxing it into the primary and every extra take by their
-            // own channel maps, so extra tracks keep the final tail.
-            let input_counters = self.drain_finish_residual(&mut take, &mut extras, start_tick);
             let stopped = std::iter::once((track_id, take, audio_pass_frames))
                 .chain(extras.into_iter().map(|(track, mut take)| {
                     let frames = std::mem::take(&mut take.pass_frames);
@@ -492,6 +499,12 @@ impl DawApp {
     /// recovery snapshot: until Stop the notes exist only in memory. `None`
     /// while nothing has been played.
     pub(crate) fn project_with_midi_take(&self) -> Option<Project> {
+        if !self.recording.has_pending_midi() {
+            return None;
+        }
+        if let Some(job) = &self.recording.finalization {
+            return self.recover_midi_tracks(&job.midi.tracks, &job.midi);
+        }
         let session = self.recording.session.as_ref()?;
         let RecordPhase::Recording {
             start_tick,
@@ -502,9 +515,6 @@ impl DawApp {
         else {
             return None;
         };
-        if session.midi.iter().all(MidiRecording::is_empty) {
-            return None;
-        }
         let punch_limit = self
             .recording
             .punch_out_tick
@@ -520,10 +530,18 @@ impl DawApp {
             punch_limit,
             overdub: self.recording.midi_overdub,
         };
+        self.recover_midi_tracks(&session.midi, &batch)
+    }
+
+    fn recover_midi_tracks(
+        &self,
+        tracks: &[MidiRecording],
+        batch: &StoppedMidi,
+    ) -> Option<Project> {
         let mut project = self.project.clone();
         let mut placed = false;
-        for take in &session.midi {
-            placed |= Self::place_midi_track(&mut project, take.clone(), &batch)
+        for take in tracks {
+            placed |= Self::place_midi_track(&mut project, take.clone(), batch)
                 .iter()
                 .any(Result::is_ok);
         }
@@ -611,7 +629,9 @@ impl DawApp {
             && region.enabled
             && region.length_ticks() == loop_len_ticks
             && (region.start_tick..region.end_tick).contains(&start_tick)
-            && (start_tick == region.start_tick || captured_end > region.end_tick - start_tick);
+            && (captured_end > region.end_tick - start_tick
+                || (start_tick == region.start_tick
+                    && rel_end.max(captured_end) >= loop_len_ticks));
 
         // Capture ticks are relative to Record, not to the clip. Restore
         // the partial first pass's offset before splitting at loop edges.
@@ -791,12 +811,11 @@ impl DawApp {
                             && (!hides_tail(clip)
                                 || event_end_tick
                                     <= clip.start_tick.saturating_add(clip.length_ticks))
-                            // Later repetitions are playback copies. Keep the
-                            // whole take linear rather than hiding notes or
-                            // controllers beyond the editable source cycle.
+                            // A trimmed loop can expose less than one cycle.
+                            // Keep an overdub outside that window linear.
                             && (!clip.looped
                                 || event_end_tick
-                                    <= clip.start_tick.saturating_add(clip.loop_cycle_ticks()))
+                                    <= clip.start_tick.saturating_add(clip.editable_midi_ticks()))
                     })
                     .min_by_key(|clip| clip.start_tick)
                     .map(|clip| {
@@ -804,11 +823,11 @@ impl DawApp {
                             clip.id,
                             clip.start_tick,
                             clip.start_tick.saturating_add(clip.length_ticks),
-                            hides_tail(clip),
+                            clip.looped || hides_tail(clip),
                         )
                     })
             });
-            if let Some((existing_id, existing_start, existing_end, hidden_tail)) = existing {
+            if let Some((existing_id, existing_start, existing_end, preserve_length)) = existing {
                 let local = |tick: u64| clip_start.saturating_add(tick) - existing_start;
                 for note in &notes {
                     project.add_note_with_channel(
@@ -831,7 +850,7 @@ impl DawApp {
                         point.channel,
                     );
                 }
-                if take_end > existing_end && !hidden_tail {
+                if take_end > existing_end && !preserve_length {
                     // Keep the usual bar-aligned extension only when the
                     // recorded pass genuinely outlasts the existing clip.
                     // A trimmed clip keeps its length: its take ends inside.

@@ -150,8 +150,40 @@ impl DawApp {
         self.capture_audio_input();
         self.stop_if_pending_audio_exceeds(super::MAX_PENDING_TAKE_BYTES, ui_time);
         self.process_recording_batch(&mut hw_events, ui_time);
+        // Drain both inputs first so the last block and simultaneous MIDI
+        // events land in the same edit, even if the interface disappeared.
+        if self
+            .recording
+            .live_input
+            .as_mut()
+            .is_some_and(daw_engine::AudioInput::input_lost)
+        {
+            self.handle_input_loss(ui_time);
+        }
         // After the batch: transport and learning saw these events first.
         self.drain_midi_control_feedback(ui_time);
+    }
+
+    pub(super) fn handle_input_loss(&mut self, ui_time: f64) {
+        let recording = self.is_recording_audio();
+        if recording {
+            self.finish_recording_as_edit(ui_time);
+        }
+        self.close_live_input();
+        self.recording.input_level = 0.;
+        self.recording.input_testing = false;
+        self.recording.monitor_audio = false;
+        self.recording.input_failure = Some((
+            self.recording.input_device.clone(),
+            self.audio.selected_host_id,
+            self.audio.host.as_ref().map(|host| host.sample_rate),
+        ));
+        let message = if recording {
+            "Recording stopped because the audio input was lost. Check the take and reconnect the input."
+        } else {
+            "Audio input lost. Reconnect the input and re-enable monitoring or input testing."
+        };
+        self.set_status(message, true, ui_time);
     }
 
     /// Stops the recording, keeping its takes, once the audio not yet on

@@ -590,6 +590,15 @@ impl RecordingState {
             })
     }
 
+    /// These events aren't in the saved project until the take lands.
+    pub(crate) fn has_pending_midi(&self) -> bool {
+        self.session
+            .iter()
+            .flat_map(|s| &s.midi)
+            .chain(self.finalization.iter().flat_map(|job| &job.midi.tracks))
+            .any(|take| !take.is_empty())
+    }
+
     pub(crate) fn is_finalizing(&self) -> bool {
         self.finalization.is_some()
     }

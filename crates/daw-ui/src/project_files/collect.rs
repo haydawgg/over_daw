@@ -11,6 +11,14 @@ pub(super) struct Collecting {
     /// The song file the copies are for.
     song: PathBuf,
     generation: u64,
+    // Earlier passes are still provisional until every new source is copied.
+    staged: Vec<daw_save::Collected>,
+}
+
+impl Collecting {
+    pub(super) fn copying_finished(&self) -> bool {
+        self.job.is_finished()
+    }
 }
 
 /// Every audio file the project plays, without repeats.
@@ -102,6 +110,7 @@ impl DawApp {
             job: daw_save::CollectJob::start(folder, sources, self.files.background_saves),
             song,
             generation: self.doc.generation,
+            staged: Vec::new(),
         });
         if self.files.background_saves {
             self.set_status("Copying media into the song's folder…", false, ui_time);
@@ -127,7 +136,7 @@ impl DawApp {
             .files
             .collecting
             .as_ref()
-            .is_some_and(|collecting| collecting.job.is_finished())
+            .is_some_and(Collecting::copying_finished)
         {
             return;
         }
@@ -140,24 +149,36 @@ impl DawApp {
             job,
             song,
             generation,
+            mut staged,
         }) = self.files.collecting.take()
         else {
             return;
         };
-        let asked = job.sources().to_vec();
-        let collected = match job.finish() {
-            Ok(collected) => collected,
-            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {
-                self.set_status("Collect All cancelled", false, ui_time);
-                return;
-            }
+        match job.finish() {
+            Ok(collected) => staged.push(collected),
             Err(err) => {
-                self.set_status(format!("Collect All failed: {err}"), true, ui_time);
+                for pass in staged {
+                    pass.discard();
+                }
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    let message = if self.doc.path.as_ref() != Some(&song)
+                        || self.save_path_change_pending()
+                    {
+                        "Collect All cancelled by Save As. Choose Collect All again for the new file"
+                    } else {
+                        "Collect All cancelled"
+                    };
+                    self.set_status(message, false, ui_time);
+                } else {
+                    self.set_status(format!("Collect All failed: {err}"), true, ui_time);
+                }
                 return;
             }
-        };
+        }
         if generation != self.doc.generation || self.doc.path.as_ref() != Some(&song) {
-            collected.discard();
+            for pass in staged {
+                pass.discard();
+            }
             self.set_status(
                 "Nothing collected: the song moved to another file meanwhile. \
                  Choose Collect All again",
@@ -166,9 +187,40 @@ impl DawApp {
             );
             return;
         }
-        let daw_save::Collected {
-            mapping, missing, ..
-        } = collected;
+        // Keep the live project untouched across passes. Cancellation or a
+        // failed copy can then roll back just our files, without undoing edits.
+        let asked: std::collections::HashSet<_> = staged
+            .iter()
+            .flat_map(|pass| {
+                pass.mapping
+                    .iter()
+                    .map(|(source, _)| source)
+                    .chain(&pass.missing)
+            })
+            .collect();
+        let late: Vec<_> = media_sources(&self.project)
+            .into_iter()
+            .filter(|path| !asked.contains(path))
+            .collect();
+        if !late.is_empty() {
+            let folder = song
+                .parent()
+                .expect("checked at collection start")
+                .to_owned();
+            self.files.collecting = Some(Collecting {
+                job: daw_save::CollectJob::start(folder, late, self.files.background_saves),
+                song,
+                generation,
+                staged,
+            });
+            return;
+        }
+        let mut mapping = Vec::new();
+        let mut missing = Vec::new();
+        for pass in staged {
+            mapping.extend(pass.mapping);
+            missing.extend(pass.missing);
+        }
         if mapping.is_empty() {
             self.set_status(
                 "None of the referenced media files exist on disk",
@@ -181,15 +233,6 @@ impl DawApp {
         remap_media(&mut self.project, &mapping);
         self.commit_edit(&before, crate::edit::Sync::CLAP);
         self.sync_audio_clips_to_engine();
-        // Audio that came into the song while the copying ran is not in the
-        // folder yet: go round again for it. What is there already is quick.
-        let late = media_sources(&self.project)
-            .iter()
-            .any(|path| !asked.contains(path) && !mapping.iter().any(|(_, copy)| copy == path));
-        if late {
-            self.collect_all_media(ui_time);
-            return;
-        }
         // The copy is complete even if the project save is asynchronous.
         // Errors persist in the status bar across the later "Saved" notice.
         if let Some(first) = missing.first() {
