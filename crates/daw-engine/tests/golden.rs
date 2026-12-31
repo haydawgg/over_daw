@@ -191,6 +191,14 @@ fn fixture(name: &str, dir: &Path) -> Project {
         }
         other => panic!("unknown fixture {other}"),
     }
+    // The corpus was recorded when songs started at 0.8. Rendering at that level still
+    // has to match it, which is what keeps a saved song sounding as it did.
+    project.master_volume = 0.8;
+    for track in &mut project.tracks {
+        if !track.is_group() && !track.is_return() {
+            track.volume = 0.8;
+        }
+    }
     project
 }
 

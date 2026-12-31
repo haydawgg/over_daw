@@ -3193,7 +3193,7 @@ fn project_copies_share_every_track_they_do_not_change() {
     project.track_mut(second).unwrap().volume = 0.25;
     assert!(Shared::ptr_eq(&project.tracks[0], &snapshot.tracks[0]));
     assert!(!Shared::ptr_eq(&project.tracks[1], &snapshot.tracks[1]));
-    assert!((snapshot.tracks[1].volume - 0.8).abs() < f32::EPSILON);
+    assert!((snapshot.tracks[1].volume - 1.0).abs() < f32::EPSILON);
 }
 
 #[test]
@@ -8735,4 +8735,30 @@ fn turning_a_warped_audio_loop_off_keeps_its_pins_and_takes() {
     assert_eq!(after.warp_markers, pins);
     assert_eq!(after.takes.len(), 2);
     assert!(after.takes.iter().all(|t| t.offset_secs == 0.5));
+}
+
+#[test]
+fn new_songs_start_at_unity_and_saved_ones_keep_their_level() {
+    let mut song = Project::default();
+    let added = song.add_track("Keys").unwrap();
+    assert_eq!(song.master_volume, 1.0);
+    assert_eq!(song.track(added).unwrap().volume, 1.0);
+    assert_eq!(Track::new(1, "Bass", 0).volume, 1.0);
+
+    // Saved levels come back as they were.
+    song.master_volume = 0.8;
+    song.track_mut(added).unwrap().volume = 0.8;
+    let saved = song.to_json_pretty().unwrap();
+    let opened = Project::from_json(&saved).unwrap();
+    assert_eq!(opened.master_volume, 0.8);
+    assert_eq!(opened.track(added).unwrap().volume, 0.8);
+
+    // A song from before the Master level was stored always played at 0.8.
+    let mut old: serde_json::Value = serde_json::from_str(&saved).unwrap();
+    old.as_object_mut()
+        .unwrap()
+        .remove("master_volume")
+        .unwrap();
+    let opened = Project::from_json(&old.to_string()).unwrap();
+    assert_eq!(opened.master_volume, 0.8);
 }

@@ -256,6 +256,8 @@ const fn default_next_id() -> u64 {
     1
 }
 
+/// The Master level of a song saved before the field existed, which is how loud it
+/// always played. New songs start at 1.0 (0 dB), where the faders reset to.
 const fn default_master_volume() -> f32 {
     0.8
 }
@@ -543,7 +545,7 @@ impl Project {
         let track = Track {
             id: track_id,
             name: "Lead Synth".to_owned(),
-            volume: 0.8,
+            volume: 1.0,
             pan: 0.0,
             muted: false,
             solo: false,
@@ -599,7 +601,7 @@ impl Project {
             tempo_points: Vec::new(),
             signature_points: Vec::new(),
             next_id,
-            master_volume: default_master_volume(),
+            master_volume: 1.0,
             master_delay: MasterDelayParams::default(),
             master_reverb: MasterReverbParams::default(),
             master_effects: Vec::new(),
