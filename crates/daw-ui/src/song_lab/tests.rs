@@ -1,5 +1,5 @@
 use super::*;
-use daw_core::{AudioTake, DecodedAudio, PPQ, TempoPoint, steps::Hit};
+use daw_core::{DecodedAudio, PPQ, TempoPoint, steps::Hit};
 
 fn reopen(p: &Project) -> Project {
     let dir = tempfile::tempdir().unwrap();
@@ -148,41 +148,6 @@ fn input(p: &Project, (track, c): Pair, samples: Vec<f32>) -> Input {
             Vec::new(),
         )),
     }
-}
-
-#[test]
-fn named_comp_recalls_the_original_across_a_later_swipe() {
-    let (mut p, (t, c)) = recording(2);
-    p.audio_clip_mut(t, c).unwrap().takes = ["a.wav", "b.wav"]
-        .into_iter()
-        .map(|path| AudioTake {
-            recording_gaps: vec![],
-            recording_errors: 0,
-            name: path.to_string(),
-            file_path: path.to_string(),
-            offset_secs: 0.,
-        })
-        .collect();
-    record::save_comp(&mut p, t, "First").unwrap();
-    assert!(p.comp_audio_take_range(t, c, 1, 960, 1920));
-    record::save_comp(&mut p, t, "Second").unwrap();
-    let mut p = reopen(&p);
-    record::recall(&mut p, 0, t).unwrap();
-    assert!(
-        p.track(t)
-            .unwrap()
-            .audio_clips
-            .iter()
-            .all(|c| c.active_take == 0)
-    );
-    record::recall(&mut p, 1, t).unwrap();
-    assert!(
-        p.track(t)
-            .unwrap()
-            .audio_clips
-            .iter()
-            .any(|c| c.active_take == 1)
-    );
 }
 
 #[test]

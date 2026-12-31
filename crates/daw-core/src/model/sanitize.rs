@@ -64,6 +64,7 @@ impl Project {
         // Older files have no plug-in uids: assign them and bind every lane,
         // modulator target and MIDI mapping to the plug-in at its slot.
         self.normalize_derived_state();
+        notes.extend(self.adopt_named_comps());
         // Format 3: legacy master Delay/Reverb switches become rack plug-ins.
         // Inserted after references are bound (so existing inserts keep
         // their automation), then normalized for uids and slots.

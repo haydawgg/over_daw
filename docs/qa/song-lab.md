@@ -21,7 +21,8 @@ Links cover same-track clips with up to 4,096 notes, 16 placements per group and
 
 ## Third pass · recording
 
-- **Comps** saves named choices across multi-take audio stacks on one ungrouped track. Save A, swipe another lane through the middle, save B, reopen and recall both. The earlier version should still work across the new cuts. Names refer to take lanes. They do not back up files, fades or processing. Test on unwarped, non-looping takes.
+Saved take choices are no longer in Song Lab. They are versions on the track now, above its take lanes; [Using OverDAW](../using-overdaw.md#versions-of-a-vocal) explains them. A song saved with the first prototype's comps gets them as versions when it opens.
+
 - **Tempo** works on a single plain recording starting at bar 1, with no existing MIDI, frozen tracks, tempo events or meter changes. Use a quarter-note meter. Stop playback, review the estimated BPM and drift points, then set project tempo. Check that the recording duration stays constant and listen with the metronome. The detector measures phase and shifts change points accordingly. It leaves the first attack in place, so trim lead-in first for a downbeat on bar 1. Short recordings may yield only one BPM.
 - **Pitch** works best on an isolated, sustained voice. Detect notes, select one by time and pitch, adjust centering and optionally shift by up to two semitones. Apply and compare the boundaries with Undo. The tuner estimates median pitch over a stable region. OverDAW splits the clip and uses its spectral shift on the middle slice. Listen for consonant, vibrato, formant and split artifacts. This first pass handles a single correction per scan.
 

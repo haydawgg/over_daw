@@ -80,7 +80,6 @@ impl Lab {
                 (Tab::Links, "Phrases"),
                 (Tab::Sounds, "Sounds"),
                 (Tab::Follow, "Rhythm"),
-                (Tab::Comps, "Comps"),
                 (Tab::Tempo, "Tempo"),
                 (Tab::Pitch, "Pitch"),
             ] {
@@ -95,7 +94,6 @@ impl Lab {
             Tab::Links => self.links(ui, p, midi),
             Tab::Sounds => self.sounds(ui, track),
             Tab::Follow => self.follow(ui, p, midi),
-            Tab::Comps => self.comps(ui, p, track),
             Tab::Tempo | Tab::Pitch => self.analysis(ui, audio),
         };
         ui.add_space(8.);
@@ -290,42 +288,6 @@ impl Lab {
             }
         }
         None
-    }
-
-    fn comps(&mut self, ui: &mut Ui, p: &Project, track: Option<u64>) -> Option<Action> {
-        title(
-            ui,
-            "Named vocal comps",
-            "Save all active audio take choices on the selected track. Swipe a different take in the timeline, then recall a version here.",
-        );
-        let track = track?;
-        ui.add(
-            egui::TextEdit::singleline(&mut self.name)
-                .char_limit(40)
-                .hint_text("Name this comp"),
-        );
-        if primary(ui, "Save comp") {
-            return Some(Action::Save(track, self.name.clone()));
-        }
-        let mut action = None;
-        for (i, c) in p
-            .song_lab
-            .comps
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.track == track)
-        {
-            ui.horizontal(|ui| {
-                if ui.button("Recall").clicked() {
-                    action = Some(Action::Recall(i, track));
-                }
-                ui.label(format!("{}  ·  {} stacks", c.name, c.choices.len()));
-                if ui.small_button("Forget").clicked() {
-                    action = Some(Action::Forget(i));
-                }
-            });
-        }
-        action
     }
 
     fn analysis(&mut self, ui: &mut Ui, audio: Option<Pair>) -> Option<Action> {
