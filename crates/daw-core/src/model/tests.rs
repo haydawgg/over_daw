@@ -2533,6 +2533,7 @@ fn compile_sequence_enforces_clip_bounds_and_tags_ids() {
         patch: SynthPatch::default(),
         filter: FilterParams::default(),
         clips: vec![clip_ok, clip_empty],
+        take_versions: Default::default(),
         audio_clips: Vec::new(),
         frozen: None,
         clap_instrument: None,

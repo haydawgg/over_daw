@@ -67,6 +67,9 @@ pub use model::{
     TransportState, WarpMarker, Waveform, automation_curve, automation_value, midi_target_track_id,
     shifted_warp_markers, thin_automation_points,
 };
+pub use model::{
+    MissingPart, MissingReason, SwitchedVersion, TakeVersion, TakeVersionError, TakeVersions,
+};
 pub use shared::Shared;
 pub use signature::{SignatureMap, SignaturePoint, normalize_signature_points};
 pub use tempo::{TempoMap, TempoPoint, normalize_tempo_points};

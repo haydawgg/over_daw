@@ -317,12 +317,7 @@ impl RecoveryStore {
             }
         };
         for track in &snapshot.project.tracks {
-            for clip in track.media_clips() {
-                push(&clip.file_path);
-                for take in &clip.takes {
-                    push(&take.file_path);
-                }
-            }
+            track.all_media_paths().for_each(&mut push);
         }
         for sample in daw_engine::sample_refs::project_sample_paths(&snapshot.project) {
             push(&sample);

@@ -426,10 +426,44 @@ fn describe_audio_split(b: &Track, a: &Track) -> Option<&'static str> {
     accounted.then_some(if gaps { "Remove Gaps" } else { "Split Clip" })
 }
 
+/// Names an edit to the saved take versions. `None` when they only went
+/// along with another edit, like a recording or a tempo change.
+fn describe_take_versions(b: &Track, a: &Track) -> Option<&'static str> {
+    let (old, new) = (&b.take_versions, &a.take_versions);
+    if old == new {
+        return None;
+    }
+    let same_clips = b.audio_clips == a.audio_clips;
+    match new.saved.len().cmp(&old.saved.len()) {
+        std::cmp::Ordering::Greater => return same_clips.then_some("Save Version"),
+        std::cmp::Ordering::Less => return same_clips.then_some("Delete Version"),
+        std::cmp::Ordering::Equal => {}
+    }
+    if old.saved == new.saved {
+        return Some("Switch Version");
+    }
+    if !same_clips {
+        return None;
+    }
+    let renamed = old
+        .saved
+        .iter()
+        .zip(&new.saved)
+        .all(|(x, y)| x.id == y.id && x.clips == y.clips);
+    Some(if renamed {
+        "Rename Version"
+    } else {
+        "Update Version"
+    })
+}
+
 fn describe_track_change(b: &Track, a: &Track) -> String {
     let name = &a.name;
     if b.name != a.name {
         return "Rename Track".to_owned();
+    }
+    if let Some(label) = describe_take_versions(b, a) {
+        return label.to_owned();
     }
     if let Some(label) = describe_audio_split(b, a) {
         return label.to_owned();

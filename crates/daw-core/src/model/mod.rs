@@ -39,6 +39,8 @@ pub use song_lab::*;
 pub use split::RangePiece;
 mod take_stack;
 pub use take_stack::ReplacedClips;
+mod take_versions;
+pub use take_versions::*;
 mod time_edit;
 mod track;
 mod tracks;
@@ -326,11 +328,17 @@ impl Project {
             return;
         }
         for track in &mut self.tracks {
-            if track.audio_clips.is_empty() && track.frozen.is_none() {
+            if track.audio_clips.is_empty()
+                && track.frozen.is_none()
+                && track.take_versions.saved.is_empty()
+            {
                 continue;
             }
             let track = &mut **track;
             for clip in track.audio_clips.iter_mut().chain(&mut track.frozen) {
+                clip.retime(before, &after, clip.start_tick);
+            }
+            for clip in track.version_clips_mut() {
                 clip.retime(before, &after, clip.start_tick);
             }
         }
@@ -366,6 +374,7 @@ impl Project {
             for audio_clip in track.media_clips() {
                 max_id = max_id.max(audio_clip.id);
             }
+            max_id = max_id.max(track.max_version_id());
             // Plug-in uids come from the same counter: a fresh id must
             // never collide with an existing plug-in's identity.
             for cfg in track.clap_instrument.iter().chain(&track.clap_effects) {
@@ -559,6 +568,7 @@ impl Project {
             patch: SynthPatch::default(),
             filter: FilterParams::default(),
             clips: vec![clip],
+            take_versions: Default::default(),
             audio_clips: Vec::new(),
             frozen: None,
             clap_instrument: None,
