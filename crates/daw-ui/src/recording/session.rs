@@ -293,7 +293,7 @@ impl DawApp {
     ///
     /// Extrapolates from the engine's last published playhead and steps back one audio
     /// block, since the published position is the block being rendered, not the one heard.
-    fn tick_at_ns(&self, at_ns: u64) -> u64 {
+    pub(super) fn tick_at_ns(&self, at_ns: u64) -> u64 {
         self.latest_telemetry
             .and_then(|t| heard_tick(&t, at_ns, &self.project.tempo_map()))
             .unwrap_or(self.transport.playhead_tick)
@@ -499,6 +499,10 @@ impl DawApp {
 }
 
 impl MidiRecording {
+    pub(super) fn is_empty(&self) -> bool {
+        self.active_notes.is_empty() && self.notes.is_empty() && self.control_events.is_empty()
+    }
+
     pub(super) fn record(&mut self, source: MidiSource, event: LiveMidiEvent, rel: u64) {
         let Self {
             active_notes,

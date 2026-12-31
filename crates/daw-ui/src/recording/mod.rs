@@ -128,7 +128,10 @@ impl RecordSession {
     }
 }
 
-#[derive(Default)]
+const NO_ROOM_FOR_TAKE: &str =
+    "Recording target can no longer accept clips — the take could not be placed";
+
+#[derive(Clone, Default)]
 struct MidiRecording {
     track_id: u64,
     active_notes: HashMap<(MidiSource, u8), (u64, u8)>,

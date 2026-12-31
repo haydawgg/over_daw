@@ -62,5 +62,8 @@ absolute, and the snapshot records the project file it came from and that
 file's time when the session opened or last saved it. If the file is another
 one by the time the snapshot is offered, the dialog says so.
 
-The crash journal for recordings in progress is separate and still lives in
-`daw-ui/src/recording_journal.rs`.
+The crash journal for audio recordings in progress is separate and still lives
+in `daw-ui/src/recording_journal.rs`. A MIDI take has no journal. While one is
+being recorded, each snapshot holds the song with the notes played so far
+already placed as a clip, so a crash loses at most the last ten seconds or so.
+Cancelling the take removes them from the snapshot again.
