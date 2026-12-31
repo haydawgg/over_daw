@@ -224,7 +224,10 @@ impl DawApp {
         let looped = self.project.transport.loop_region;
         let next = if held {
             "Repeats until released".to_owned()
-        } else if looped.enabled && looped.is_valid() && looped.end_tick <= section.end_tick {
+        } else if looped.enabled
+            && looped.is_valid()
+            && (tick + 1..=section.end_tick).contains(&looped.end_tick)
+        {
             "Loop repeats".to_owned()
         } else {
             match sections.get(index + 1) {

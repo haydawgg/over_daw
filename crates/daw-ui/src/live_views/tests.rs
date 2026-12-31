@@ -592,4 +592,8 @@ fn the_now_card_counts_down_to_the_next_section_and_fits_its_bar() {
     };
     let texts = drawn(1580., 340., |ui| app.cue_desk(ui)).0;
     assert!(has(&texts, "Loop repeats"), "{texts:?}");
+    // Past its end the loop no longer applies.
+    app.transport.playhead_tick = 5 * 3840;
+    let texts = drawn(1580., 340., |ui| app.cue_desk(ui)).0;
+    assert!(has(&texts, "Chorus") && !has(&texts, "Loop repeats"));
 }
