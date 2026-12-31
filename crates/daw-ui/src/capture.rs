@@ -7,6 +7,7 @@
 //! `OVERDAW_CAPTURE_SIZE=1280x720` sizes the window instead of maximizing it.
 //! `OVERDAW_CAPTURE_THEME=ember` picks a color theme and `ember+rose` its accent too.
 
+mod band;
 mod sequence;
 
 use std::path::PathBuf;
@@ -100,6 +101,16 @@ pub(crate) enum Scenario {
     FieldClash,
     /// The piano roll with its Shape row open.
     Shape,
+    /// A fourteen-track song in groups, with a grouped synth clip open.
+    Band,
+    /// The same song with an imported vocal selected while audio loads.
+    BandAudio,
+    /// The same song with Devices under the clip editor.
+    BandDevices,
+    /// The same song with only the tracks showing.
+    BandTracks,
+    BandMixer,
+    BandPerform,
 }
 
 pub(crate) struct Capture {
@@ -158,6 +169,12 @@ impl Capture {
             Ok("loops") => Scenario::Loops,
             Ok("field-clash") => Scenario::FieldClash,
             Ok("shape") => Scenario::Shape,
+            Ok("band") => Scenario::Band,
+            Ok("band-audio") => Scenario::BandAudio,
+            Ok("band-devices") => Scenario::BandDevices,
+            Ok("band-tracks") => Scenario::BandTracks,
+            Ok("band-mixer") => Scenario::BandMixer,
+            Ok("band-perform") => Scenario::BandPerform,
             _ => Scenario::Demo,
         };
         Some(Self {
@@ -769,6 +786,14 @@ impl DawApp {
                 self.bottom_tab = BottomTab::PianoRoll;
                 self.piano_roll.show_shape = true;
                 self.piano_roll.scale = Some((0, crate::piano_roll::ScaleKind::Major));
+            }
+            Scenario::Band
+            | Scenario::BandAudio
+            | Scenario::BandDevices
+            | Scenario::BandTracks
+            | Scenario::BandMixer
+            | Scenario::BandPerform => {
+                self.capture_band(scenario);
             }
             Scenario::Empty | Scenario::Start | Scenario::Demo => {}
         }

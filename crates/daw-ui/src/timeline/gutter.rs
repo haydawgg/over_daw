@@ -1,5 +1,8 @@
 use super::*;
 
+/// How far a group member's header moves in from the group's own.
+const GROUP_INDENT: f32 = 10.0;
+
 impl TimelineView {
     pub(super) fn draw_gutter(
         &mut self,
@@ -212,24 +215,22 @@ impl TimelineView {
                 theme::palette::well_raised()
             };
             ui.painter().rect_filled(row_rect, 2.0, bg);
-            // Members of a group indent 10 px with the group's accent bar.
-            let (bar_left, bar_color) = match project.tracks[idx].output_bus {
-                Some(gid)
-                    if project
-                        .tracks
-                        .iter()
-                        .find(|t| t.id == gid)
-                        .is_some_and(|g| g.is_group()) =>
-                {
-                    let group_accent = project
-                        .tracks
-                        .iter()
-                        .find(|t| t.id == gid)
-                        .map_or(accent, |g| crate::track_accent_color(g));
-                    (row_rect.left() + 10.0, group_accent)
-                }
-                _ => (row_rect.left(), accent),
-            };
+            // Members of a group indent with the group's accent bar. The bar and
+            // everything after it move together, so it never crosses the name.
+            let group_accent = project.tracks[idx].output_bus.and_then(|gid| {
+                project
+                    .tracks
+                    .iter()
+                    .find(|t| t.id == gid && t.is_group())
+                    .map(|g| crate::track_accent_color(g))
+            });
+            let content_left = row_rect.left()
+                + if group_accent.is_some() {
+                    GROUP_INDENT
+                } else {
+                    0.0
+                };
+            let (bar_left, bar_color) = (content_left, group_accent.unwrap_or(accent));
             ui.painter().rect_filled(
                 egui::Rect::from_min_max(
                     egui::pos2(bar_left, row_rect.top()),
@@ -263,7 +264,7 @@ impl TimelineView {
             );
 
             let inner_rect = egui::Rect::from_min_max(
-                egui::pos2(row_rect.left() + 8.0, row_rect.top() + 4.0),
+                egui::pos2(content_left + 8.0, row_rect.top() + 4.0),
                 egui::pos2(row_rect.right() - 12.0, row_rect.bottom() - 4.0),
             );
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner_rect));
@@ -372,6 +373,11 @@ impl TimelineView {
                 ui.horizontal(|ui| {
                                             // Five buttons fit even the narrowest track list.
                                             let narrow = gutter_width < 186.0;
+                                            // A group member's row is narrower by its indent.
+                                            let tight = narrow || (group_accent.is_some() && !compact_rows);
+                                            let tight_button = ((inner_rect.width() - if narrow { 14.0 } else { 24.0 }) / 5.0)
+                                                .floor()
+                                                .clamp(18.0, if narrow { 22.0 } else { 26.0 });
                                             ui.spacing_mut().item_spacing.x = if compact_rows || narrow { 2.0 } else { 4.0 };
                                             let toggle = |text: &str, on: bool, color, style, tip: &str| {
                                                 // R / In / A read as icons; M and S stay letters (the DAW convention).
@@ -385,7 +391,7 @@ impl TimelineView {
                                                     .toggled(on, color, style)
                                                     .accessible_label(tip)
                                                     .tooltip(tip);
-                                                let btn = if narrow { btn.fixed_width(22.0) } else { btn };
+                                                let btn = if tight { btn.fixed_width(tight_button) } else { btn };
                                                 if compact_rows { btn.small() } else { btn }
                                             };
                                             if !accepts_clips {

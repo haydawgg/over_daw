@@ -3,6 +3,7 @@
 //! console sideways.
 
 mod arrangement_range;
+mod band;
 mod browser_drop;
 mod devices_under;
 mod keyboard_focus;

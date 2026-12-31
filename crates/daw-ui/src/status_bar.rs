@@ -25,6 +25,9 @@ pub(super) struct StatusBar {
     overrun_flash: f32,
 }
 
+/// Side of the "Loading audio" spinner: inside the 24-point bar.
+const LOADING_SPINNER: f32 = 14.0;
+
 /// Width a message keeps beside its buttons in a very narrow window.
 const MIN_MESSAGE: f32 = 60.0;
 
@@ -283,7 +286,17 @@ impl DawApp {
                             self.draw_output_detail(ui);
                         }
                         if self.media_loader.is_loading() {
-                            ui.spinner().on_hover_text("Loading audio");
+                            // The default size is as tall as the bar itself.
+                            let spinner = ui
+                                .add(egui::Spinner::new().size(LOADING_SPINNER))
+                                .on_hover_text("Loading audio");
+                            spinner.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::ProgressIndicator,
+                                    true,
+                                    "Loading audio",
+                                )
+                            });
                         }
                         if let Some(progress) = collecting {
                             ui.add_space(10.0);

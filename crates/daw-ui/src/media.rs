@@ -197,6 +197,12 @@ impl MediaLoader {
         self.jobs > 0
     }
 
+    /// Shows the loading state for a screenshot: a real decode of a short
+    /// file is over before the picture is taken.
+    pub(crate) fn hold_loading(&mut self) {
+        self.jobs += 1;
+    }
+
     pub(crate) fn request(&mut self, path: PathBuf, usage: MediaUse) -> bool {
         if self
             .requests
