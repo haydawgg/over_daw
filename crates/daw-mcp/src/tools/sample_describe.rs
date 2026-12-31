@@ -237,28 +237,40 @@ fn pitch_after_peak(x: &[f32], sr: u32, near_peak: bool) -> Option<f64> {
     } else {
         peak_at
     };
-    detect_pitch(x, sr, peak_at - peak_at % hop)
+    let crest = peak_at - peak_at % hop;
+    if let Some(after) = x.get(crest + sr as usize / 20..)
+        && let Some(midi) = pitch_window(after, sr, peak)
+    {
+        return Some(midi);
+    }
+    // A bowed swell or reversed one-shot can peak at its release instead
+    // of its attack. Trust the portion before that crest only when two
+    // adjacent, non-overlapping windows independently agree. Both are
+    // inside the selected pad range; neither can borrow an earlier sample.
+    let span = (sr as usize / 9).max(1);
+    let start = crest.checked_sub(2 * span)?;
+    let a = pitch_window(&x[start..start + span], sr, peak)?;
+    let b = pitch_window(&x[start + span..crest], sr, peak)?;
+    ((a - b).abs() <= 0.20).then_some((a + b) * 0.5)
 }
 
-/// YIN on the part after the transient, downsampled to about 12 kHz.
+/// YIN on a bounded analysis window, downsampled to about 12 kHz.
 /// Covers roughly 30 Hz to 1 kHz: kicks, 808s, bass and most keys.
-fn detect_pitch(x: &[f32], sr: u32, peak_at: usize) -> Option<f64> {
+fn pitch_window(x: &[f32], sr: u32, peak: f32) -> Option<f64> {
     let factor = (sr / 12_000).max(1) as usize;
     let rate = f64::from(sr) / factor as f64;
-    let start = peak_at + sr as usize / 20;
-    let y = x
-        .get(start..)?
-        .chunks(factor)
-        .map(|c| c.iter().sum::<f32>() / c.len() as f32)
-        .collect::<Vec<_>>();
     let min_lag = (rate / 1000.0).floor().max(2.0) as usize;
     let max_lag = (rate / 30.0).ceil() as usize;
+    let y = x
+        .chunks(factor)
+        .take(3 * max_lag + 1)
+        .map(|c| c.iter().sum::<f32>() / c.len() as f32)
+        .collect::<Vec<_>>();
     let window = (max_lag * 2).min(y.len().saturating_sub(max_lag + 1));
     if window < max_lag {
         return None;
     }
     let energy = y[..window].iter().map(|s| s * s).sum::<f32>() / window as f32;
-    let peak = x.iter().fold(0f32, |m, s| m.max(s.abs()));
     if energy.sqrt() < peak * 0.02 {
         return None;
     }
@@ -408,6 +420,47 @@ mod tests {
         // 49 Hz is G1 (MIDI 31): F is two semitones down, F2 ten up.
         assert!((tuning_shift(detected, "F").unwrap() - (-2.0)).abs() < 0.2);
         assert!((tuning_shift(detected, "F2").unwrap() - 10.0).abs() < 0.2);
+    }
+
+    #[test]
+    fn late_peaking_one_shot_keeps_its_tonic_in_search_and_pad_tuning() {
+        let sr = 22_050;
+        let n = sr as usize;
+        let swell: Vec<_> = (0..n)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                t.powi(2) * (t * 146.83238 * std::f32::consts::TAU).sin() * 0.5
+            })
+            .collect();
+        let control: Vec<_> = swell.iter().rev().copied().collect();
+        for samples in [&swell, &control] {
+            let audio = DecodedAudio::from_channels(sr, samples.clone(), samples.clone(), vec![]);
+            let v = analyze(&audio, "reed.wav");
+            assert_eq!(v["pitch"]["note"], "D3", "{v}");
+            let pitch = detect_audio_pitch(&audio, 0, n).expect("sustained D3 in the chosen pad");
+            assert!((pitch - 50.0).abs() < 0.1, "{pitch}");
+        }
+        let mut impulse = vec![0.; n];
+        impulse[n - 1] = 0.8;
+        let click = DecodedAudio::from_channels(sr, impulse.clone(), impulse, vec![]);
+        assert!(
+            detect_audio_pitch(&click, 0, n).is_none(),
+            "a final click is not a note"
+        );
+        // The trim cannot borrow tonal material from an excluded region.
+        let pad = DecodedAudio::from_channels(sr, swell.clone(), swell, vec![]);
+        assert!(detect_audio_pitch(&pad, n - 1400, n).is_none());
+        // A changing release gives two different pitches across the
+        // pre-crest windows. Don't choose an arbitrary earlier pitch.
+        let mut unsettled = (0..n)
+            .map(|i| {
+                let hz = if i < n - n / 9 { 110.0 } else { 165.0 };
+                (i as f32 * hz * std::f32::consts::TAU / sr as f32).sin() * 0.5
+            })
+            .collect::<Vec<_>>();
+        unsettled[n - 1] = 1.0;
+        let changing = DecodedAudio::from_channels(sr, unsettled.clone(), unsettled, vec![]);
+        assert!(detect_audio_pitch(&changing, 0, n).is_none());
     }
 
     #[test]

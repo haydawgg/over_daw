@@ -325,16 +325,16 @@ fn collect<'a>(t: &'a Track, grid: &Grid, budget: &mut EventBudget) -> Vec<Part<
             .checked_sub(daw_plugins::RACK_BASE_KEY)
             .map(usize::from)
             .filter(|i| *i < mapped.len());
-        if pad.is_some_and(|i| muted[i]) {
-            continue;
-        }
         let pad = pad.map(|i| {
             variations.map_or(i, |v| {
                 v.select(i, f32::from(n.velocity) / 127., &mut cycle, |slot| {
-                    !muted[slot] && !empty[slot]
+                    !empty[slot]
                 })
             })
         });
+        if pad.is_some_and(|i| muted[i]) {
+            continue;
+        }
         // The actual 16-pad Drum Rack never starts a voice for a
         // different key or a pad without a source. Keep the written
         // MIDI intact, but don't let these silent triggers masquerade

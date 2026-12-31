@@ -980,7 +980,7 @@ Each successful take has a unique `OverDAW-take-*` folder with WAVs and `recipe.
 
 For a pitched mechanical sound, trim the recording, set `pitch_semitones:7`, `lowpass_hz:1700`, `q:6`, `fade_out_ms:90` and load the result into an existing sampler as above. For an alternate hook, resample its group for two bars with `reverse:true`, `grain_ms:120`, `scatter_ms:40`, `pitch_semitones:-5` and `seed:53`.
 
-On a **new** instrument track, `mount_plugin({"track":84,"plugin":"drum_rack","params":{"Variation pad":1,"Variation count":3,"Velocity selection":0}})` sets one consecutive variation group. Map different takes into zero-based slots 0, 1 and 2. Play the group's first pad for a round-robin cycle. Set **Velocity selection** to 1 for velocity layers. The group start is 1-based, count is capped at the remaining slots and defaults to one. Use ordinary batch review for rack edits and approve the sampler proposal separately.
+On a **new** instrument track, `mount_plugin({"track":84,"plugin":"drum_rack","params":{"Variation pad":1,"Variation count":3,"Velocity selection":0}})` sets one consecutive variation group. Map different takes into zero-based slots 0, 1 and 2. Play the group's first pad for a round-robin cycle. Set **Velocity selection** to 1 for velocity layers. Mute and Solo act on the selected take, without changing the round-robin order. An unloaded variation slot still uses the base sample. The group start is 1-based, count is capped at the remaining slots and defaults to one. Use ordinary batch review for rack edits and approve the sampler proposal separately.
 
 ### Compare saved revisions or reference audio
 

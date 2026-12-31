@@ -45,7 +45,9 @@ pub(crate) fn review_events(
     let parts: Vec<_> = p
         .tracks
         .iter()
-        .filter(|t| !t.is_frozen() && audience.contains(&t.id))
+        // collect() uses the rendered audio placement for frozen tracks and
+        // omits their parked MIDI, just as it does in the main beat report.
+        .filter(|t| audience.contains(&t.id))
         .take(128)
         .flat_map(|t| collect(t, &g, &mut budget))
         .collect();
@@ -461,6 +463,35 @@ mod tests {
             check(vec![10, 250, 490, 730, 970, 1210])["evidence"],
             "straight"
         );
+    }
+
+    #[test]
+    fn frozen_audio_keeps_its_section_without_rescoring_parked_notes() {
+        let mut p = Project::demo_4bar();
+        p.tracks.clear();
+        p.markers.clear();
+        let t = p.add_track("Reed").unwrap();
+        p.add_section(0, "Interlude");
+        p.add_audio_clip(t, "Print", "reed.wav", 0, 2 * 3840)
+            .unwrap();
+
+        let section = |p: &Project| {
+            let mut details = Value::Null;
+            review_events(p, 0, 2 * 3840, &Value::Null, None, &mut details);
+            details["arrangement"]["sections"][0].clone()
+        };
+        let audio = section(&p);
+        assert_eq!(audio["mean_active_tracks"], 1.);
+        assert_eq!(audio["empty_bars"], 0);
+
+        let c = p.add_clip(t, "Parked performance", 0, 3840).unwrap();
+        p.add_note(t, c, 64, 82, 120, 480).unwrap();
+        let track = p.track_mut(t).unwrap();
+        track.frozen = track.audio_clips.pop();
+        assert_eq!(section(&p), audio);
+
+        p.track_mut(t).unwrap().muted = true;
+        assert_eq!(section(&p)["empty_bars"], 2);
     }
 
     #[test]
