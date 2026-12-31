@@ -312,13 +312,26 @@ impl Project {
             .map_or(0.0, |tick| tempo.tick_to_seconds(tick))
     }
 
-    /// MIDI clips that stay on their bars. Steps and loops are made of bars.
+    /// MIDI clips that stay on their bars. Steps and loops are made of bars,
+    /// and so are linked phrases and parts written from a chord lane.
     fn parts_on_bars(&self, others: OtherParts) -> HashSet<u64> {
+        let written: HashSet<u64> = self
+            .song_lab
+            .harmony
+            .iter()
+            .flat_map(|h| h.parts.iter().flat_map(|(_, clips)| *clips))
+            .collect();
         self.tracks
             .iter()
-            .flat_map(|track| &track.clips)
-            .filter(|clip| others == OtherParts::OnBars || clip.pattern.is_some() || clip.looped)
-            .map(|clip| clip.id)
+            .flat_map(|track| track.clips.iter().map(|clip| (track.id, clip)))
+            .filter(|(track, clip)| {
+                others == OtherParts::OnBars
+                    || clip.pattern.is_some()
+                    || clip.looped
+                    || written.contains(&clip.id)
+                    || self.phrase_group(*track, clip.id).is_some()
+            })
+            .map(|(_, clip)| clip.id)
             .collect()
     }
 
@@ -334,6 +347,27 @@ impl Project {
                 .any(|c| !c.notes.is_empty() && !fixed.contains(&c.id)),
             clips.any(|c| fixed.contains(&c.id)),
         )
+    }
+
+    /// Saved take choices know their clips by where they start and end.
+    fn move_saved_takes(&self, song: &mut Self) {
+        for comp in &mut song.song_lab.comps {
+            let (Some(old), Some(new)) = (
+                self.track(comp.track),
+                song.tracks.iter().find(|t| t.id == comp.track),
+            ) else {
+                continue;
+            };
+            let pairs = || old.audio_clips.iter().zip(&new.audio_clips);
+            for choice in &mut comp.choices {
+                if let Some((_, clip)) = pairs().find(|(c, _)| c.start_tick == choice.start) {
+                    choice.start = clip.start_tick;
+                }
+                if let Some((_, clip)) = pairs().find(|(c, _)| c.end_tick() == choice.end) {
+                    choice.end = clip.end_tick();
+                }
+            }
+        }
     }
 
     /// Whether the MIDI in the song looks played along by hand rather than
@@ -446,6 +480,7 @@ impl Project {
                 }
             }
         }
+        self.move_saved_takes(&mut song);
         *self = song;
         Ok(())
     }

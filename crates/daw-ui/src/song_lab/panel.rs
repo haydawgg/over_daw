@@ -96,7 +96,8 @@ impl Lab {
             Tab::Sounds => self.sounds(ui, track),
             Tab::Follow => self.follow(ui, p, midi),
             Tab::Comps => self.comps(ui, p, track),
-            Tab::Tempo | Tab::Pitch => self.analysis(ui, audio),
+            Tab::Tempo => Self::tempo(ui, audio),
+            Tab::Pitch => self.pitch(ui, audio),
         };
         ui.add_space(8.);
         ui.separator();
@@ -328,80 +329,54 @@ impl Lab {
         action
     }
 
-    fn analysis(&mut self, ui: &mut Ui, audio: Option<Pair>) -> Option<Action> {
-        let pitch = self.tab == Tab::Pitch;
-        if pitch {
-            title(
-                ui,
-                "Vocal pitch",
-                "Select a dry solo recording up to 90 seconds. A correction splits out one sustained note and shifts it spectrally. Listen for artifacts.",
-            );
-        } else {
-            title(
-                ui,
-                "Follow a performance",
-                "Start with one unwarped recording at bar 1, up to 90 seconds. Analyze the whole clip for tempo drift. The first beat stays where it was played.",
-            );
-        }
+    fn tempo(ui: &mut Ui, audio: Option<Pair>) -> Option<Action> {
+        title(
+            ui,
+            "Follow a performance",
+            "Play without a click, then put the song's bars on your beats. Select the recording, then check its beats before anything changes.",
+        );
+        audio?;
+        primary(ui, "Find beats").then_some(Action::Tempo)
+    }
+
+    fn pitch(&mut self, ui: &mut Ui, audio: Option<Pair>) -> Option<Action> {
+        title(
+            ui,
+            "Vocal pitch",
+            "Select a dry solo recording up to 90 seconds. A correction splits out one sustained note and shifts it spectrally. Listen for artifacts.",
+        );
         let pair = audio?;
         if self.job.is_some() {
             ui.spinner();
             return None;
         }
-        if ui
-            .button(if pitch {
-                "Detect notes"
-            } else {
-                "Estimate tempo"
-            })
-            .clicked()
-        {
-            return Some(Action::Scan(pair, pitch));
+        if ui.button("Detect notes").clicked() {
+            return Some(Action::Scan(pair));
         }
         let scan = self.scan.as_ref()?;
         if (scan.input.track, scan.input.clip.id) != pair {
             return None;
         }
-        match &scan.result {
-            Analysis::Tempo { bpm, points, phase } if !pitch => {
-                ui.strong(format!(
-                    "{bpm:.1} BPM  ·  {} changes  ·  first beat +{phase:.2} s",
-                    points.len()
-                ));
-                for point in points.iter().take(8) {
-                    ui.label(format!("Tick {}     {:.1} BPM", point.tick, point.bpm));
+        egui::ScrollArea::vertical()
+            .id_salt("notes")
+            .max_height(130.)
+            .show(ui, |ui| {
+                for (i, n) in scan.notes.iter().enumerate() {
+                    ui.selectable_value(
+                        &mut self.selected,
+                        i,
+                        format!(
+                            "{:.2} – {:.2} s      {}     {:+.1} cents",
+                            n.start,
+                            n.end,
+                            n.reading.note_name(),
+                            n.reading.cents
+                        ),
+                    );
                 }
-                if primary(ui, "Set project tempo") {
-                    return Some(Action::Map);
-                }
-            }
-            Analysis::Pitch(notes) if pitch => {
-                egui::ScrollArea::vertical()
-                    .id_salt("notes")
-                    .max_height(130.)
-                    .show(ui, |ui| {
-                        for (i, n) in notes.iter().enumerate() {
-                            ui.selectable_value(
-                                &mut self.selected,
-                                i,
-                                format!(
-                                    "{:.2} – {:.2} s      {}     {:+.1} cents",
-                                    n.start,
-                                    n.end,
-                                    n.reading.note_name(),
-                                    n.reading.cents
-                                ),
-                            );
-                        }
-                    });
-                ui.add(egui::Slider::new(&mut self.shift, -2..=2).text("Semitones"));
-                ui.add(egui::Slider::new(&mut self.correction, 0.0..=1.0).text("Center pitch"));
-                if primary(ui, "Tune selected note") {
-                    return Some(Action::Tune);
-                }
-            }
-            _ => {}
-        }
-        None
+            });
+        ui.add(egui::Slider::new(&mut self.shift, -2..=2).text("Semitones"));
+        ui.add(egui::Slider::new(&mut self.correction, 0.0..=1.0).text("Center pitch"));
+        primary(ui, "Tune selected note").then_some(Action::Tune)
     }
 }

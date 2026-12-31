@@ -1,5 +1,5 @@
 use super::*;
-use daw_core::{AudioTake, DecodedAudio, PPQ, TempoPoint, steps::Hit};
+use daw_core::{AudioTake, DecodedAudio, PPQ, steps::Hit};
 
 fn reopen(p: &Project) -> Project {
     let dir = tempfile::tempdir().unwrap();
@@ -186,32 +186,88 @@ fn named_comp_recalls_the_original_across_a_later_swipe() {
 }
 
 #[test]
-fn tempo_scan_and_map_preserve_the_recording_and_refuse_existing_parts() {
-    let (mut p, pair) = recording(20);
-    let clicks = (0..240_000)
-        .map(|i| if i % 6000 < 240 { 1. } else { 0. })
-        .collect();
-    let scan = input(&p, pair, clicks).scan(false).unwrap();
-    let Analysis::Tempo { bpm, .. } = scan.result else {
-        panic!()
-    };
-    assert!((bpm - 120.).abs() < 2., "{bpm}");
-    let mut other = p.clone();
-    other.add_clip(pair.0, "Existing", 0, 100).unwrap();
-    assert!(record::adopt(&mut other, &scan.input, 100., vec![]).is_err());
-    record::adopt(
-        &mut p,
-        &scan.input,
-        100.,
-        vec![TempoPoint {
-            tick: 3840,
-            bpm: 98.,
-        }],
-    )
-    .unwrap();
-    let clip = p.audio_clip(pair.0, pair.1).unwrap();
-    assert!((p.tempo_map().tick_to_seconds(clip.end_tick()) - 20.).abs() < 0.002);
-    assert!(!scan.input.matches(&p));
+fn the_tempo_tab_opens_the_beats_of_the_selected_take() {
+    let mut a = DawApp::new();
+    let (p, (t, c)) = recording(8);
+    a.project = p;
+    let samples = vec![0.1; 96_000];
+    a.audio_cache.insert(
+        std::path::PathBuf::from("a.wav"),
+        Arc::new(DecodedAudio::from_channels(
+            12_000,
+            samples.clone(),
+            samples,
+            Vec::new(),
+        )),
+    );
+    a.selected_track_id = Some(t);
+    a.selected_clip = Some(crate::SelectedClip::Audio(c));
+    let before = a.project.clone();
+    a.lab_action(Action::Tempo).unwrap();
+    assert!(a.recording_tempo.open);
+    assert_eq!(a.project, before);
+}
+
+#[test]
+fn a_new_tempo_keeps_saved_takes_linked_phrases_and_chord_parts() {
+    let mut a = DawApp::new();
+    a.project.tracks.clear();
+    a.lab_action(Action::Print(blank())).unwrap();
+    let p = &mut a.project;
+    let t = p.add_track("Voice").unwrap();
+    let c = p.add_audio_clip(t, "Take", "a.wav", 0, 48_000).unwrap();
+    p.audio_clip_mut(t, c).unwrap().takes = ["a.wav", "b.wav"]
+        .map(|path| AudioTake {
+            recording_gaps: vec![],
+            recording_errors: 0,
+            name: path.to_owned(),
+            file_path: path.to_owned(),
+            offset_secs: 0.,
+        })
+        .to_vec();
+    record::save_comp(p, t, "First").unwrap();
+    let phrase = p.add_track("Phrase").unwrap();
+    let first = p.add_clip(phrase, "Idea", 0, 3840).unwrap();
+    p.add_note(phrase, first, 60, 90, 7, 480).unwrap();
+    a.lab_action(Action::Place((phrase, first), 1)).unwrap();
+    let played = a.project.add_track("Played").unwrap();
+    let loose = a.project.add_clip(played, "Loose", 0, 3840).unwrap();
+    a.project.add_note(played, loose, 60, 90, 77, 300).unwrap();
+
+    let before = a.project.clone();
+    let plan = before
+        .plan_tempo(
+            &daw_core::Performance {
+                beats: (0..24).map(|i| 0.5 + f64::from(i) * 0.7).collect(),
+                downbeat: 0,
+                bar: None,
+                slack: 0.0,
+                exact: Vec::new(),
+                others: daw_core::OtherParts::WithRecording,
+            },
+            0.0,
+        )
+        .unwrap();
+    a.edit(Sync::TRACKS, |a| a.project.apply_tempo_plan(&plan))
+        .unwrap();
+    let p = &a.project;
+    assert_ne!(p.audio_clip(t, c), before.audio_clip(t, c));
+    assert_ne!(p.clip(played, loose), before.clip(played, loose));
+    // Phrases that repeat and chords are written on bars.
+    for track in before.tracks.iter().filter(|t| t.id != played) {
+        assert_eq!(p.track(track.id).unwrap().clips, track.clips);
+    }
+    assert_eq!(p.song_lab.harmony, before.song_lab.harmony);
+    a.edit(Sync::SEQUENCE, |a| {
+        a.project.clip_mut(phrase, first).unwrap().notes[0].pitch = 67;
+    });
+    let copies = &a.project.track(phrase).unwrap().clips;
+    assert_eq!(copies.len(), 2);
+    assert!(copies.iter().all(|c| c.notes[0].pitch == 67));
+    let mut p = a.project.clone();
+    p.set_audio_clip_take(t, c, 1);
+    record::recall(&mut p, 0, t).unwrap();
+    assert_eq!(p.audio_clip(t, c).unwrap().active_take, 0);
 }
 
 #[test]
@@ -220,10 +276,8 @@ fn pitch_scan_corrects_a_sustained_tone_and_leaves_edges_alone() {
     let samples = (0..12_000)
         .map(|i| (i as f32 * std::f32::consts::TAU * 445. / 12_000.).sin())
         .collect();
-    let scan = input(&p, pair, samples).scan(true).unwrap();
-    let Analysis::Pitch(notes) = scan.result else {
-        panic!()
-    };
+    let scan = input(&p, pair, samples).scan().unwrap();
+    let notes = &scan.notes;
     assert_eq!(notes[0].reading.midi_note, 69);
     record::tune(&mut p, &scan.input, notes[0], 0, 1.).unwrap();
     let clips = &p.track(pair.0).unwrap().audio_clips;

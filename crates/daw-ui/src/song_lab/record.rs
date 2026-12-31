@@ -1,12 +1,10 @@
 use super::*;
 use crate::tuner::{TunerReading, detect_pitch};
 use daw_core::{
-    AudioClip, DecodedAudio, TempoMap, TempoPoint,
+    AudioClip, DecodedAudio, TempoMap,
     model::{NamedComp, TakeChoice},
 };
-use daw_transcribe::{
-    AudioBuffer, extract_tempo_points, ingest::resample, transcribe::estimate_tempo_and_phase,
-};
+use daw_transcribe::{AudioBuffer, ingest::resample};
 use std::sync::Arc;
 
 pub(super) fn save_comp(p: &mut Project, track: u64, name: &str) -> Result<(), &'static str> {
@@ -119,7 +117,7 @@ impl Input {
             && p.track(self.track)
                 .is_some_and(|t| t.accepts_clips() && t.edit_group == 0)
     }
-    pub fn scan(self, pitch: bool) -> Result<Scan, &'static str> {
+    pub fn scan(self) -> Result<Scan, &'static str> {
         let (from, to) = self.clip.heard_source_window(&self.map);
         let rate = self.source.sample_rate;
         if !(8_000..=192_000).contains(&rate) || !(0.08..=90.0).contains(&(to - from)) {
@@ -140,39 +138,16 @@ impl Input {
         let mono = left.iter().zip(right).map(|(l, r)| (l + r) * 0.5).collect();
         let audio = resample(&AudioBuffer::new(rate, vec![mono]), 12_000, 1)
             .map_err(|_| "Cannot resample this clip.")?;
-        let result = if pitch {
-            let notes = segments(&audio.mono());
-            if notes.is_empty() {
-                return Err("No sustained notes found. Try a dry solo voice.");
-            }
-            Analysis::Pitch(notes)
-        } else {
-            let (bpm, phase) = estimate_tempo_and_phase(&audio)
-                .ok_or("No steady beat. Try a longer rhythmic recording.")?;
-            let mut points = extract_tempo_points(&audio, bpm, phase, self.meter.numerator);
-            let detected = TempoMap::new(bpm, &points);
-            for point in &mut points {
-                point.tick = detected.seconds_to_tick(detected.tick_to_seconds(point.tick) + phase);
-            }
-            Analysis::Tempo { bpm, points, phase }
-        };
-        Ok(Scan {
-            input: self,
-            result,
-        })
+        let notes = segments(&audio.mono());
+        if notes.is_empty() {
+            return Err("No sustained notes found. Try a dry solo voice.");
+        }
+        Ok(Scan { input: self, notes })
     }
 }
 pub(super) struct Scan {
     pub input: Input,
-    pub result: Analysis,
-}
-pub(super) enum Analysis {
-    Pitch(Vec<Region>),
-    Tempo {
-        bpm: f64,
-        points: Vec<TempoPoint>,
-        phase: f64,
-    },
+    pub notes: Vec<Region>,
 }
 #[derive(Clone, Copy)]
 pub(super) struct Region {
@@ -251,30 +226,5 @@ pub(super) fn tune(
     piece.pitch_semitones = shift;
     piece.detune_cents = -note.reading.cents * strength;
     piece.stretch_mode = daw_core::StretchMode::Spectral;
-    Ok(())
-}
-
-pub(super) fn adopt(
-    p: &mut Project,
-    input: &Input,
-    bpm: f64,
-    points: Vec<TempoPoint>,
-) -> Result<(), &'static str> {
-    if !input.matches(p)
-        || input.clip.start_tick != 0
-        || input.meter.denominator != 4
-        || !p.tempo_points.is_empty()
-        || !p.signature_points.is_empty()
-        || p.tracks.iter().any(|t| {
-            t.is_frozen()
-                || !t.clips.is_empty()
-                || t.audio_clips.iter().any(|c| c.id != input.clip.id)
-        })
-    {
-        return Err(
-            "Use one plain recording at bar 1 in a constant quarter-note meter, with no existing parts or tempo points.",
-        );
-    }
-    p.set_tempo_map(bpm, points)?;
     Ok(())
 }
