@@ -19,6 +19,7 @@ mod short_window;
 mod studio;
 mod submix;
 mod take_compare;
+mod take_lanes;
 mod vca_mixer;
 
 use eframe::egui;
