@@ -3145,3 +3145,73 @@ fn arrangement_duplicate_preserves_existing_destination_automation() {
         "duplicating a clip should not silently overwrite an existing volume envelope at the destination"
     );
 }
+
+#[test]
+fn trimming_a_clip_shorter_than_the_grid_never_makes_it_longer() {
+    // One beat long, with a one-bar grid: the edges can only move inwards.
+    let trim = |start_edge: bool, to_tick: f32, modifiers: egui::Modifiers| {
+        let ctx = egui::Context::default();
+        let mut view = TimelineView {
+            snap: GridDivision::Bar,
+            ..Default::default()
+        };
+        let mut project = crate::empty_project();
+        let track = project.tracks[0].id;
+        let clip = project.add_clip(track, "Hit", 3_840, 960).unwrap();
+        let mut selected_track = Some(track);
+        let mut selected_clip = None;
+        let mut focus = EditorFocus::Timeline;
+        let mut frame = |view: &mut TimelineView, project: &mut Project, events| {
+            run_timeline_frame(
+                &ctx,
+                view,
+                project,
+                &mut selected_track,
+                &mut selected_clip,
+                &mut focus,
+                events,
+            );
+        };
+        frame(&mut view, &mut project, vec![]);
+        let lane = view.last_lane_rects[0].1;
+        let px = view.pixels_per_beat / 960.;
+        let at = |tick: f32| egui::pos2(lane.left() + tick * px, lane.bottom() - 6.);
+        let grab = if start_edge {
+            at(3_840.) + egui::vec2(2., 0.)
+        } else {
+            at(4_800.) - egui::vec2(2., 0.)
+        };
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers,
+        };
+        let to = at(to_tick);
+        for events in [
+            vec![egui::Event::PointerMoved(grab)],
+            vec![button(grab, true)],
+            vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::PointerMoved(grab.lerp(to, 0.5)),
+            ],
+            vec![egui::Event::PointerMoved(to)],
+            vec![button(to, false)],
+        ] {
+            frame(&mut view, &mut project, events);
+        }
+        let clip = project.clip(track, clip).unwrap();
+        (clip.start_tick, clip.length_ticks)
+    };
+    let none = egui::Modifiers::NONE;
+    assert_eq!(trim(false, 4_320., none), (3_840, 960), "right edge");
+    assert_eq!(trim(false, 7_600., none), (3_840, 3_840), "outwards snaps");
+    assert_eq!(trim(true, 4_320., none), (3_840, 960), "left edge");
+    // Alt ignores the grid, so a short clip can still be trimmed.
+    let (start, length) = trim(false, 4_320., egui::Modifiers::ALT);
+    assert_eq!(start, 3_840);
+    assert!((440..=520).contains(&length), "{length}");
+    let (start, length) = trim(true, 4_320., egui::Modifiers::ALT);
+    assert_eq!(start + length, 4_800);
+    assert!((440..=520).contains(&length), "{length}");
+}

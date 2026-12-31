@@ -402,19 +402,27 @@ impl TimelineView {
                     && let Some((old_start, length)) = clip.bounds(project, track_id)
                 {
                     let raw = pointer_tick(pos, *rect, px_per_tick);
-                    let tick = if ui.input(|i| i.modifiers.alt) {
+                    let free = ui.input(|i| i.modifiers.alt);
+                    let tick = if free {
                         raw
                     } else {
                         meter.snap(raw, self.snap)
                     };
                     let end = old_start.saturating_add(length);
-                    let min_len = self.snap.ticks(meter.at(old_start)).max(60);
+                    // One grid step, but never more than the clip already is:
+                    // trimming a short clip must not make it longer.
+                    let min_len = if free {
+                        60
+                    } else {
+                        self.snap.ticks(meter.at(old_start)).max(60)
+                    }
+                    .min(length);
                     let (next_start, next_length) = if start {
                         let next = clip
                             .trim_start_tick(
                                 project,
                                 track_id,
-                                tick.min(end.saturating_sub(min_len.min(length))),
+                                tick.min(end.saturating_sub(min_len)),
                             )
                             .unwrap_or(old_start);
                         (next, end.saturating_sub(next).max(1))
