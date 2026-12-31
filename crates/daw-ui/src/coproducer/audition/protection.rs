@@ -434,12 +434,18 @@ fn syncopate(project: &Project, track: u64, [start, end]: [u64; 2]) -> Option<Pr
 }
 
 // Last resort: a new phrase using the song's own rhythm and pitches, with
-// a different articulation for each slot. Keep the ending intact.
-fn variation(base: &Project, [start, end]: [u64; 2], style: usize) -> Option<(Project, String)> {
+// a different articulation for each slot. Keep the ending intact, and leave
+// every track the proposal did not touch alone.
+fn variation(
+    base: &Project,
+    [start, end]: [u64; 2],
+    style: usize,
+    touched: impl Fn(u64) -> bool,
+) -> Option<(Project, String)> {
     let mut result = base.clone();
     let cutoff = end.saturating_sub(((end - start) / 4).min(u64::from(daw_core::PPQ)));
     for t in &mut result.tracks {
-        if t.muted || t.is_frozen() {
+        if t.muted || t.is_frozen() || !touched(t.id) {
             continue;
         }
         let name = t.name.clone();
@@ -496,7 +502,7 @@ fn variation(base: &Project, [start, end]: [u64; 2], style: usize) -> Option<(Pr
     // For audio-only arrangements, shape a contained clip without editing
     // the source file, changing routing or touching a shared automation lane.
     for t in &mut result.tracks {
-        if t.muted || t.is_frozen() {
+        if t.muted || t.is_frozen() || !touched(t.id) {
             continue;
         }
         let name = t.name.clone();
@@ -701,18 +707,19 @@ pub(super) fn verify(
         {
             continue;
         }
-        // Never fabricate an unrelated MIDI edit when repairing an audio-only proposal.
-        let midi_changed = base.tracks.iter().any(|t| {
-            projects[i]
-                .track(t.id)
-                .is_some_and(|other| other.clips != t.clips)
-        });
-        let audio_changed = base.tracks.iter().any(|t| {
-            projects[i]
-                .track(t.id)
-                .is_some_and(|other| other.audio_clips != t.audio_clips)
-        });
-        if audio_changed && !midi_changed {
+        // A repair can only rework notes the proposal wrote. A mix, device or
+        // audio change stays blocked with its reason: notes cannot stand in for it.
+        let rewritten: Vec<u64> = base
+            .tracks
+            .iter()
+            .filter(|t| {
+                projects[i]
+                    .track(t.id)
+                    .is_some_and(|other| other.clips != t.clips)
+            })
+            .map(|t| t.id)
+            .collect();
+        if rewritten.is_empty() {
             continue;
         }
         let changed_kit = base.tracks.iter().any(|t| {
@@ -750,7 +757,9 @@ pub(super) fn verify(
                     )
                 }
                 2 | 3 => continue,
-                _ => match variation(&base, range, i - 1 + attempt - 4) {
+                _ => match variation(&base, range, i - 1 + attempt - 4, |id| {
+                    rewritten.contains(&id)
+                }) {
                     Some(v) => v,
                     None => continue,
                 },
@@ -1056,7 +1065,7 @@ mod tests {
         let range = [3840, 7680];
         let mut fades = std::collections::HashSet::new();
         for style in 0..4 {
-            let (candidate, _) = variation(&base, range, style).unwrap();
+            let (candidate, _) = variation(&base, range, style, |_| true).unwrap();
             assert_eq!(
                 candidate.audio_clip(track, verse),
                 base.audio_clip(track, verse)
@@ -1066,7 +1075,7 @@ mod tests {
             assert!(fades.insert((c.fade_in_ticks, c.fade_out_ticks)));
             assert_eq!(outside(candidate, range), outside(base.clone(), range));
         }
-        assert!(variation(&base, [3840, 5760], 0).is_none());
+        assert!(variation(&base, [3840, 5760], 0, |_| true).is_none());
     }
 
     #[test]
@@ -1263,5 +1272,112 @@ mod tests {
             verdicts[1].repair.is_none(),
             "must not synthesize an unrelated MIDI edit for an audio-only proposal"
         );
+    }
+
+    /// Verifies `proposal` against `base` with a fake renderer: note edits
+    /// sound only inside `range`, fader moves sound everywhere.
+    fn verify_one(base: &Project, proposal: Project, range: [u64; 2]) -> (Project, Verdict) {
+        let dir = tempfile::tempdir().unwrap();
+        let samples = range.map(|tick| base.tempo_map().tick_to_sample(tick, RATE));
+        let mut projects = vec![base.clone(), proposal.clone()];
+        let mut verdicts = verify(
+            &mut projects,
+            &[critique::Brief {
+                focus: None,
+                combination: false,
+                locked_parent: None,
+                exact: false,
+                letter: 'A',
+                goals: vec![],
+                proposal,
+            }],
+            range,
+            None,
+            dir.path(),
+            &AtomicBool::new(false),
+            &|job, _| {
+                let notes: u64 = job
+                    .project
+                    .tracks
+                    .iter()
+                    .flat_map(|t| &t.clips)
+                    .flat_map(|c| &c.notes)
+                    .map(|n| n.start_tick + n.duration_ticks + u64::from(n.velocity))
+                    .sum();
+                let mix: f32 = job.project.tracks.iter().map(|t| t.volume).sum();
+                let mut w = hound::WavWriter::create(
+                    job.args["output_path"].as_str().unwrap(),
+                    hound::WavSpec {
+                        channels: 2,
+                        sample_rate: RATE,
+                        bits_per_sample: 16,
+                        sample_format: hound::SampleFormat::Int,
+                    },
+                )
+                .unwrap();
+                for frame in 0..samples[1] + 64 {
+                    let inside = (samples[0]..samples[1]).contains(&frame);
+                    let level = (mix * 1000.) as i16 + if inside { notes as i16 } else { 0 };
+                    w.write_sample(level).unwrap();
+                    w.write_sample(level).unwrap();
+                }
+                w.finalize().unwrap();
+                Ok(json!({"partial":false}))
+            },
+        )
+        .unwrap();
+        (projects.remove(1), verdicts.remove(1))
+    }
+
+    #[test]
+    fn blocked_mix_or_device_change_is_never_replaced_by_note_edits() {
+        let mut base = Project::default();
+        base.tracks.clear();
+        let keys = base.add_track("Keys").unwrap();
+        let clip = base.add_clip(keys, "Verse", 0, 7_680).unwrap();
+        base.add_note(keys, clip, 60, 90, 3_840, 480).unwrap();
+        let bass = base.add_track("Bass").unwrap();
+        let mut fader = base.clone();
+        fader.track_mut(bass).unwrap().volume = 0.3;
+        let mut master = base.clone();
+        master.master_volume = 0.4;
+        let mut device = base.clone();
+        device
+            .track_mut(bass)
+            .unwrap()
+            .clap_effects
+            .push(daw_core::ClapPluginConfig {
+                plugin_id: "org.overdaw.compressor".into(),
+                ..Default::default()
+            });
+        for proposal in [fader, master, device] {
+            let (after, verdict) = verify_one(&base, proposal.clone(), [3_840, 7_680]);
+            assert!(verdict.blocked.is_some());
+            assert!(
+                verdict.repair.is_none(),
+                "a mix change must stay blocked, not turn into new notes"
+            );
+            assert_eq!(
+                after, proposal,
+                "the preview still holds what was asked for"
+            );
+        }
+    }
+
+    #[test]
+    fn repair_never_varies_a_track_the_proposal_left_alone() {
+        let mut base = Project::default();
+        base.tracks.clear();
+        let keys = base.add_track("Keys").unwrap();
+        let verse = base.add_clip(keys, "Verse", 0, 7_680).unwrap();
+        base.add_note(keys, verse, 60, 90, 3_840, 480).unwrap();
+        let bass = base.add_track("Bass").unwrap();
+        let line = base.add_clip(bass, "Line", 0, 7_680).unwrap();
+        base.add_note(bass, line, 36, 90, 0, 480).unwrap();
+        // Only the bass changes, and only outside the compared bars.
+        let mut proposal = base.clone();
+        proposal.clip_mut(bass, line).unwrap().notes[0].velocity = 40;
+        let (after, _) = verify_one(&base, proposal, [3_840, 7_680]);
+        assert_eq!(after.track(keys), base.track(keys));
     }
 }
