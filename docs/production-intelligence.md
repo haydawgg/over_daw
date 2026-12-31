@@ -8,14 +8,14 @@ The original synchronous bounce shares a 45 s watchdog between the Master and up
 
 The previous musical review combined bounded MIDI and arrangement evidence, 125 ms dry-stem blocks and sampled FFT overlap. The existing desktop already had approval receipts, guarded Apply, Undo, matched playback and audition media validation. The native CLAP framework had a dedicated sidechain connection flag, metering, state and automation. The eval CLI already served the tools over stdio. These are the paths extended here.
 
-The first release baseline on a temporary V7 copy took 46.03 s. It measured 8 of 11 eligible sources. Tracks 1448, 3864 and 1459 were still pending. The Master was complete. A repeat during compilation yielded 6 of 11 in 45.09 s. This reproduces the budget failure with different counts under load.
+The first release baseline on a temporary reference-project copy took 46.03 s. It measured 8 of 11 eligible sources. A few tracks were still pending. The Master was complete. A repeat during compilation yielded 6 of 11 in 45.09 s. This reproduces the budget failure with different counts under load.
 
 ## Implementation log
 
 | Phase | What changed | Verification |
 | --- | --- | --- |
 | 1. Coverage | Session jobs continue over the full selection. Jobs keep bounded checkpoints of measured rows, spectra, listening summaries and Master stats. Explicit tick ranges retain pre-roll. | More than 16 sources, warm vs fresh full graph, changing the stem subset, file replacement at the same byte length, edits, cancellation and resume. |
-| 2. Mix | Up to 16384 aligned 4096-frame FFT windows per tap, 16 bands, mid/side energy, crest and active sub-blocks. Cues have time and bar positions, evidence, confidence, tuning ranges and audition arguments. | Controlled pairs, distorted and bright controls, phase inversion, repeated attack segments and the V7 review. |
+| 2. Mix | Up to 16384 aligned 4096-frame FFT windows per tap, 16 bands, mid/side energy, crest and active sub-blocks. Cues have time and bar positions, evidence, confidence, tuning ranges and audition arguments. | Controlled pairs, distorted and bright controls, phase inversion, repeated attack segments and the reference-project review. |
 | 3. Devices | Stereo dynamic bell with internal or external filtered key, gain reduction meter, attack/hold/release and zero or fixed 5 ms compensated latency. Linked transient shaper. Seven staged workflows reuse existing plug-ins, sends and review. | Detector timing and isolation, unrelated high-band control, lookahead impulse, allocation guards, automation at two block sizes, route cycle rejection and Undo. |
 | 4. Musicianship | Per-instrument attack offsets and quiet hits, repeated bar rhythms, velocity, reference timing, entrances and exits, density, motif reuse, band contrast, vocal occupancy and output headroom. | Intent and reference tests. Synthetic genre cases verify section and voice metadata, measured audio and read-only repeatability. |
 | 5. Sound design | Background native processing from search results or a rendered bus/track. New take folders preserve WAVs and recipes. One Drum Rack variation group supports velocity and round-robin selection. | Seeded outputs, unchanged source bytes, relative paths, rack state and reset, sampler mapping and byte-identical reopened renders. |
@@ -31,18 +31,18 @@ The targeted regression panel has five positive checks (290 Hz competition, cent
 
 The musical controls render native instruments for delayed offbeats in cloud rap, a straight electronic pattern, staggered acoustic-style keys, sparse experimental ambience and a dense 17-source hip-hop arrangement. They use verse markers, vocal intent, group routing, parallel sends and volume lanes. The controls measure implementation behavior. The genre labels are briefs and imply no quality ranking.
 
-## Soft Reset V7 integration
+## Reference-project integration
 
-The project was copied with its media outside the repository. A later save appeared after the first snapshot. The final validation uses a separate copy of that revision for both executables. Source scope covers eleven tracks. Group 2721 and return 3343 can be measured separately. The vocal track remains in coverage even if it carries no audible material in a section.
+The project was copied with its media outside the repository. A later save appeared after the first snapshot. The final validation uses a separate copy of that revision for both executables. Source scope covers eleven tracks. Two groups can be measured separately. The vocal track remains in coverage even if it carries no audible material in a section.
 
 The local integration test performed all audio work in Rust through native processors and MCP tools.
 
 | Operation | Observed result |
 | --- | --- |
-| Slice the supplied cassette-button recording and load three pads on a new rack | 8 WAVs with 20,480 frames in the first |
-| Trim 1360–1880 ms, pitch up seven semitones, filter and load a gated sampler | 24,960 frames |
-| Resample the first Hook bar from strings track 50, stretch 3×, add wow and seeded grains | 265,845 frames |
-| Resample the first two Hook bars from beat bus 2721 with reverse, repitch and seeded grains | 177,231 frames |
+| Slice the supplied recording and load three pads on a new rack | 8 WAVs with 20,480 frames in the first |
+| Trim a region, pitch up seven semitones, filter and load a gated sampler | 24,960 frames |
+| Resample the first hook bar from a strings track, stretch 3×, add wow and seeded grains | 265,845 frames |
+| Resample the first two hook bars from a beat bus with reverse, repitch and seeded grains | 177,231 frames |
 | Play both new instruments, key the melodic layer from the rack with a 5 ms lookahead dynamic bell, save separately and reopen | First-bar float32 WAVs matched byte for byte, including the header, over 708,988 bytes |
 
 The test checks for nonzero signal in the first output of each recipe. It compares the first bar of the edited project across save and reload. The full-song benchmark separately compares serialized analysis reports.
@@ -52,7 +52,7 @@ The test checks for nonzero signal in the first output of each recipe. It compar
 
 Release binaries ran through `overdaw-beat-eval serve` on Windows x64 with an Intel Core i7-12650H. Settings were song, full graph, source scope, musical review, 48 kHz float32 and 0.5 s tail. Cold means a new server session with no application cache. The OS file cache was not flushed. Warm reused the exact settings. Fresh bypassed the application cache. The driver required a complete Master, full coverage, a cache hit only on warm, and identical full serialized reports on all three passes.
 
-| Current V7 snapshot | Measured | Wall time | Worker | CPU time | CPU, one core = 100% | Process peak MiB | MCP calls including polls |
+| Reference-project snapshot | Measured | Wall time | Worker | CPU time | CPU, one core = 100% | Process peak MiB | MCP calls including polls |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Original synchronous tool, no build load | 8/11 | 45.08 s | — | 44.00 s | 97.6% | 273.3 | 1 |
 | Original synchronous tool, during build | 1/11 | 45.12 s | — | 44.19 s | 97.9% | 273.3 | 1 |
@@ -60,7 +60,7 @@ Release binaries ran through `overdaw-beat-eval serve` on Windows x64 with an In
 | Background warm | 11/11 | 0.34 s | 0.14 s | 0.28 s | 82.7% | 320.9 | 4 |
 | Background fresh | 11/11 | 73.66 s | 73.08 s | 111.73 s | 151.7% | 322.9 | 43 |
 
-All five Masters measured −8.2 dBFS peak and −23.1 integrated LUFS with no omissions. The newer snapshot included added delay and reverb on the keys and reverb on the beat bus. The copy's project hash and all 131 files under Audio matched their originals at validation. The earlier project snapshot measured −7.9 dBFS and −23.5 LUFS. Do not infer a mix improvement across the two snapshots.
+All five Masters measured roughly −8.2 dBFS peak and −23.1 integrated LUFS with no omissions. The newer snapshot included added delay and reverb on the keys and reverb on the beat bus. The copy's project hash and all 131 files under Audio matched their originals at validation. The earlier project snapshot measured slightly lower. Do not infer a mix improvement across the two snapshots.
 
 These are individual local observations. Both baseline repeats exhausted the time budget. The three background passes overlapped a release build. The baseline stopped on budget. Its elapsed time measures a smaller workload. It cannot establish a speed ratio for complete analysis. For an equal-work comparison on the **earlier** snapshot, sequential background analysis took 89.82 s cold at 283.4 MiB peak. Bounded parallelism and FFT reuse brought that to 59.71 s at 323.9 MiB peak, about 34% less elapsed time. Warm took 0.27 s and a fresh check 61.62 s. Up to three independent native renders run concurrently when the graph, host and frame budget permit.
 
@@ -68,24 +68,26 @@ Peak working set is the process high-water mark, so warm inherits the cold peak.
 
 ### Listening map from the current snapshot
 
+A representative selection of the report's taps, with the evidence and listening question it produced. Times, track assignments and bands come from the reference project.
+
 | Song time | Tracks | Evidence and listening question |
 | --- | --- | --- |
-| 51.285–51.371 s | 1 | A 19.9 dB crest with 79.3% above 2 kHz, strongest band 6–10 kHz. Does this cassette hit need its sharp edge? |
-| 62.976–63.061 s | 52 | 8.6 dB estimated mono loss. Does the chime still read on one speaker? |
-| 64.512–64.939 s | 50, 51 | Nine aligned windows in 500–800 Hz. Do strings and shimmer still have separate roles? |
-| 65.579–66.261 s | 51, 52 | Fifteen aligned windows in 500–800 Hz. Is the shimmer meant to carry the chime? |
-| 68.821–68.907 s | 46 | 9.1 dB estimated mono loss. Check whether the keys keep their center. |
-| 131.413–131.840 s | 52, 46 | Nine aligned windows in 320–400 Hz, final level gap 4.6 dB and minimum band share 57.4%. Try a small keyed bell on the chimes if the keys lose definition. |
+| a sharp transient | a drum track | A 19.9 dB crest with 79.3% above 2 kHz, strongest band 6–10 kHz. Does this transient need its sharp edge? |
+| a later passage | a chime track | 8.6 dB estimated mono loss. Does the chime still read on one speaker? |
+| a sustained passage | two melodic tracks | Nine aligned windows in 500–800 Hz. Do strings and shimmer still have separate roles? |
+| the following bars | two melodic tracks | Fifteen aligned windows in 500–800 Hz. Is the shimmer meant to carry the chime? |
+| a later passage | a keys track | 9.1 dB estimated mono loss. Check whether the keys keep their center. |
+| near the end | two tracks | Nine aligned windows in 320–400 Hz, final level gap 4.6 dB and minimum band share 57.4%. Try a small keyed bell on the chimes if the keys lose definition. |
 
 These observations concern isolated taps. None establishes an audible defect. The analysis made no edits to an original project.
 
 ### A reversible edit on a third disposable file
 
-I remeasured ticks 268800 through 276480 (two bars) with full DSP history and only tracks 52 and 46 selected for stem diagnostics. On this test file alone, I staged and applied a dynamic cut on the chimes keyed by the keys. A fresh render of the same passage isolated the change.
+I remeasured a two-bar range with full DSP history and only the two relevant tracks selected for stem diagnostics. On this test file alone, I staged and applied a dynamic cut on the chimes keyed by the keys. A fresh render of the same passage isolated the change.
 
 ```text
-analysis_job({"action":"start","start_tick":268800,"end_tick":276480,"tail_secs":0,"stem_track_ids":[52,46],"stem_render_mode":"full_graph","fresh":true})
-stage_mix({"workflow":"duck","trigger_track":46,"target_track":52,"frequency_hz":[320,400],"key_hz":358,"threshold_db":-48,"maximum_reduction_db":2.5,"attack_ms":2,"hold_ms":20,"release_ms":110})
+analysis_job({"action":"start","start_tick":<tick>,"end_tick":<tick>,"tail_secs":0,"stem_track_ids":[<chime>,"<keys>"],"stem_render_mode":"full_graph","fresh":true})
+stage_mix({"workflow":"duck","trigger_track":<keys>,"target_track":<chime>,"frequency_hz":[320,400],"key_hz":358,"threshold_db":-48,"maximum_reduction_db":2.5,"attack_ms":2,"hold_ms":20,"release_ms":110})
 ```
 
 | Measurement | Before | With proposed cut |
@@ -97,11 +99,11 @@ stage_mix({"workflow":"duck","trigger_track":46,"target_track":52,"frequency_hz"
 | Shared spectral distribution over 76 co-active windows | 39.1% | 38.6% |
 | Cues | Low-mid competition and mono loss | Mono loss |
 
-The low-mid rule stopped firing while the stereo question remained. There was a small increase in true peak. Undo restored the entire original report on a third fresh full-graph measurement. The trial used 176 calls with 350 ms polling, including nine essential operations (three starts, three results, stage, apply and undo). This is a candidate to audition. Only the desktop regression exercised matched monitoring. The V7 experiment used headless source measurements and made no subjective listening judgment.
+The low-mid rule stopped firing while the stereo question remained. There was a small increase in true peak. Undo restored the entire original report on a third fresh full-graph measurement. The trial used 176 calls with 350 ms polling, including nine essential operations (three starts, three results, stage, apply and undo). This is a candidate to audition. Only the desktop regression exercised matched monitoring. The reference-project experiment used headless source measurements and made no subjective listening judgment.
 
 ## Reproduce the checks
 
-Use PowerShell 7 from the repository. Replace the example paths with disposable copies. Keep their relative media subdirectories intact. The benchmark opens the real headless MCP server. Its baseline mode creates a WAV. The opt-in cassette test creates new assets and a uniquely named edited project in the temporary folder.
+Use PowerShell 7 from the repository. Replace the example paths with disposable copies. Keep their relative media subdirectories intact. The benchmark opens the real headless MCP server. Its baseline mode creates a WAV. The opt-in local test creates new assets and a uniquely named edited project in the temporary folder.
 
 ```powershell
 cargo fmt --all -- --check
@@ -111,24 +113,24 @@ cargo test -p daw-plugins --release --lib
 cargo test -p daw-plugins --release dynamics_block_budget -- --ignored --nocapture
 cargo build --release -p daw-ui -p daw-engine -p daw-eval --bins
 
-$env:OVERDAW_V7_COPY = 'C:\scratch\v7.overdaw.json'
+$env:OVERDAW_REFERENCE_COPY = 'C:\scratch\reference.overdaw.json'
 # Copy the mechanical recording as deck.wav beside the temporary project.
-cargo test -p daw-mcp local_cassette_and_hook -- --ignored --nocapture
+cargo test -p daw-mcp local_reference_project -- --ignored --nocapture
 
 # Use the pre-change executable from 7c7da8f for the first call.
-./scripts/production-benchmark.ps1 -Project $env:OVERDAW_V7_COPY -Exe 'C:\scratch\baseline.exe' -Baseline
-./scripts/production-benchmark.ps1 -Project $env:OVERDAW_V7_COPY -Exe 'C:\odw\target\release\overdaw-beat-eval.exe' -ShowCues
+./scripts/production-benchmark.ps1 -Project $env:OVERDAW_REFERENCE_COPY -Exe 'C:\scratch\baseline.exe' -Baseline
+./scripts/production-benchmark.ps1 -Project $env:OVERDAW_REFERENCE_COPY -Exe 'C:\odw\target\release\overdaw-beat-eval.exe' -ShowCues
 ```
 
 ### Test results and playback timing
 
-The five-crate debug suite passed 1,992 tests with 14 ignored. The optimized device suite passed 86 tests with one timing probe ignored. The local V7 integration and that timing probe also passed when run explicitly. Formatting, whitespace checks and Clippy with warnings denied passed. The allocation guard dependency previously hid its test allocator in release mode. The test dependency now keeps it enabled.
+The five-crate debug suite passed 1,992 tests with 14 ignored. The optimized device suite passed 86 tests with one timing probe ignored. The local reference-project integration and that timing probe also passed when run explicitly. Formatting, whitespace checks and Clippy with warnings denied passed. The allocation guard dependency previously hid its test allocator in release mode. The test dependency now keeps it enabled.
 
 On the i7-12650H the optimized probe ran 20,000 stereo blocks after 100 warmups. A 5 ms lookahead EQ with a changing frequency, external key and transient shaper at 48 kHz took 20.4 µs median, 27.7 µs at p99 and 118.5 µs worst for 128 frames. Zero blocks exceeded 2,667 µs in that run. The test checks finite output. Separate debug tests guard against allocations, check signal continuity on a controlled sweep and compare 64-frame and 1024-frame results. This measures the two kernels in process. A hardware interface, operating system audio driver, other devices and simultaneous recording can add latency or dropouts.
 
 ## Release verification
 
-The local Windows x64 default-feature bundle contains the desktop executable, isolated plug-in host, headless evaluator, benchmark driver, guide and this report. The tested evaluator was copied byte for byte into the bundle. A second link of the same build produced an identical executable code section. The packaged desktop launched in non-activated capture mode using temporary settings, produced a 1280 × 800 framebuffer and exited successfully. The packaged desktop bounce worker also loaded the separate edited V7 file and rendered a complete 48 kHz float32 loop with 88,615 frames, −14.9 dBFS sample peak and no Master omissions. This is a local build, without an installer or optional neural models.
+The local Windows x64 default-feature bundle contains the desktop executable, isolated plug-in host, headless evaluator, benchmark driver, guide and this report. The tested evaluator was copied byte for byte into the bundle. A second link of the same build produced an identical executable code section. The packaged desktop launched in non-activated capture mode using temporary settings, produced a 1280 × 800 framebuffer and exited successfully. The packaged desktop bounce worker also loaded the separate edited reference file and rendered a complete 48 kHz float32 loop with 88,615 frames, −14.9 dBFS sample peak and no Master omissions. This is a local build, without an installer or optional neural models.
 
 ## Remaining limitations and next steps
 

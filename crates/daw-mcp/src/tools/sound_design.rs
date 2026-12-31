@@ -668,9 +668,9 @@ mod tests {
         assert_eq!(bounce(&h.project), bounce(&restored));
     }
     #[test]
-    #[ignore = "Requires temporary copies of V7 and the cassette recording"]
-    fn local_cassette_and_hook() {
-        let path = PathBuf::from(std::env::var_os("OVERDAW_V7_COPY").unwrap());
+    #[ignore = "Requires a temporary copy of a reference project and the deck recording"]
+    fn local_reference_project() {
+        let path = PathBuf::from(std::env::var_os("OVERDAW_REFERENCE_COPY").unwrap());
         let deck = path.with_file_name("deck.wav");
         let mut h = TestHost::default();
         h.project = Project::load_from_file(&path).unwrap();
@@ -787,7 +787,7 @@ mod tests {
             "saved project changed the loop render"
         );
         println!(
-            "Reopened V7 with mapped samples + 5 ms dynamic EQ matched {} bytes",
+            "Reopened the reference project with mapped samples + 5 ms dynamic EQ matched {} bytes",
             a.len()
         );
         for v in [&cuts, &key, &texture, &take] {
