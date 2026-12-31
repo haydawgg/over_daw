@@ -600,6 +600,113 @@ fn straight_sketches_start_every_note_on_a_sixteenth() {
 }
 
 #[test]
+fn develop_motif_carries_its_key_pressure_from_a_later_loop_pass() {
+    use daw_core::MidiControlKind::{ControlChange, PolyPressure};
+    let (mut h, track, _, _) = setup();
+    let src = h.project.add_clip(track, "Loop", 120, 2200).unwrap();
+    let c = h.project.clip_mut(track, src).unwrap();
+    c.looped = true;
+    c.loop_length_ticks = Some(960);
+    for (start, key) in [(0, 60), (160, 67), (330, 63), (590, 65)] {
+        h.project.add_note(track, src, key, 83, start, 140).unwrap();
+    }
+    for (kind, tick, val, channel) in [
+        (PolyPressure(60), 35, 109, Some(0)),
+        (PolyPressure(65), 650, 88, None),
+        (PolyPressure(60), 35, 38, Some(1)), // foreign channel
+        (PolyPressure(60), 140, 50, None),   // release boundary
+        (ControlChange(1), 35, 67, None),    // shared channel controller
+    ] {
+        h.project
+            .add_control_point_with_channel(track, src, kind, tick, val, channel)
+            .unwrap();
+    }
+    let dest = h.project.add_clip(track, "Answer", 5000, 3000).unwrap();
+    let args = json!({"track":track,"target_clip_id":dest,"source_tick":1080,"target_tick":5200,
+        "transpose":2,"double_time_span":true,"final_pitch":78});
+    let before = h.project.clone();
+    let staged = call_tool(&mut h, "develop_motif", &args).unwrap();
+    assert_eq!(h.project, before);
+    assert_eq!(staged["copied_key_pressure_points"], 2);
+    let answer = h
+        .preview
+        .as_ref()
+        .unwrap()
+        .projects()
+        .1
+        .clip(track, dest)
+        .unwrap();
+    let controls: Vec<_> = answer
+        .control_events
+        .iter()
+        .map(|p| (p.tick, p.kind, p.value, p.channel))
+        .collect();
+    assert_eq!(
+        controls,
+        [
+            (270, PolyPressure(62), 109, Some(0)),
+            (1500, PolyPressure(78), 88, None)
+        ]
+    );
+    assert_eq!(answer.notes.len(), 4);
+    // An orphan control in the answer is not ours to overwrite.
+    h.project
+        .add_control_point(track, dest, PolyPressure(62), 270, 40)
+        .unwrap();
+    let occupied = h.project.clone();
+    assert!(call_tool(&mut h, "develop_motif", &args).is_err());
+    assert_eq!(h.project, occupied);
+}
+
+#[test]
+fn develop_motif_wont_guess_which_of_two_held_keys_owns_pressure() {
+    use daw_core::MidiControlKind::PolyPressure;
+    let (mut h, t, _, _) = setup();
+    let src = h.project.add_clip(t, "Lead", 0, 1880).unwrap();
+    let dst = h.project.add_clip(t, "Answer", 3840, 2400).unwrap();
+    for (at, key, gate) in [
+        (90, 62, 390),
+        (300, 62, 320),
+        (680, 72, 200),
+        (1040, 67, 360),
+        (1490, 70, 185),
+    ] {
+        h.project.add_note(t, src, key, 85, at, gate).unwrap();
+    }
+    let shared = h
+        .project
+        .add_control_point_with_channel(t, src, PolyPressure(62), 375, 107, Some(0))
+        .unwrap();
+    let args =
+        json!({"track":t,"target_clip_id":dst,"source_tick":300,"target_tick":3900,"transpose":5});
+    let before = h.project.clone();
+    let error = call_tool(&mut h, "develop_motif", &args).unwrap_err();
+    assert!(error.contains("share key pressure"), "{error}");
+    assert_eq!(before, h.project);
+    assert!(h.preview.is_none());
+    // Same overlapping notes; pressure after the first gate ends has one owner.
+    h.project.delete_control_points(t, src, &[shared]);
+    h.project
+        .add_control_point(t, src, PolyPressure(62), 520, 107)
+        .unwrap();
+    assert_eq!(
+        call_tool(&mut h, "develop_motif", &args).unwrap()["copied_key_pressure_points"],
+        1
+    );
+    // An already-held voice on a sibling clip shares that key, too.
+    let sibling = h.project.add_clip(t, "Other take", 50, 1500).unwrap();
+    h.project.add_note(t, sibling, 62, 85, 0, 535).unwrap();
+    let error = call_tool(&mut h, "develop_motif", &args).unwrap_err();
+    assert!(error.contains("share key pressure"), "{error}");
+    h.project.clip_mut(t, sibling).unwrap().muted = true;
+    assert!(call_tool(&mut h, "develop_motif", &args).is_ok());
+    let other = h.project.clip_mut(t, sibling).unwrap();
+    other.muted = false;
+    other.notes[0].channel = Some(5);
+    assert!(call_tool(&mut h, "develop_motif", &args).is_ok());
+}
+
+#[test]
 fn musical_memory_and_development_follow_real_returns_and_keep_backing() {
     let (mut h, t, _, b) = setup();
     let c = h.project.add_clip(t, "Hook", 0, 11520).unwrap();
@@ -700,6 +807,59 @@ fn activity_tracks_holds_and_drums_and_plans_a_two_beat_break() {
     );
     assert_eq!(before, h.project);
     assert!(h.preview.is_none());
+}
+
+#[test]
+fn a_windowed_section_keeps_crossing_layers_without_inventing_an_attack() {
+    let (mut h, t, _, _) = setup();
+    // A 4/4 opening followed by 3/4. Inspect just that first 3/4 bar,
+    // whose second beat is marked. Both a held note and a recording span it.
+    h.project.signature_points.push(daw_core::SignaturePoint {
+        tick: 3840,
+        signature: TimeSignature {
+            numerator: 3,
+            denominator: 4,
+        },
+    });
+    let marker = h.project.add_section(4800, "Across");
+    let c = h.project.add_clip(t, "Long phrase", 0, 9600).unwrap();
+    h.project.add_note(t, c, 53, 78, 3300, 3900).unwrap();
+    let audio = h.project.add_track("Air").unwrap();
+    h.project
+        .add_audio_clip(audio, "Bow", "bow.wav", 3500, 3600)
+        .unwrap();
+    let edge = h.project.add_track("Elsewhere").unwrap();
+    let e = h.project.add_clip(edge, "Outside", 0, 9600).unwrap();
+    h.project.add_note(edge, e, 51, 80, 1920, 1920).unwrap();
+    h.project.add_note(edge, e, 56, 80, 6720, 120).unwrap();
+    let snapshot = h.project.clone();
+    let args = json!({"start_bar":2,"bars":1});
+    let full = call_tool(&mut h, "analyze_energy_curve", &json!({})).unwrap();
+    let expected: Vec<_> = full["curve"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["bar"] == 2)
+        .cloned()
+        .collect();
+    let window = call_tool(&mut h, "analyze_energy_curve", &args).unwrap();
+    assert_eq!(window["curve"], json!(expected));
+    assert_eq!(expected.len(), 2);
+    for s in &expected {
+        assert_eq!(
+            (s["layers"].as_u64(), s["attacks"].as_u64()),
+            (Some(2), Some(0))
+        );
+        assert_eq!(s["energy"], 2.0);
+    }
+    let structure = call_tool(&mut h, "analyze_song_structure", &args).unwrap();
+    assert_eq!(structure["sections"][1]["tracks"], json!([t, audio]));
+    let mut plan_args = args;
+    plan_args["marker_id"] = json!(marker);
+    plan_args["goal"] = json!("release");
+    let plan = call_tool(&mut h, "plan_arrangement", &plan_args).unwrap();
+    assert_eq!(plan["plan"]["candidate_tracks"], json!([t, audio]));
+    assert_eq!(h.project, snapshot);
 }
 
 #[test]

@@ -688,7 +688,10 @@ on unsaved songs. Enabling the journal and approving decisions stay local.
    absolute source tick and an empty destination on the same track. Choose a
    plain, unlooped MIDI destination without takes or trims. The source needs
    four separate, single-note entrances on one channel within two bars.
-   Omit pitch edits for percussion. The tool keeps the other proposals.
+   Note-owned polyphonic aftertouch follows each copied key, including a
+   transposed or stretched landing. Shared channel controls stay where they
+   were; an ambiguous pressure gesture is not overwritten. Omit pitch edits
+   for percussion. The tool keeps the other proposals.
 
 The five read tools accept an optional numeric `track`, one-based `start_bar`
 and 1–256 `bars`. A window covers up to 128 section spans. Check `more` and
@@ -973,7 +976,7 @@ load_sampler_instrument({"track_id":85,"sample_path":"<new sample path>","root_n
 | Input choice | Either `sources`, an array of 1–8 authorized same-rate files mixed equally from frame zero, or positive integer `track_id` with integer `start_tick` and exclusive `end_tick`. A native track, group or return tap includes its history and omits Master processing. Each job allows 4 million input frames in total and 4 million output frames in total. |
 | Selection | `trim_start_ms` and exclusive `trim_end_ms` are positions in 0–120000. `slice` is boolean, `sensitivity` 0–1 and `max_slices` an integer 1–16. A limit keeps the earliest slices. `fade_in_ms` and `fade_out_ms` are 0–10000 per output. |
 | Time and pitch | Boolean `reverse`, `stretch` duration factor 0.125–8, `pitch_semitones` −24–24 and additional repitch ramp `pitch_end_semitones` −24–24. Repitch modulation can exhaust the source early. |
-| Movement | `drift_cents` and `wow_cents` 0–200, `flutter_cents` 0–100, `grain_ms` 5–500, `scatter_ms` 0–2000. Scatter defaults to half a grain when grain length is supplied. With only scatter, length defaults to 50 ms. Integer `seed` 0–4294967295 defaults to 1. |
+| Movement | `drift_cents` and `wow_cents` 0–200, `flutter_cents` 0–100, `grain_ms` 5–500, `scatter_ms` 0–2000. Scatter defaults to half a grain when grain length is supplied. With only positive scatter, length defaults to 50 ms. Explicit zero scatter bypasses the grain stage, including when a grain size is present; an exhausted repitched source stays silent. Integer `seed` 0–4294967295 defaults to 1. |
 | Color | Integer `bits` 2–24 and `rate_divisor` 1–64 for sample and hold. Optional `lowpass_hz` 20–20000, `q` 0.2–12. Filtering runs at the original sample rate, before sample-and-hold. |
 
 Each successful take has a unique `OverDAW-take-*` folder with WAVs and `recipe.json`. Track renders also keep `source.wav`. Keep the folder with the project. Recipes describe the settings and input locations. Copy external inputs separately to reproduce a recipe on another machine. To revise a take, start a new job with the updated settings.

@@ -356,23 +356,32 @@ fn notes(
             edits.push(n);
         }
     }
-    // Moving only one note of a repeated pitch must not turn clean releases
-    // into overlapping gates. Compare original neighbours in playback order.
+    // Existing same-key overlaps are legal (recorded layers and retriggers).
+    // A shorter, nested note can hide an older, longer release from a
+    // neighbour-only check. Compare against every originally clear gate
+    // without a quadratic scan of the clip. Some devices share channels.
     let by_id: HashMap<_, _> = edits.iter().map(|n| (n.id, n)).collect();
+    let after = |n: &MidiNote| by_id.get(&n.id).copied().copied().unwrap_or(*n);
     let mut ordered: Vec<_> = c.notes.iter().collect();
     ordered.sort_by_key(|n| (n.pitch, n.start_tick));
-    for pair in ordered.windows(2) {
-        let (a, b) = (pair[0], pair[1]);
-        if a.pitch != b.pitch {
+    for key in ordered.chunk_by(|a, b| a.pitch == b.pitch) {
+        if key.len() < 2 {
             continue;
         }
-        let x = by_id.get(&a.id).copied().unwrap_or(a);
-        let y = by_id.get(&b.id).copied().unwrap_or(b);
-        if x.start_tick > y.start_tick
-            || (a.start_tick.saturating_add(a.duration_ticks) <= b.start_tick
-                && x.start_tick.saturating_add(x.duration_ticks) > y.start_tick)
-        {
-            return Err("That timing would cross or overlap repeated pitches. Try less intensity or shorter gates.".into());
+        let mut releases = key.to_vec();
+        releases.sort_unstable_by_key(|n| n.end_tick());
+        let mut releases = releases.into_iter().peekable();
+        let mut latest_end = 0;
+        let mut previous_start = 0;
+        for &old in key {
+            while let Some(n) = releases.next_if(|n| n.end_tick() <= old.start_tick) {
+                latest_end = latest_end.max(after(n).end_tick());
+            }
+            let start = after(old).start_tick;
+            if start < previous_start || start < latest_end {
+                return Err("That timing would cross or overlap repeated pitches. Try less intensity or shorter gates.".into());
+            }
+            previous_start = start;
         }
     }
     Ok((edits, held))
@@ -697,6 +706,50 @@ mod tests {
         let notes = &h.project.clip(b, line).unwrap().notes;
         assert_eq!((notes[0].start_tick, notes[0].duration_ticks), (720, 90));
         assert_eq!((notes[1].start_tick, notes[1].duration_ticks), (960, 120));
+    }
+
+    #[test]
+    fn tight_cannot_move_a_new_attack_inside_a_nonadjacent_held_gate() {
+        let mut h = TestHost::default();
+        let t = h.project.add_track("Reed").unwrap();
+        let c = h.project.add_clip(t, "Layered strikes", 0, 3840).unwrap();
+        let outer = h.project.add_note(t, c, 46, 74, 0, 255).unwrap();
+        h.project.add_note(t, c, 46, 50, 95, 80).unwrap();
+        let last = h.project.add_note(t, c, 46, 106, 267, 733).unwrap();
+        let args = json!({"feel":"tight","parts":[{"track":t,"clip_id":c,
+            "role":"bass","note_ids":[last]}]});
+        let before = h.project.clone();
+        assert!(
+            call_tool(&mut h, "stage_performance", &args)
+                .unwrap_err()
+                .contains("overlap")
+        );
+        assert_eq!(h.project, before);
+        // The same pre-existing nesting is harmless when the old release
+        // lands exactly on the tightened attack (a half-open gate).
+        h.project
+            .clip_mut(t, c)
+            .unwrap()
+            .notes
+            .iter_mut()
+            .find(|n| n.id == outer)
+            .unwrap()
+            .duration_ticks = 240;
+        let p = call_tool(&mut h, "stage_performance", &args).unwrap();
+        call_tool(
+            &mut h,
+            "apply_preview",
+            &json!({"preview_id":p["preview_id"]}),
+        )
+        .unwrap();
+        let notes = &h.project.clip(t, c).unwrap().notes;
+        assert_eq!(
+            notes
+                .iter()
+                .map(|n| (n.start_tick, n.duration_ticks))
+                .collect::<Vec<_>>(),
+            [(0, 240), (95, 80), (240, 733)]
+        );
     }
 
     #[test]

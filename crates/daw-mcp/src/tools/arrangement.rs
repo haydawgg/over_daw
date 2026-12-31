@@ -19,6 +19,8 @@ struct Attack {
     velocity: u8,
     until: u64,
     recorded_channel: Option<u8>,
+    clip_index: usize,
+    source_start: u64,
 }
 
 #[derive(Default)]
@@ -66,7 +68,7 @@ fn inspect_range(
     let allowance = (*request_budget).min(WORK_PER_TRACK);
     let mut budget = allowance;
     if !t.is_frozen() {
-        for c in &t.clips {
+        for (clip_index, c) in t.clips.iter().enumerate() {
             if budget == 0 {
                 w.clipped = true;
                 break;
@@ -112,6 +114,8 @@ fn inspect_range(
                 } else {
                     w.attacks.push(Attack {
                         tick: at,
+                        clip_index,
+                        source_start: n.start_tick,
                         velocity: n.velocity,
                         until: stop,
                         recorded_channel: n.channel,

@@ -95,6 +95,51 @@ fn note_tick_aliases_do_not_multiply_by_ppq_and_glide_is_atomic() {
 }
 
 #[test]
+fn a_glide_resets_before_an_adjoining_note_but_not_before_an_overlap() {
+    let mut h = empty();
+    let t = h.project.add_track("Reeds").unwrap();
+    let c = h.project.add_clip(t, "Joined phrase", 0, 2880).unwrap();
+    let lead = h.project.add_note(t, c, 64, 88, 0, 1440).unwrap();
+    let next = h.project.add_note(t, c, 71, 86, 1440, 740).unwrap();
+    let args = json!({"track_id":t,"clip_id":c,"note_id":lead,"semitones":-2,
+                      "duration_ticks":480,"curve":"linear","steps":4});
+    let before = h.project.clone();
+    let p = call(&mut h, "write_pitch_glide", args.clone()).unwrap();
+    assert_eq!(h.project, before);
+    apply(&mut h, &p);
+    let clip = h.project.clip(t, c).unwrap();
+    assert_eq!(clip.notes, before.clip(t, c).unwrap().notes);
+    assert_eq!(
+        clip.control_events
+            .iter()
+            .map(|e| (e.tick, e.value))
+            .collect::<Vec<_>>(),
+        [
+            (960, 0),
+            (1119, -2731),
+            (1279, -5461),
+            (1439, -8192),
+            (1440, 0)
+        ]
+    );
+    call(&mut h, "undo", json!({})).unwrap();
+    assert_eq!(h.project, before);
+    call(
+        &mut h,
+        "edit_midi_notes",
+        json!({"track":t,"clip":c,"note_ids":[next],"start_tick":1439}),
+    )
+    .unwrap();
+    let overlapping = h.project.clone();
+    assert!(
+        call(&mut h, "write_pitch_glide", args)
+            .unwrap_err()
+            .contains("overlaps")
+    );
+    assert_eq!(h.project, overlapping);
+}
+
+#[test]
 fn glide_rejects_a_note_held_from_the_previous_repeat() {
     let mut h = empty();
     let t = h.project.add_track("Lead").unwrap();
