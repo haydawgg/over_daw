@@ -90,6 +90,33 @@ impl<const AHEAD: bool> Kernel for DynamicEq<AHEAD> {
             self.source[i] = [clean(l[i]), clean(r[i])];
         }
     }
+    fn tail_frames(&self, p: &[f32]) -> u32 {
+        // Lookahead is already reported as latency. No band signal is mixed
+        // when the cut is flat; a just-disabled cut may still be releasing.
+        if p[3] == 0. && self.reduction == 0. {
+            return 0;
+        }
+        // A driven SVF can ring after its input stops, including while the
+        // external key is silent. Bound the poles over the current AND target
+        // settings so an automated last-block frequency jump cannot crop it.
+        let (f0, f1) = self.control[0].bounds(p[0]);
+        let (q0, q1) = self.control[1].bounds(p[1]);
+        let clamp = |f: f32| f.max(10.).min(self.rate * 0.49);
+        let edge = clamp(f0).min(self.rate * 0.5 - clamp(f1));
+        let x = std::f64::consts::TAU * f64::from(edge) / f64::from(self.rate);
+        // For the bilinear SVF the underdamped pole radius satisfies
+        // -ln(r) >= sin(w)/(2Q); for the slower real pole, >= Q*sin(w).
+        // sin(w) = sin(x) >= x - x³/6 for the folded frequency x in [0,π/2].
+        // Use the slower damping endpoint and reserve 120 dB of decay.
+        let q_factor = if q0 < 0.5 {
+            (2. * q1).max(1. / q0)
+        } else {
+            2. * q1
+        };
+        let sin_lower = x * (1. - x * x / 6.);
+        (2. + (6. * std::f64::consts::LN_10 * f64::from(q_factor) / sin_lower).ceil()) as u32
+    }
+
     fn publish_meter(&self) -> u32 {
         self.reduction.to_bits()
     }
@@ -318,6 +345,92 @@ mod tests {
             times.iter().filter(|&&t| t > 2_666_666).count()
         );
     }
+    fn verify_duck_tail<const AHEAD: bool>(rate: f32) {
+        let mut eq = DynamicEq::<AHEAD>::new(rate, 256);
+        let mut p = eq_params();
+        p[..7].copy_from_slice(&[46.25, 14.0, -60.0, 13.0, 1.5, 190.0, 540.0]);
+        let mut pos = 0;
+        for _ in 0..(rate as usize / 256) {
+            let mut left: [f32; 256] = std::array::from_fn(|i| {
+                0.5 * (std::f32::consts::TAU * 46.25 * (pos + i) as f32 / rate).sin()
+            });
+            pos += left.len();
+            let mut right = left;
+            eq.render(&p, &mut left, &mut right);
+        }
+        let advertised = eq.tail_frames(&p) as usize;
+        let mut last = 0;
+        // In a lookahead device, compensated latency is drained separately.
+        let latency = DynamicEq::<AHEAD>::latency_samples(rate) as usize;
+        for block in 0..(rate as usize * 3 / 256) {
+            let mut left = [0.; 256];
+            let mut right = left;
+            eq.render(&p, &mut left, &mut right);
+            if let Some(i) = left.iter().rposition(|x| x.abs() > 1.0 / 65536.0) {
+                last = block * 256 + i + 1;
+            }
+        }
+        assert!(
+            last > rate as usize / 8,
+            "expected a measurable post-input ring"
+        );
+        assert!(
+            last <= latency + advertised,
+            "audible frame {last} beyond budget {advertised} at {rate} Hz"
+        );
+        assert!(advertised < rate as usize * 3);
+        eq.reset();
+        p[3] = 0.;
+        assert_eq!(eq.tail_frames(&p), 0, "a flat device needs no padding");
+    }
+
+    #[test]
+    fn dynamic_duck_tail_covers_the_measured_ring() {
+        for rate in [44_100.0, 48_000.0, 96_000.0] {
+            verify_duck_tail::<false>(rate);
+            verify_duck_tail::<true>(rate);
+        }
+    }
+
+    #[test]
+    fn dynamic_duck_tail_tracks_a_still_ringing_automated_band() {
+        let rate = 48_000.;
+        let mut eq = DynamicEq::<false>::new(rate, 512);
+        let mut p = eq_params();
+        p[..7].copy_from_slice(&[46.25, 14., -60., 14., 1., 190., 540.]);
+        let mut left: Vec<f32> = (0..8192)
+            .map(|i| 0.8 * (std::f32::consts::TAU * 46.25 * i as f32 / rate).sin())
+            .collect();
+        let mut right = left.clone();
+        eq.render(&p, &mut left, &mut right);
+        let ringing = eq.tail_frames(&p);
+        p[0] = 3900.;
+        p[1] = 1.;
+        p[3] = 0.;
+        assert_no_alloc::assert_no_alloc(|| {
+            assert_eq!(eq.tail_frames(&p), ringing);
+        });
+        eq.reset();
+        assert_eq!(eq.tail_frames(&p), 0);
+        p[3] = 6.;
+        // Near-Nyquist frequencies approach a long-lived pole on the other
+        // side of the unit circle. At Q below 0.5, test the slower real pole.
+        let mut low_rate = DynamicEq::<false>::new(8000., 512);
+        p[0] = 18_000.;
+        p[1] = 0.2;
+        let bound = low_rate.tail_frames(&p);
+        let mut x = [0.; 512];
+        x[511] = 1.;
+        let mut y = x;
+        low_rate.render(&p, &mut x, &mut y);
+        assert!(bound > 0 && bound < 8000);
+        let mut x = vec![0.; 8000];
+        let mut y = x.clone();
+        low_rate.render(&p, &mut x, &mut y);
+        assert!(x.iter().any(|v| v.abs() > 1. / 65536.));
+        assert!(x[bound as usize..].iter().all(|v| v.abs() < 1. / 65536.));
+    }
+
     fn eq_params() -> Vec<f32> {
         DynamicEq::<false>::INFO
             .params

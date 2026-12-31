@@ -124,24 +124,50 @@ pub fn parse_position(value: &Value, meter: &SignatureMap) -> Result<u64, String
         return beats_to_ticks(beats, meter);
     }
     if let Some(obj) = value.as_object() {
-        if let Some(ticks) = obj.get("ticks").and_then(Value::as_u64) {
+        if obj.is_empty() {
+            return Err(
+                "A position needs ticks or a musical coordinate (e.g. {\"bar\": 1})".into(),
+            );
+        }
+        let field = |name: &str| {
+            obj.get(name)
+                .map(|v| {
+                    v.as_u64()
+                        .ok_or_else(|| format!("Position {name} must be a nonnegative integer"))
+                })
+                .transpose()
+        };
+        if let Some(ticks) = field("ticks")? {
+            if obj.len() != 1 {
+                return Err(
+                    "Use ticks alone, or use a bar/beat position; do not mix coordinates".into(),
+                );
+            }
             return Ok(ticks);
         }
-        let bar = obj.get("bar").and_then(Value::as_u64).unwrap_or(1);
-        let beat = obj.get("beat").and_then(Value::as_u64).unwrap_or(1);
+        if let Some(key) = obj
+            .keys()
+            .find(|k| !matches!(k.as_str(), "bar" | "beat" | "sixteenth" | "tick"))
+        {
+            return Err(format!(
+                "Unknown position field {key}. Use ticks or bar/beat/sixteenth/tick."
+            ));
+        }
+        let bar = field("bar")?.unwrap_or(1);
+        let beat = field("beat")?.unwrap_or(1);
         if bar == 0 || beat == 0 {
             return Err("bar and beat in position objects are 1-based".to_owned());
         }
         let bar_start = meter.bar_tick(bar - 1);
         let sig = meter.at(bar_start);
         let mut tick = bar_start.saturating_add((beat - 1).saturating_mul(sig.ticks_per_beat()));
-        if let Some(sub) = obj.get("sixteenth").and_then(Value::as_u64) {
+        if let Some(sub) = field("sixteenth")? {
             if sub == 0 {
                 return Err("sixteenth in position objects is 1-based".to_owned());
             }
             tick = tick.saturating_add((sub - 1).saturating_mul(TICKS));
         }
-        if let Some(sub_tick) = obj.get("tick").and_then(Value::as_u64) {
+        if let Some(sub_tick) = field("tick")? {
             tick = tick.saturating_add(sub_tick);
         }
         return checked_bar(meter, bar, tick);
@@ -347,8 +373,16 @@ fn beats_to_ticks(beats: f64, meter: &SignatureMap) -> Result<u64, String> {
     let whole = beats.floor() as u64;
     let frac = beats - whole as f64;
     let base = meter.beat_tick(whole);
-    let beat_ticks = meter.at(base).ticks_per_beat();
-    Ok(base.saturating_add((frac * beat_ticks as f64).round() as u64))
+    if frac == 0.0 {
+        return Ok(base);
+    }
+    // The ruler counts the shortened beat before an off-grid meter change
+    // as one beat. Interpolate between the same boundaries as whole beat
+    // positions, or a pickup at 5.75 beats can land *after* beat 6.
+    let width = meter
+        .beat_tick(whole.saturating_add(1))
+        .saturating_sub(base);
+    Ok(base.saturating_add((frac * width as f64).round() as u64))
 }
 
 fn bars_to_ticks(bars: f64, meter: &SignatureMap) -> Result<u64, String> {
@@ -621,6 +655,34 @@ mod tests {
     }
 
     #[test]
+    fn malformed_position_objects_never_fall_back_to_the_downbeat() {
+        let meter = SignatureMap::new(TimeSignature::FOUR_FOUR, &[]);
+        use serde_json::json;
+        for bad in [
+            json!({"bar": "5"}),
+            json!({"ticks": -1}),
+            json!({"ticks": "19200"}),
+            json!({"beat": null}),
+            json!({"sixteenth": 1.5}),
+            json!({"tick": false}),
+            json!({"seconds": 2}),
+            json!({}),
+            json!({"ticks": 0, "bar": 5}),
+            json!({"bar": 1, "beet": 3}),
+        ] {
+            assert!(parse_position(&bad, &meter).is_err(), "{bad}");
+        }
+        for (address, expected) in [
+            (json!({"bar": 5}), 15360),
+            (json!({"beat": 2}), 960),
+            (json!({"sixteenth": 2, "tick": 7}), 247),
+            (json!({"ticks": 0}), 0),
+        ] {
+            assert_eq!(parse_position(&address, &meter).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn parses_pitches_and_formats_standard_octaves() {
         for (note, expected) in [
             ("C##4", 62),
@@ -678,6 +740,44 @@ mod tests {
         assert_eq!(
             parse_duration(&Value::from("1/4."), &meter, 0).unwrap(),
             1440
+        );
+    }
+
+    #[test]
+    fn fractional_beat_positions_stay_between_actual_beat_boundaries() {
+        // The opening 5/4 bar is followed by a 360-tick pickup. The next
+        // downbeat (beat 6 counting from zero) resets the grid to 7/8.
+        let meter = SignatureMap::new(
+            TimeSignature {
+                numerator: 5,
+                denominator: 4,
+            },
+            &[daw_core::SignaturePoint {
+                tick: 5160,
+                signature: TimeSignature {
+                    numerator: 7,
+                    denominator: 8,
+                },
+            }],
+        );
+        for (pos, expected) in [
+            (4.5, 4320),
+            (5.0, 4800),
+            (5.25, 4890),
+            (5.5, 4980),
+            (5.75, 5070),
+            (6.0, 5160),
+            (6.5, 5400),
+        ] {
+            for input in [Value::from(pos), Value::from(format!("{pos} beats"))] {
+                assert_eq!(parse_position(&input, &meter).unwrap(), expected, "{input}");
+            }
+        }
+        // A duration in beats still uses the note value at its onset,
+        // irrespective of a later meter marker that resets the bar ruler.
+        assert_eq!(
+            parse_duration(&Value::from(0.75), &meter, 4800).unwrap(),
+            720
         );
     }
 
