@@ -4097,6 +4097,43 @@ fn automation_batch_move_preserves_curves_without_double_shift() {
 }
 
 #[test]
+fn moving_adjacent_clips_keeps_the_ramp_across_the_join_in_both_orders() {
+    for reverse in [false, true] {
+        let mut p = Project::demo_4bar();
+        let t = p.tracks[0].id;
+        let lane = &mut p.tracks[0].volume_automation;
+        lane.insert_point(0, 0.2);
+        lane.insert_point(840, 0.9);
+        lane.points[0].curve = 0.7;
+        let before = lane.clone();
+        let mut moves = [(t, t, 0, 480, 960), (t, t, 480, 960, 960)];
+        if reverse {
+            moves.reverse();
+        }
+        p.carry_automation_batch(&moves);
+        let lane = &p.tracks[0].volume_automation;
+        for tick in 0..960 {
+            let error = lane.value_at(960 + tick).unwrap() - before.value_at(tick).unwrap();
+            assert!(error.abs() < 1e-6, "tick {tick}, error {error}");
+        }
+    }
+}
+
+#[test]
+fn moving_disjoint_spans_samples_the_same_original_ramp() {
+    let mut p = Project::demo_4bar();
+    let src = p.tracks[0].id;
+    let dst = p.add_track("Destination").unwrap();
+    let lane = &mut p.tracks[0].volume_automation;
+    lane.insert_point(0, 0.);
+    lane.insert_point(1920, 1.);
+    p.carry_automation_batch(&[(src, dst, 0, 480, 0), (src, dst, 960, 1440, 0)]);
+    let moved = &p.track(dst).unwrap().volume_automation;
+    assert_eq!(moved.value_at(960), Some(0.5));
+    assert_eq!(moved.value_at(1200), Some(0.625));
+}
+
+#[test]
 fn param_automation_transfer_requires_same_plugin_on_destination() {
     fn cfg_with_plugin(id: &str) -> ClapPluginConfig {
         ClapPluginConfig {

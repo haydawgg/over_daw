@@ -351,6 +351,35 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_refuses_stacked_or_differently_retimed_microphones_atomically() {
+        for collision in [true, false] {
+            let (mut p, tracks, ids) = linked_pair();
+            if collision {
+                for t in tracks {
+                    p.add_audio_clip(t, "Next", "next.wav", 4800, 3840).unwrap();
+                }
+            } else {
+                p.tempo_points.push(daw_core::TempoPoint {
+                    tick: 4800,
+                    bpm: 60.,
+                });
+                p.audio_clip_mut(tracks[0], ids[0]).unwrap().follow_tempo = true;
+            }
+            p.tracks[0].volume_automation.insert_point(1200, 0.5);
+            let before = p.clone();
+            let mut view = TimelineView::default();
+            let clip = SelectedClip::Audio(ids[1]);
+            view.selection = vec![(tracks[1], clip)];
+            view.auto_follow = true;
+            let out = run_action(&mut view, &mut p, ClipAction::Duplicate, tracks[1], clip, 0);
+            assert!(out.status.unwrap().contains("linked recording"));
+            assert_eq!(p, before);
+            assert_eq!(view.selection, vec![(tracks[1], clip)]);
+            assert_eq!(p.linked_audio_members(tracks[0], ids[0]).unwrap().len(), 2);
+        }
+    }
+
+    #[test]
     fn split_selects_every_right_piece_so_delete_keeps_takes_aligned() {
         let (mut p, tracks, ids) = linked_pair();
         let mut view = TimelineView::default();

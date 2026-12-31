@@ -188,31 +188,7 @@ impl Project {
         span_end: u64,
         delta_ticks: i64,
     ) {
-        let mut new_lanes = std::collections::HashMap::new();
-        let allowed = self.transferable_param_keys(
-            from_track,
-            to_track,
-            span_start,
-            span_end,
-            &mut new_lanes,
-        );
-        let mut new_send_lanes = std::collections::HashMap::new();
-        let allowed_sends = self.transferable_send_ids(
-            from_track,
-            to_track,
-            span_start,
-            span_end,
-            &mut new_send_lanes,
-        );
-        let moved = self.take_automation_in_span_filtered(
-            from_track,
-            span_start,
-            span_end,
-            delta_ticks,
-            (from_track != to_track).then_some(&allowed),
-            (from_track != to_track).then_some(&allowed_sends),
-        );
-        self.insert_automation_points(to_track, moved);
+        self.carry_automation_batch(&[(from_track, to_track, span_start, span_end, delta_ticks)]);
     }
 
     /// Parameter-lane keys that may move `from_track -> to_track` for points
@@ -256,7 +232,7 @@ impl Project {
             if src_plugin.is_none() || src_plugin != dst_plugin {
                 continue;
             }
-            if dst_keys.contains(&key) {
+            if dst_keys.contains(&key) || projected.contains(&key) {
                 allowed.insert(key);
                 continue;
             }
@@ -313,6 +289,7 @@ impl Project {
                 .send_automation
                 .iter()
                 .any(|existing| existing.return_id == return_id)
+                || projected.contains(&return_id)
             {
                 allowed.insert(return_id);
                 continue;
@@ -338,8 +315,23 @@ impl Project {
             std::collections::HashMap::new();
         let mut new_send_lanes: std::collections::HashMap<u64, HashSet<u64>> =
             std::collections::HashMap::new();
-        let mut staged: Vec<(u64, Vec<AutomationTransfer>)> = Vec::new();
-        for &(from_track, to_track, span_start, span_end, delta_ticks) in moves {
+        // A shared clip edge inside one move is not a cut in the curve.
+        // Merge touching/overlapping spans so even a curved ramp crossing
+        // that edge travels intact, in either selection order.
+        let mut spans = moves.to_vec();
+        spans.sort_unstable_by_key(|&(from, to, start, _, delta)| (from, to, delta, start));
+        spans.dedup_by(|next, prev| {
+            let (from, to, start, end, delta) = *next;
+            let (prev_from, prev_to, _, prev_end, prev_delta) = prev;
+            if (from, to, delta) == (*prev_from, *prev_to, *prev_delta) && start <= *prev_end {
+                *prev_end = (*prev_end).max(end);
+                true
+            } else {
+                false
+            }
+        });
+        let mut staged = Vec::with_capacity(spans.len());
+        for &(from_track, to_track, span_start, span_end, delta_ticks) in &spans {
             let allowed = self.transferable_param_keys(
                 from_track,
                 to_track,
@@ -354,7 +346,7 @@ impl Project {
                 span_end,
                 &mut new_send_lanes,
             );
-            let points = self.take_automation_in_span_filtered(
+            let points = self.automation_in_span(
                 from_track,
                 span_start,
                 span_end,
@@ -363,6 +355,17 @@ impl Project {
                 (from_track != to_track).then_some(&allowed_sends),
             );
             staged.push((to_track, points));
+        }
+        // Even disjoint moves may sample the same sparse ramp. Read every
+        // span from the original lanes before draining any source points.
+        for (&(from, _, start, end, _), (_, points)) in spans.iter().zip(&staged) {
+            if let Some(track) = self.track_mut(from) {
+                for group in points.chunk_by(|a, b| a.key == b.key) {
+                    if let Some(lane) = Self::automation_lane_for_key(track, &group[0].key) {
+                        lane.points.retain(|p| !(start..end).contains(&p.tick));
+                    }
+                }
+            }
         }
         for (to_track, points) in staged {
             self.insert_automation_points(to_track, points);
@@ -397,42 +400,8 @@ impl Project {
         span_end: u64,
         delta_ticks: i64,
     ) {
-        let Some(track) = self.track(from_track) else {
-            return;
-        };
-        let mut copied: Vec<AutomationTransfer> = Vec::new();
-        let mut collect = |lane: &AutomationLane, key: AutoLaneKey, template: Option<ParamLane>| {
-            for point in Self::span_automation_points(lane, span_start, span_end, delta_ticks) {
-                copied.push(AutomationTransfer {
-                    key: key.clone(),
-                    template: template.clone(),
-                    enabled: lane.enabled,
-                    point,
-                    source_track: from_track,
-                });
-            }
-        };
-        collect(&track.volume_automation, AutoLaneKey::Volume, None);
-        collect(&track.pan_automation, AutoLaneKey::Pan, None);
-        for send in &track.send_automation {
-            collect(
-                &send.lane,
-                AutoLaneKey::Send {
-                    return_id: send.return_id,
-                },
-                None,
-            );
-        }
-        for param in &track.param_automation {
-            collect(
-                &param.lane,
-                AutoLaneKey::Param {
-                    slot: param.slot,
-                    param_id: param.param_id,
-                },
-                Some(param.clone()),
-            );
-        }
+        let mut copied =
+            self.automation_in_span(from_track, span_start, span_end, delta_ticks, None, None);
         // Only clear a destination lane if its replacement can land.
         copied.retain(|transfer| self.accepts_automation(to_track, transfer));
         let dest_start = span_start.saturating_add_signed(delta_ticks);
@@ -488,18 +457,14 @@ impl Project {
         span_end: u64,
         delta_ticks: i64,
     ) -> Vec<AutomationTransfer> {
-        self.take_automation_in_span_filtered(
-            from_track,
-            span_start,
-            span_end,
-            delta_ticks,
-            None,
-            None,
-        )
+        let points =
+            self.automation_in_span(from_track, span_start, span_end, delta_ticks, None, None);
+        self.remove_automation_in_span(from_track, span_start, span_end);
+        points
     }
 
-    fn take_automation_in_span_filtered(
-        &mut self,
+    fn automation_in_span(
+        &self,
         from_track: u64,
         span_start: u64,
         span_end: u64,
@@ -507,101 +472,51 @@ impl Project {
         allowed_params: Option<&HashSet<(u8, u32)>>,
         allowed_sends: Option<&HashSet<u64>>,
     ) -> Vec<AutomationTransfer> {
-        let mut moved = Vec::new();
-        let Some(track) = self.track_mut(from_track) else {
-            return moved;
+        let Some(track) = self.track(from_track) else {
+            return Vec::new();
         };
-        #[allow(clippy::too_many_arguments)]
-        fn take(
-            lane: &mut AutomationLane,
-            key: AutoLaneKey,
-            template: Option<ParamLane>,
-            span_start: u64,
-            span_end: u64,
-            delta_ticks: i64,
-            source_track: u64,
-            out: &mut Vec<AutomationTransfer>,
-        ) {
-            let enabled = lane.enabled;
-            let points = Project::span_automation_points(lane, span_start, span_end, delta_ticks);
-            for point in points {
-                out.push(AutomationTransfer {
+        let mut copied: Vec<AutomationTransfer> = Vec::new();
+        let mut collect = |lane: &AutomationLane, key: AutoLaneKey, template: Option<ParamLane>| {
+            for point in Self::span_automation_points(lane, span_start, span_end, delta_ticks) {
+                copied.push(AutomationTransfer {
                     key: key.clone(),
                     template: template.clone(),
-                    enabled,
+                    enabled: lane.enabled,
                     point,
-                    source_track,
+                    source_track: from_track,
                 });
             }
-            lane.points
-                .retain(|point| !(span_start..span_end).contains(&point.tick));
-        }
-        take(
-            &mut track.volume_automation,
-            AutoLaneKey::Volume,
-            None,
-            span_start,
-            span_end,
-            delta_ticks,
-            from_track,
-            &mut moved,
-        );
-        take(
-            &mut track.pan_automation,
-            AutoLaneKey::Pan,
-            None,
-            span_start,
-            span_end,
-            delta_ticks,
-            from_track,
-            &mut moved,
-        );
-        for send in &mut track.send_automation {
-            // Send lanes the destination cannot accept (return target,
-            // routing cycle, or lane capacity — preflighted by
-            // `transferable_send_ids`) stay on the source instead of
-            // being drained and then dropped by the insert.
-            if let Some(allowed) = allowed_sends
-                && !allowed.contains(&send.return_id)
-            {
+        };
+        collect(&track.volume_automation, AutoLaneKey::Volume, None);
+        collect(&track.pan_automation, AutoLaneKey::Pan, None);
+        for send in &track.send_automation {
+            if allowed_sends.is_some_and(|allowed| !allowed.contains(&send.return_id)) {
                 continue;
             }
-            take(
-                &mut send.lane,
+            collect(
+                &send.lane,
                 AutoLaneKey::Send {
                     return_id: send.return_id,
                 },
                 None,
-                span_start,
-                span_end,
-                delta_ticks,
-                from_track,
-                &mut moved,
             );
         }
-        for param in &mut track.param_automation {
-            if let Some(allowed) = allowed_params
-                && !allowed.contains(&(param.slot, param.param_id))
+        for param in &track.param_automation {
+            if allowed_params
+                .is_some_and(|allowed| !allowed.contains(&(param.slot, param.param_id)))
             {
                 continue;
             }
-            let key = AutoLaneKey::Param {
-                slot: param.slot,
-                param_id: param.param_id,
-            };
-            let template = param.clone();
-            take(
-                &mut param.lane,
-                key,
-                Some(template),
-                span_start,
-                span_end,
-                delta_ticks,
-                from_track,
-                &mut moved,
+            collect(
+                &param.lane,
+                AutoLaneKey::Param {
+                    slot: param.slot,
+                    param_id: param.param_id,
+                },
+                Some(param.clone()),
             );
         }
-        moved
+        copied
     }
 
     pub fn insert_automation_points(&mut self, to_track: u64, points: Vec<AutomationTransfer>) {

@@ -58,37 +58,6 @@ pub(super) struct SlipMember {
     pub(super) warp_markers: Vec<daw_core::WarpMarker>,
 }
 
-/// Test linked copies on a trial project: a stacked destination or a tempo
-/// change that retimes the microphones differently could break later edits.
-fn copy_drop(
-    project: &mut Project,
-    group: &[ClipRef],
-    tick: u64,
-    track_delta: i64,
-    follow: bool,
-    linked: bool,
-) -> Result<Vec<ClipRef>, &'static str> {
-    let mut trial = linked.then(|| project.clone());
-    let copies = clipboard::drag_copy_clips(
-        trial.as_mut().unwrap_or(project),
-        group,
-        tick,
-        track_delta,
-        follow,
-    )?;
-    if let Some(trial) = trial {
-        for &(track, clip) in &copies {
-            if let SelectedClip::Audio(id) = clip
-                && members(&trial, track, id).is_none()
-            {
-                return Err("Copy needs a clear, aligned position for every linked recording.");
-            }
-        }
-        *project = trial;
-    }
-    Ok(copies)
-}
-
 impl TimelineView {
     pub(super) fn handle_lane_drag(
         &mut self,
@@ -356,13 +325,12 @@ impl TimelineView {
                     if release && fits {
                         if copy {
                             let first = earliest.saturating_add_signed(tick_delta);
-                            match copy_drop(
+                            match clipboard::drag_copy_clips(
                                 project,
                                 &group,
                                 first,
                                 track_delta,
                                 self.auto_follow,
-                                linked,
                             ) {
                                 Ok(copies) => {
                                     // The grabbed clip need not be first in the group.

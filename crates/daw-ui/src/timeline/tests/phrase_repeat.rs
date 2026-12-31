@@ -330,3 +330,42 @@ fn phrase_repeat_render_comparison() {
             == std::fs::read(dir.join("manual.wav")).unwrap()
     );
 }
+
+#[test]
+fn phrase_repeat_keeps_original_volume_and_replays_sparse_curves() {
+    for sparse in [false, true] {
+        let mut p = crate::empty_project();
+        let t = p.tracks[0].id;
+        let id = p.add_clip(t, "Keys", 240, 960).unwrap();
+        let group = [(t, SelectedClip::Midi(id))];
+        let lane = &mut p.tracks[0].volume_automation;
+        lane.enabled = true;
+        lane.insert_point(0, 0.2);
+        if !sparse {
+            lane.insert_point(360, 0.3);
+            lane.insert_point(840, 0.9);
+        }
+        lane.insert_point(4800, 0.7);
+        for point in &mut lane.points {
+            point.curve = 0.6;
+        }
+        let before = lane.clone();
+        Plan::new(&p, &group, Extent::Drag(2880))
+            .unwrap()
+            .commit(&mut p, &group, true)
+            .unwrap();
+        let lane = &p.tracks[0].volume_automation;
+        for tick in 0..4800 {
+            let source = if (1200..4080).contains(&tick) {
+                240 + (tick - 1200) % 960
+            } else {
+                tick
+            };
+            let error = lane.value_at(tick).unwrap() - before.value_at(source).unwrap();
+            assert!(
+                error.abs() < 0.00003,
+                "sparse={sparse}, tick={tick}, error={error}"
+            );
+        }
+    }
+}
