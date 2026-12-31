@@ -357,9 +357,10 @@ pub(crate) fn load(spec: &LoadSpec) -> Result<(Vst3Main, Box<Vst3Audio>, LoadRep
     } else {
         prepare_sidechain(hosted, &config, true)?
     };
-    // Restore only once the plug-in knows its sample rate and block size, as
-    // the Windows/macOS bridge does: LSP's VST3s crash (SIGFPE, SIGSEGV)
-    // when given a state before setupProcessing.
+    // Restore only once the plug-in knows its sample rate and block size:
+    // LSP's VST3s crash (SIGFPE, SIGSEGV) when given a state before
+    // setupProcessing. The Windows/macOS helper restores before preparing, so
+    // there the vendored plughost-formats sets the plug-in up first.
     if let Some(blob) = spec.state.as_deref().filter(|blob| !blob.is_empty()) {
         let state = PluginState::from_bytes(blob)
             .map_err(|err| format!("saved VST3 state is unreadable: {err}"))?;

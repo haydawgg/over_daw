@@ -248,3 +248,45 @@ fn isolated_clap_instrument_and_state() {
     );
     local.deactivate_node(node);
 }
+
+#[test]
+#[ignore = "requires the vst3 crate's gain example and the helper"]
+fn gain_bridge_catches_up_after_falling_behind_without_a_reload() {
+    let (mut loaded, mut node) = LoadedClapPlugin::load_configured(
+        &fixture("Gain.vst3", None),
+        ClapPluginRole::Effect(0),
+        48000,
+        8192,
+        None,
+        Some(256),
+    )
+    .unwrap();
+    let resync = |loaded: &LoadedClapPlugin| {
+        let MainInstance::Remote(remote) = &loaded.instance else {
+            unreachable!()
+        };
+        let status = remote.chain.lock().unwrap().realtime_status();
+        status.is_some_and(|s| s.resync)
+    };
+    // Blocks far faster than real time: the helper runs out of lanes.
+    let (mut l, mut r) = ([0.; 256], [0.; 256]);
+    for _ in 0..100_000 {
+        node.process_block(&[0.5; 256], &[0.5; 256], &mut l, &mut r, 256, None);
+        if resync(&loaded) {
+            break;
+        }
+    }
+    assert!(resync(&loaded), "the helper never fell behind");
+    let MainInstance::Remote(remote) = &mut loaded.instance else {
+        unreachable!()
+    };
+    remote.last_poll = Instant::now() - Duration::from_secs(1);
+    loaded.poll_main_thread();
+    assert!(!loaded.child_exited());
+    assert!(!resync(&loaded), "the poll resynchronized it");
+    assert!(
+        !loaded.take_reload_requested(),
+        "the delay did not change, so the plug-in must keep running"
+    );
+    loaded.deactivate_node(node);
+}

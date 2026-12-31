@@ -416,9 +416,13 @@ impl Plugin {
         let component = MemoryStream::from_bytes(state.component(), kind);
         let result = {
             let mut engine = lock(&self.engine);
+            let unprepared = engine.prepared.is_none();
             let result = {
                 let instance = engine.instance()?;
                 instance.handler.take_pending();
+                if unprepared {
+                    super::engine::set_up_unprepared(instance);
+                }
                 // SAFETY: a ComPtr keeps the interface alive, and the stream is this host's own,
                 // alive across the call.
                 unsafe { instance.component.setState(stream_ptr(&component)) }

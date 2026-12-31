@@ -522,8 +522,26 @@ pub(crate) fn tail(processor: &ComPtr<IAudioProcessor>) -> Tail {
     }
 }
 
-/// The processing setup of a flush while unprepared. No audio is processed.
+/// The processing setup of a flush or a state restore while unprepared. No audio is processed.
 const FLUSH_SETUP: (f64, i32) = (48_000.0, 512);
+
+/// Tells an unprepared plugin a sample rate and block size, without activating it. Some plugins
+/// (LSP's) crash or refuse a state that arrives before their first `setupProcessing`; preparing
+/// sets the real values up afterwards. A plugin that rejects this setup is left as it was.
+pub(super) fn set_up_unprepared(instance: &Instance) {
+    // SAFETY: a ComPtr keeps the interface alive, and the setup is a local.
+    let _ = unsafe { instance.processor.setupProcessing(&mut flush_setup()) };
+}
+
+fn flush_setup() -> ProcessSetup {
+    let (sample_rate, max_block_size) = FLUSH_SETUP;
+    ProcessSetup {
+        processMode: int32(ProcessModes_::kOffline),
+        symbolicSampleSize: int32(SymbolicSampleSizes_::kSample32),
+        maxSamplesPerBlock: max_block_size,
+        sampleRate: sample_rate,
+    }
+}
 
 /// Delivers pending edits to an unprepared plugin the way the SDK's validator flushes: activated
 /// on its current buses for one process call without audio buffers, then deactivated.
@@ -534,13 +552,7 @@ fn flush_inactive(instance: &Instance, parameters: &ParameterCache) -> Result<()
     let events = ComWrapper::new(EventList::new(limit)?);
     let output_events = ComWrapper::new(OutputEventList::new()?);
     let processor = &instance.processor;
-    let (sample_rate, max_block_size) = FLUSH_SETUP;
-    let mut setup = ProcessSetup {
-        processMode: int32(ProcessModes_::kOffline),
-        symbolicSampleSize: int32(SymbolicSampleSizes_::kSample32),
-        maxSamplesPerBlock: max_block_size,
-        sampleRate: sample_rate,
-    };
+    let mut setup = flush_setup();
     // SAFETY: a ComPtr keeps the interface alive, and `setup` is a local.
     let result = unsafe { processor.setupProcessing(&mut setup) };
     if result != kResultOk {
@@ -563,7 +575,7 @@ fn flush_inactive(instance: &Instance, parameters: &ParameterCache) -> Result<()
     for &(id, value) in &sent {
         changes.push(id, 0, value);
     }
-    let mut context = process_context(sample_rate, 0);
+    let mut context = process_context(FLUSH_SETUP.0, 0);
     let mut data = ProcessData {
         processMode: setup.processMode,
         symbolicSampleSize: setup.symbolicSampleSize,

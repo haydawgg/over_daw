@@ -21,6 +21,10 @@ Linux VST3 hosting, used only inside `overdaw-plugin-host` (see
   - `Plugin::has_editor` (the probe).
   - `Plugin::show_parameter` sets the controller's value only, for automation
     the processor already has.
+  - `Plugin::restore` calls `setupProcessing` first when the plug-in is not
+    prepared (`set_up_unprepared` in `src/vst3/engine.rs`). plughost-helper
+    restores into a fresh, unprepared instance on Windows and macOS, and LSP's
+    VST3s crash on a state given before `setupProcessing`.
 
 The same plug-in (with an X11 view that uses the run loop) is exercised end
 to end by the `vst3_*` tests in
