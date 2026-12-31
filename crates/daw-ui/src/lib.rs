@@ -59,6 +59,7 @@ mod project_files;
 mod punch;
 mod recording;
 mod recording_journal;
+mod recording_tempo;
 mod reference;
 mod reliability;
 mod sample_browser;
@@ -336,6 +337,7 @@ struct DawApp {
     track_render: Option<track_render::TrackRenderJob>,
     clip_process: Option<clip_process::ClipProcessJob>,
     strip_silence: Option<strip_silence::StripSilence>,
+    recording_tempo: recording_tempo::RecordingTempo,
     audio_to_midi: audio_to_midi::AudioToMidiPanel,
     #[cfg(feature = "youtube")]
     youtube_import: youtube_import::YouTubeImport,
@@ -517,6 +519,7 @@ impl DawApp {
             track_render: None,
             clip_process: None,
             strip_silence: None,
+            recording_tempo: recording_tempo::RecordingTempo::default(),
             audio_to_midi: audio_to_midi::AudioToMidiPanel::default(),
             #[cfg(feature = "youtube")]
             youtube_import: youtube_import::YouTubeImport::default(),
@@ -928,6 +931,7 @@ impl eframe::App for DawApp {
         // drain again so Touch/Latch writes from its sliders land same-frame.
         self.drain_auto_write_requests(ui_time, frame_before.as_ref());
         self.draw_shortcuts_window(&ctx);
+        self.draw_recording_tempo(&ctx, ui_time);
         self.draw_guide_window(&ctx, ui_time);
         self.draw_appearance_window(&ctx);
         self.draw_ideas_window(&ctx, ui_time);

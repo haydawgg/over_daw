@@ -89,6 +89,7 @@ pub(crate) enum Escape {
 pub(crate) enum Window {
     Inspector,
     Tempo,
+    RecordingTempo,
     Reliability,
     Settings,
     Plugin,
@@ -108,6 +109,7 @@ impl Window {
             Self::CoProducer => egui::Id::unique("Co-Producer MCP"),
             Self::Inspector => egui::Id::unique("Track Inspector"),
             Self::Tempo => egui::Id::unique("arrangement_tempo_change"),
+            Self::RecordingTempo => egui::Id::unique("Tempo from Recording"),
             Self::Reliability => egui::Id::unique("Session reliability"),
             Self::Settings => egui::Id::unique("Audio & MIDI Settings"),
             Self::Plugin => egui::Id::NULL.with("clap_plugin_editor_window"),
@@ -138,7 +140,7 @@ pub(crate) enum Modal {
 /// but still allows transport shortcuts while auditioning a sound.
 struct ModalStack {
     foreground: Option<Modal>,
-    windows: [(Window, bool); 13],
+    windows: [(Window, bool); 14],
 }
 
 impl ModalStack {
@@ -174,6 +176,7 @@ impl ModalStack {
                 ),
                 (Window::Reliability, app.reliability.open),
                 (Window::Settings, app.layout.show_audio_settings),
+                (Window::RecordingTempo, app.recording_tempo.open),
                 (Window::Plugin, app.clap.editor_slot.is_some()),
                 (Window::Shortcuts, app.layout.show_shortcuts),
                 (Window::Guide, app.layout.show_guide),
@@ -201,6 +204,7 @@ impl ModalStack {
                         w,
                         Window::Plugin
                             | Window::Inspector
+                            | Window::RecordingTempo
                             | Window::CoProducer
                             | Window::SongLab
                             | Window::Ideas
@@ -354,6 +358,7 @@ impl DawApp {
         match pass.window {
             Some(Window::Reliability) => self.reliability.open = false,
             Some(Window::Settings) => self.layout.show_audio_settings = false,
+            Some(Window::RecordingTempo) => self.recording_tempo.open = false,
             Some(Window::Shortcuts) => self.layout.show_shortcuts = false,
             Some(Window::CoProducer) => self.coproducer.toggle_panel(),
             Some(Window::Guide) => self.layout.show_guide = false,
