@@ -218,12 +218,12 @@ impl DawApp {
             theme::Size::Small,
         );
         let locked = self.recording.timing_locked();
-        if ui
-            .checkbox(
-                &mut self.samples.preset_settings.auto_preview,
-                "Auto preview",
-            )
-            .changed()
+        if crate::theme::checkbox(
+            ui,
+            &mut self.samples.preset_settings.auto_preview,
+            "Auto preview",
+        )
+        .changed()
         {
             self.stop_sample_preview();
         }

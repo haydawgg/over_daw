@@ -739,8 +739,7 @@ impl DawApp {
             };
             ui.colored_label(status.1, format!("● {}", status.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .checkbox(&mut self.coproducer.enabled, "Allow AI clients")
+                if crate::theme::checkbox(ui, &mut self.coproducer.enabled, "Allow AI clients")
                     .changed()
                 {
                     if self.coproducer.enabled {

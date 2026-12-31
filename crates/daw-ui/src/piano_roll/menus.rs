@@ -26,7 +26,7 @@ impl PianoRollView {
         let mut remove = None;
         let mut add = false;
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut self.show_raw_values, "Raw ticks/MIDI");
+            crate::theme::checkbox(ui, &mut self.show_raw_values, "Raw ticks/MIDI");
             if !clip.notes.is_empty() {
                 let label_of = |index: usize| {
                     let note = &clip.notes[index];

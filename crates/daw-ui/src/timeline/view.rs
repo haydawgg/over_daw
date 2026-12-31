@@ -355,7 +355,7 @@ impl TimelineView {
                                 zoom = 1.0 / 1.25;
                             }
                             fit = ui.button("Zoom to Fit").clicked();
-                            ui.checkbox(&mut self.follow_playhead, "Follow Playhead");
+                            crate::theme::checkbox(ui, &mut self.follow_playhead, "Follow Playhead");
                             ui.separator();
                         }
                         ui.label(theme::micro_heading("Track height"));

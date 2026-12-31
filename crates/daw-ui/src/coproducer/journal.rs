@@ -175,7 +175,7 @@ impl DawApp {
                     ui.colored_label(theme::role::DANGER, e);
                 }
                 ui.separator();
-                ui.checkbox(&mut v.include, "Include journal in portable copy");
+                crate::theme::checkbox(ui, &mut v.include, "Include journal in portable copy");
                 if let Some(rx) = &v.export {
                     if let Ok(status) = rx.try_recv() {
                         v.status = status;

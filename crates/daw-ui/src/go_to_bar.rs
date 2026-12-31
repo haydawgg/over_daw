@@ -114,24 +114,23 @@ impl DawApp {
                         }
                     }
                 };
-                ui.horizontal(|ui| {
+                theme::footer(ui, |ui| {
+                    let go = ui.add_enabled(target.is_some(), theme::Button::primary("Go · Enter"));
+                    if go.clicked()
+                        || (field.has_focus() && crate::key_pressed_once(ui, egui::Key::Enter))
+                    {
+                        jump = target;
+                    }
                     if ui.add(theme::Button::new("Cancel")).clicked() {
                         ui.close();
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let go =
-                            ui.add_enabled(target.is_some(), theme::Button::primary("Go · Enter"));
-                        if go.clicked()
-                            || (field.has_focus() && crate::key_pressed_once(ui, egui::Key::Enter))
-                        {
-                            jump = target;
-                        }
-                        let region = self.project.transport.loop_region;
-                        if region.enabled && target.is_some_and(|tick| tick >= region.end_tick) {
-                            ui.add(tip("Playback wraps".into(), theme::role::accent()))
-                                .on_hover_text("This position is past the loop. Turn off Loop to play from here.");
-                        }
-                    });
+                    let region = self.project.transport.loop_region;
+                    if region.enabled && target.is_some_and(|tick| tick >= region.end_tick) {
+                        ui.add(tip("Playback wraps".into(), theme::role::accent()))
+                            .on_hover_text(
+                                "This position is past the loop. Turn off Loop to play from here.",
+                            );
+                    }
                 });
             });
         let cancel = self.focus.modal_should_close(&modal, Modal::GoToBar);

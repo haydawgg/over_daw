@@ -227,10 +227,17 @@ pub(crate) fn readout(ui: &mut eframe::egui::Ui, reading: Option<TunerReading>) 
                     .font(egui::FontId::new(20.0, theme::semibold())),
             ),
         );
-        // Leave room for the "+12¢  130.8 Hz" readout so the tuner never makes
-        // the inspector wider than the user set it.
-        let readout_w = 96.0;
-        let meter_w = (ui.available_width() - readout_w).clamp(60.0, 150.0);
+        // Leave room for the longest readout so the tuner never makes the
+        // inspector wider than the user set it.
+        let font = egui::FontId::monospace(12.0);
+        let muted = theme::palette::text_muted();
+        let readout_w = ui
+            .painter()
+            .layout_no_wrap("+50¢  8888.8 Hz".to_owned(), font, muted)
+            .size()
+            .x
+            + ui.spacing().item_spacing.x;
+        let meter_w = (ui.available_width() - readout_w).clamp(36.0, 150.0);
         let (rect, _) = ui.allocate_exact_size(egui::vec2(meter_w, 28.0), egui::Sense::hover());
         let painter = ui.painter_at(rect);
         let mid = rect.center().x;
@@ -357,6 +364,27 @@ mod tests {
         assert_eq!(low_e.note_name(), "E2");
         assert_eq!(TunerReading::from_freq(277.18).unwrap().note_name(), "C♯4");
         assert!(TunerReading::from_freq(0.0).is_none());
+    }
+
+    #[test]
+    fn the_readout_fits_the_narrowest_inspector() {
+        use eframe::egui;
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx);
+        // The panel's smallest width without its margins.
+        let room = 220.0;
+        for freq in [41.2, 130.81, 1_318.5] {
+            let mut used = 0.0;
+            for _ in 0..2 {
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    ui.set_max_width(room);
+                    let reading = TunerReading::from_freq(freq * 1.007);
+                    used = ui.scope(|ui| readout(ui, reading)).response.rect.width();
+                });
+                output.textures_delta.clear();
+            }
+            assert!(used <= room, "{freq} Hz needs {used}");
+        }
     }
 
     #[test]

@@ -295,7 +295,8 @@ impl DawApp {
                     if !overrides.is_empty() {
                         let key = ui.scope_id().with("musical_review");
                         reviewed = ui.data(|d| d.get_temp(key)).unwrap_or(false);
-                        ui.checkbox(
+                        crate::theme::checkbox(
+ ui,
                             &mut reviewed,
                             format!("I reviewed and accept {}", overrides.join(", ")),
                         );

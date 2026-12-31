@@ -515,14 +515,30 @@ impl DawApp {
                                 theme::badge(ui, "INST", theme::role::accent());
                             }
                             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                let id = egui::Id::unique(("inspector_track_name", tid));
+                                let font = egui::FontId::new(15.0, theme::semibold());
+                                let editing = ui.memory(|m| m.has_focus(id));
+                                // A name too long for the row ends in "…" until it is edited.
+                                let mut shown = if editing {
+                                    String::new()
+                                } else {
+                                    theme::fit_label(ui, &track.name, font.clone(), ui.available_width())
+                                };
+                                let cut = !editing && shown != track.name;
+                                let text = if editing { &mut track.name } else { &mut shown };
                                 let rename_resp = ui.add(
-                                    egui::TextEdit::singleline(&mut track.name)
-                                        .id_salt(("inspector_track_name", tid))
-                                        .font(egui::FontId::new(15.0, theme::semibold()))
+                                    egui::TextEdit::singleline(text)
+                                        .id(id)
+                                        .font(font)
                                         .align(egui::Align2::LEFT_CENTER)
                                         .frame(egui::Frame::NONE)
                                         .desired_width(ui.available_width()),
-                                ).on_hover_text("Click the track name to rename it");
+                                );
+                                let rename_resp = rename_resp.on_hover_text(if cut {
+                                    format!("{} · Click to rename", track.name)
+                                } else {
+                                    "Click the track name to rename it".to_owned()
+                                });
                                 if rename_resp.has_focus() {
                                     synth_gesture = true;
                                 }
@@ -1345,8 +1361,9 @@ impl DawApp {
                     ui.separator();
                     let mut filter_dirty = false;
                     theme::card(ui, |ui| {
+                    ui.label(theme::micro_heading("Track Filter"));
                     ui.horizontal(|ui| {
-                        ui.label(theme::micro_heading("Low-pass Filter"));
+                        theme::caption(ui, "Low-pass");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let mut enabled = track.filter.enabled;
                             let label = if enabled { "On" } else { "Off" };
@@ -1730,8 +1747,7 @@ fn track_edit_options(
         ui.add_enabled_ui(!locked, |ui| {
             ui.horizontal_wrapped(|ui| {
                 let mut enabled = zone.members > 0;
-                if ui
-                    .checkbox(&mut enabled, "MPE")
+                if crate::theme::checkbox(ui, &mut enabled, "MPE")
                     .on_hover_text(
                         "Match the zone and pitch range on your controller and instrument.",
                     )
@@ -1867,8 +1883,8 @@ mod tab_tests {
                 "Attack",
                 "Folder, Edit Group & MPE",
             ),
-            (InspectorTab::Fx, "LOW-PASS FILTER", "Attack"),
-            (InspectorTab::Sends, "AUTOMATION", "LOW-PASS FILTER"),
+            (InspectorTab::Fx, "TRACK FILTER", "Attack"),
+            (InspectorTab::Sends, "AUTOMATION", "TRACK FILTER"),
         ];
         for (tab, shown, hidden) in expect {
             app.layout.inspector_tab = tab;

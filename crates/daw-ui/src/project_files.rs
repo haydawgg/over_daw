@@ -500,8 +500,7 @@ impl ExportDialog {
         }
         let mut changed = false;
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .checkbox(&mut self.include_returns, "Include return tracks")
+            if crate::theme::checkbox(ui, &mut self.include_returns, "Include return tracks")
                 .changed()
             {
                 changed = true;
@@ -538,7 +537,7 @@ impl ExportDialog {
                     ui.set_width(width);
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
                     if ui
-                        .add_enabled(enabled, egui::Checkbox::new(&mut checked, &track.name))
+                        .add_enabled(enabled, crate::theme::Check::new(&mut checked, &track.name))
                         .changed()
                     {
                         if checked {
@@ -696,7 +695,7 @@ impl ExportDialog {
                         .small()
                         .tooltip("Choose a free numbered filename in this folder. Review it before exporting."),
                 ).clicked();
-                ui.checkbox(&mut self.overwrite_mix, "Replace existing file");
+                crate::theme::checkbox(ui, &mut self.overwrite_mix, "Replace existing file");
                 if complete || compact_recovery {
                     return;
                 }
@@ -724,10 +723,7 @@ impl ExportDialog {
         }
         let mut approved = self.approved_stems.is_some();
         ui.horizontal(|ui| {
-            if ui
-                .checkbox(&mut approved, "Replace existing stems")
-                .changed()
-            {
+            if crate::theme::checkbox(ui, &mut approved, "Replace existing stems").changed() {
                 self.approved_stems = approved.then_some(StemApproval { items, existing });
             }
             if complete {

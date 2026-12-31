@@ -147,7 +147,7 @@ impl DawApp {
                 for path in paths {
                     let folded = &mut self.timeline.folded_folders;
                     let mut open = !folded.contains(&path);
-                    if ui.checkbox(&mut open, &path).changed() {
+                    if crate::theme::checkbox(ui, &mut open, &path).changed() {
                         if open {
                             folded.remove(&path);
                         } else {

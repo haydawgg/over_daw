@@ -1,4 +1,7 @@
 use super::*;
+use crate::step_editor::{
+    ECHO, PICKED_ROW, lane_tint, number_ink, pad_base, paint_accent, paint_hit, paint_marks,
+};
 use crate::theme::PickerExt as _;
 use daw_core::steps::{Hit, Pattern, TICKS};
 use egui::{Rect, Sense, pos2, vec2};
@@ -168,7 +171,7 @@ impl DawApp {
                         .selected_track_id
                         .and_then(|id| self.project.track(id))
                         .map_or("Rack", |t| t.name.as_str());
-                    ui.label(RichText::new(channel).size(20.0).strong().color(paper()));
+                    heading(ui, channel);
                 } else {
                     heading(ui, "Rack");
                 }
@@ -256,7 +259,7 @@ impl DawApp {
                         }
                     }
                     let lane = self.desk.lane.min(15);
-                    ui.label(RichText::new(format!("Shift {}",name(usize::from(lane)))).strong().color(BRASS));
+                    ui.label(RichText::new(format!("Shift {}",name(usize::from(lane)))).strong().color(lane_tint(usize::from(lane))));
                     let can_shift = !locked
                         && p.grid(lane) == daw_core::steps::StepGrid::Sixteenth
                         && (0..p.lane_loop(lane)).any(|step| p.hit(bank, lane, step).is_some());
@@ -315,50 +318,46 @@ impl DawApp {
                         .clamp(12., 160.);
                         ui.spacing_mut().item_spacing = egui::vec2(gap, 3.);
                         ui.horizontal(|ui| {
-                            ui.add_sized(
-                                [lane_w, 15.],
-                                egui::Label::new(
-                                    RichText::new("VOICE / STEP").size(10.5).color(soft()),
-                                )
-                                .truncate(),
+                            let (corner, _) =
+                                ui.allocate_exact_size(vec2(lane_w, 15.), Sense::hover());
+                            ui.painter().text(
+                                corner.left_center() + vec2(5., 0.),
+                                egui::Align2::LEFT_CENTER,
+                                "Voice",
+                                egui::FontId::proportional(12.0),
+                                soft(),
                             );
                             for col in 0..per_page {
                                 let header = ui.add_sized(
                                     [cell_w, 15.],
                                     egui::Label::new(
-                                        RichText::new(format!("{:02}", offset + col + 1))
+                                        RichText::new((offset + col + 1).to_string())
                                             .monospace()
-                                            .size(10.5)
-                                            .color(if live == Some(col + offset) {
-                                                BRASS
-                                            } else {
-                                                soft()
-                                            }),
+                                            .size(12.0)
+                                            .color(number_ink(col, live == Some(col + offset))),
                                     ),
                                 );
                                 cols.push(header.rect.x_range());
                             }
                         });
                         for lane in 0..16 {
+                            let lit_row = ui.painter().add(egui::Shape::Noop);
                             let row = ui.horizontal(|ui| {
                                 let chosen = self.desk.lane == lane as u8;
-                                let voice = ui
-                                    .add_sized(
-                                        [lane_w, row_h],
-                                        egui::Label::new(
-                                            RichText::new(name(lane)).size(12.0).color(if chosen {
-                                                BRASS
-                                            } else {
-                                                paper()
-                                            }),
-                                        )
-                                        .truncate()
-                                        .sense(Sense::click()),
-                                    )
-                                    .on_hover_text(format!(
-                                        "{}: click to show its velocities below",
-                                        name(lane)
-                                    ));
+                                let (label, voice) =
+                                    ui.allocate_exact_size(vec2(lane_w, row_h), Sense::click());
+                                let font = egui::FontId::proportional(12.0);
+                                ui.painter().text(
+                                    label.left_center() + vec2(5., 0.),
+                                    egui::Align2::LEFT_CENTER,
+                                    theme::fit_label(ui, name(lane), font.clone(), lane_w - 8.),
+                                    font,
+                                    if chosen { lane_tint(lane) } else { paper() },
+                                );
+                                let voice = voice.on_hover_text(format!(
+                                    "{}: click to show its velocities below",
+                                    name(lane)
+                                ));
                                 voice.widget_info(|| {
                                     egui::WidgetInfo::selected(
                                         egui::Role::Button,
@@ -398,21 +397,6 @@ impl DawApp {
                                     let echo = column >= cycle;
                                     let live = live.filter(|_| !echo);
                                     let hit = p.hit(bank, lane as u8, step);
-                                    let fill = match hit {
-                                        Some(_) if echo => crate::step_editor::lane_tint(lane)
-                                            .gamma_multiply(0.22),
-                                        None if echo => slate().gamma_multiply(0.45),
-                                        Some(h) if h.accent => BRASS,
-                                        Some(_) => crate::step_editor::lane_tint(lane),
-                                        None if (col / 4).is_multiple_of(2) => slate(),
-                                        None => stripe(),
-                                    };
-                                    let symbol = match hit {
-                                        _ if echo => "",
-                                        Some(h) if h.accent => "!",
-                                        Some(_) => "•",
-                                        None => "",
-                                    };
                                     let label = match hit {
                                         Some(h) => format!(
                                             "{} step {}: on, velocity {}{}",
@@ -426,16 +410,9 @@ impl DawApp {
                                     let response = ui
                                         .add_enabled(
                                             !locked,
-                                            egui::Button::new(
-                                                RichText::new(symbol).color(ink()).strong(),
-                                            )
-                                            .fill(fill)
-                                            .stroke(egui::Stroke::new(
-                                                if live == Some(step) { 2. } else { 1. },
-                                                if live == Some(step) { BRASS } else { edge() },
-                                            ))
-                                            .corner_radius(crate::theme::radius::XS)
-                                            .min_size(egui::vec2(cell_w, row_h)),
+                                            egui::Button::new("")
+                                                .frame(false)
+                                                .min_size(egui::vec2(cell_w, row_h)),
                                         )
                                         .on_hover_text(&label);
                                     response.widget_info(|| {
@@ -446,6 +423,40 @@ impl DawApp {
                                             label.as_str(),
                                         )
                                     });
+                                    let pad = Rect::from_center_size(
+                                        response.rect.center(),
+                                        vec2(cell_w, row_h),
+                                    );
+                                    let mut painter = ui.painter().clone();
+                                    if locked {
+                                        painter.multiply_opacity(0.5);
+                                    }
+                                    let base = pad_base(col / 4);
+                                    if echo {
+                                        painter.rect_filled(pad, 4., base.gamma_multiply(0.45));
+                                        if hit.is_some() {
+                                            let tint = lane_tint(lane).gamma_multiply(ECHO);
+                                            painter.rect_filled(pad, 4., tint);
+                                        }
+                                    } else {
+                                        painter.rect_filled(pad, 4., base);
+                                        if let Some(h) = hit {
+                                            paint_hit(&painter, pad, lane, h, 0.);
+                                            paint_marks(&painter, pad, h, grid.max_nudge());
+                                        }
+                                    }
+                                    let rim = if live == Some(step) {
+                                        Some((1.5, theme::role::PLAYHEAD))
+                                    } else if response.has_focus() {
+                                        Some((1.5, theme::role::focus()))
+                                    } else if response.hovered() {
+                                        Some((1., paper()))
+                                    } else {
+                                        None
+                                    };
+                                    if let Some(rim) = rim {
+                                        painter.rect_stroke(pad, 4., rim, egui::StrokeKind::Inside);
+                                    }
                                     if response.clicked() {
                                         self.desk.lane = lane as u8;
                                         edit_cell = Some((
@@ -462,8 +473,14 @@ impl DawApp {
                                 }
                             });
                             if self.desk.lane == lane as u8 {
-                                ui.painter().rect_stroke(row.response.rect.expand(1.), 4.,
-                                    (1., BRASS.gamma_multiply(0.75)), egui::StrokeKind::Inside);
+                                ui.painter().set(
+                                    lit_row,
+                                    egui::Shape::rect_filled(
+                                        row.response.rect.expand(1.5),
+                                        4.,
+                                        lane_tint(lane).gamma_multiply(PICKED_ROW),
+                                    ),
+                                );
                             }
                         }
                     });
@@ -631,27 +648,27 @@ fn velocity_lane(
     let gutter = Rect::from_min_max(rect.min, pos2(first.min - 3., rect.bottom()));
     let names = painter.with_clip_rect(gutter.intersect(ui.clip_rect()));
     names.text(
-        gutter.left_top() + vec2(2., 4.),
+        gutter.left_top() + vec2(5., 4.),
         egui::Align2::LEFT_TOP,
         view.name,
         egui::FontId::proportional(12.0),
-        BRASS,
+        lane_tint(usize::from(view.lane)),
     );
     names.text(
-        gutter.left_top() + vec2(2., 20.),
+        gutter.left_top() + vec2(5., 20.),
         egui::Align2::LEFT_TOP,
         "Velocity",
         egui::FontId::proportional(12.0),
         soft(),
     );
-    painter.rect_filled(plot, 4., slate());
+    painter.rect_filled(plot, 4., theme::palette::bg1());
     let level = |velocity: f32| plot.bottom() - plot.height() * (velocity - 1.) / 126.;
-    painter.hline(plot.x_range(), level(64.), (1., edge()));
+    painter.hline(plot.x_range(), level(64.), (1., theme::palette::bg3()));
     for (col, x) in view.cols.iter().enumerate() {
         let step = view.offset + col as u8;
         let column = Rect::from_x_y_ranges(*x, (plot.top() + 1.)..=(plot.bottom() - 1.));
         if col / 4 % 2 == 1 {
-            painter.rect_filled(column, 2., stripe());
+            painter.rect_filled(column, 2., theme::palette::bg2().gamma_multiply(0.6));
         }
         if step >= cycle {
             if let Some(h) = view.pattern.hit(view.bank, view.lane, step % cycle) {
@@ -659,7 +676,7 @@ fn velocity_lane(
                 painter.rect_filled(
                     column.with_min_y(top).shrink2(vec2(1., 0.)),
                     2.,
-                    crate::step_editor::lane_tint(usize::from(view.lane)).gamma_multiply(0.18),
+                    lane_tint(usize::from(view.lane)).gamma_multiply(0.18),
                 );
             }
             continue;
@@ -672,17 +689,16 @@ fn velocity_lane(
             );
             continue;
         };
-        let tint = if h.accent {
-            BRASS
-        } else {
-            crate::step_editor::lane_tint(usize::from(view.lane))
-        };
+        let tint = lane_tint(usize::from(view.lane));
         let top = level(f32::from(h.velocity)).min(column.bottom() - 2.);
         let bar = Rect::from_min_max(pos2(column.left() + 1., top), column.right_bottom());
         let strength = 0.3 + 0.5 * f32::from(h.velocity) / 127.;
         let strength = if enabled { strength } else { strength * 0.5 };
         painter.rect_filled(bar, 2., tint.gamma_multiply(strength));
         painter.hline(bar.x_range(), top, (2., tint));
+        if h.accent {
+            paint_accent(painter, pos2(bar.center().x, top + 5.));
+        }
         if column.width() >= 30. {
             let inside = top - plot.top() < 13.;
             painter.text(
@@ -694,7 +710,7 @@ fn velocity_lane(
                 },
                 h.velocity.to_string(),
                 egui::FontId::monospace(10.5),
-                if inside { ink() } else { soft() },
+                theme::palette::text_muted(),
             );
         }
     }

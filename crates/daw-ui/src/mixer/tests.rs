@@ -231,6 +231,7 @@ fn typed_levels_and_pan_parse() {
     assert_eq!(parse_db("-6 dB"), Some(-6.0));
     assert_eq!(parse_db("+1.5"), Some(1.5));
     assert_eq!(parse_db("-inf"), Some(f64::from(MIN_DB)));
+    assert_eq!(parse_db(&format_db(0.0)), Some(f64::from(MIN_DB)));
     assert_eq!(db_to_gain(MIN_DB), 0.0);
     assert_eq!(gain_to_db(0.0), MIN_DB);
     assert_eq!(parse_pan("L40"), Some(-40.0));

@@ -172,13 +172,14 @@ impl DawApp {
             self.coproducer.share_audio = false;
         }
         if self.coproducer.enabled && !self.coproducer.read_only {
-            ui.checkbox(
+            crate::theme::checkbox(
+                ui,
                 &mut self.coproducer.share_audio,
                 "Share audio with AI clients",
             );
             ui.small("Any connected client can request repeated excerpts of the mix, stems and previews and may send them to a remote model. Resets when the server stops.");
         }
-        ui.checkbox(&mut self.coproducer.follow_ai, "Follow AI")
+        crate::theme::checkbox(ui, &mut self.coproducer.follow_ai, "Follow AI")
             .on_hover_text("Select the tracks and clips edited by Co-Producer.");
     }
 }

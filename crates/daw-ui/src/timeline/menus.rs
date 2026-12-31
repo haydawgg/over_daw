@@ -361,8 +361,7 @@ pub(super) fn clip_menu(
             SelectedClip::Midi(id) => project.clip(track, id).is_some_and(|c| c.looped),
             SelectedClip::Audio(id) => project.audio_clip(track, id).is_some_and(|c| c.looped),
         };
-        if ui
-            .checkbox(&mut looped, "Loop Clip")
+        if crate::theme::checkbox(ui, &mut looped, "Loop Clip")
             .on_hover_text("Repeat this clip's pattern across its full length")
             .changed()
         {
@@ -457,8 +456,7 @@ pub(super) fn clip_menu(
                 .audio_clip(track, id)
                 .is_some_and(|c| c.follow_tempo)
         });
-        if ui
-            .checkbox(&mut follow, "Follow Project Tempo")
+        if crate::theme::checkbox(ui, &mut follow, "Follow Project Tempo")
             .on_hover_text(
                 "Stretch the audio so it keeps its length in beats when the tempo changes",
             )

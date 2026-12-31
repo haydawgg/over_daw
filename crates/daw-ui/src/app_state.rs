@@ -30,6 +30,8 @@ pub(crate) struct AudioDevice {
     pub(crate) draft: Option<audio_settings::Draft>,
     pub(crate) requested_output: audio_settings::Output,
     pub(crate) error: Option<String>,
+    /// What the driver said, for whoever has to find out why.
+    pub(crate) error_detail: Option<String>,
     /// Stream-error counter value last surfaced to the user (live
     /// disconnect polling in `logic` warns when it increments).
     pub(crate) stream_errors_seen: u64,
@@ -58,6 +60,7 @@ impl AudioDevice {
             draft: None,
             requested_output: audio_settings::Output::from_settings(settings),
             error: None,
+            error_detail: None,
             stream_errors_seen: 0,
             backend_note: None,
             caps_cache: None,

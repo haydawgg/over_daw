@@ -1236,7 +1236,7 @@ impl DawApp {
                                         }
                                     }
                                 });
-                            if ui.checkbox(&mut synced, "Sync").changed() {
+                            if crate::theme::checkbox(ui, &mut synced, "Sync").changed() {
                                 discrete = true;
                             }
                         });
@@ -1250,7 +1250,8 @@ impl DawApp {
                             ui.add(
                                 crate::theme::ValueSlider::new(&mut rate, 0.05..=20.0)
                                     .logarithmic(true)
-                                    .text("Rate Hz"),
+                                    .suffix(" Hz")
+                                    .text("Rate"),
                             )
                         };
                         crate::track_slider_undo(&slider_resp, &mut gesture, &mut discrete);
@@ -1281,13 +1282,15 @@ impl DawApp {
                         let ra = ui.add(
                             crate::theme::ValueSlider::new(&mut attack, 0.1..=200.0)
                                 .logarithmic(true)
-                                .text("Attack ms"),
+                                .suffix(" ms")
+                                .text("Attack"),
                         );
                         crate::track_slider_undo(&ra, &mut gesture, &mut discrete);
                         let rr = ui.add(
                             crate::theme::ValueSlider::new(&mut release, 1.0..=2000.0)
                                 .logarithmic(true)
-                                .text("Release ms"),
+                                .suffix(" ms")
+                                .text("Release"),
                         );
                         crate::track_slider_undo(&rr, &mut gesture, &mut discrete);
                         if (ra.changed() || rr.changed())
@@ -2292,27 +2295,8 @@ impl DawApp {
             } else {
                 param.display.clone()
             };
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(&param.name)
-                            .size(12.0)
-                            .color(theme::palette::text_muted()),
-                    )
-                    .truncate(),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(&readout)
-                            .monospace()
-                            .size(10.5)
-                            .color(theme::palette::text_faint()),
-                    );
-                });
-            });
             let mut slider =
                 theme::Slider::new(&mut value, param.min_value as f32..=param.max_value as f32)
-                    .width(ui.available_width())
                     .reset(param.default_value as f32)
                     .label(param.name.clone());
             if param.is_stepped {
@@ -2323,10 +2307,11 @@ impl DawApp {
                     .automation(Some(theme::role::AUTO_PARAM))
                     .live_value(Some(live));
             }
-            let resp = ui.add(slider).on_hover_text(format!(
-                "{}: {readout} · Shift+drag for fine · double-click to reset",
-                param.name
-            ));
+            let resp =
+                theme::readout_row(ui, &param.name, slider, &readout).on_hover_text(format!(
+                    "{}: {readout} · Shift+drag for fine · double-click to reset",
+                    param.name
+                ));
             self.finish_chain_slider(
                 ui, track_id, role_slot, param, resp, value, edited, param_held,
             );
@@ -2997,15 +2982,28 @@ impl DawApp {
                                     theme::role::RECORD.gamma_multiply(0.55)
                                 } else if pad_flash > 0.0 {
                                     theme::mix(
-                                        theme::palette::header(),
+                                        theme::palette::bg3(),
                                         theme::role::accent(),
                                         pad_flash * 0.8,
                                     )
                                 } else if pad == selected {
                                     theme::role::accent().gamma_multiply(0.28)
                                 } else {
-                                    theme::palette::header()
+                                    theme::palette::bg3()
                                 },
+                            );
+                            painter.rect_stroke(
+                                rect,
+                                3.0,
+                                egui::Stroke::new(
+                                    1.0,
+                                    if pad == selected {
+                                        theme::role::accent()
+                                    } else {
+                                        theme::palette::BORDER
+                                    },
+                                ),
+                                egui::StrokeKind::Inside,
                             );
                             let hovering_drop = self.samples.dragging
                                 && ui
@@ -3070,14 +3068,18 @@ impl DawApp {
                                     ui.close();
                                 }
                                 let mut changed_meta = meta.clone();
-                                if ui.checkbox(&mut changed_meta.muted, "Mute").changed() {
+                                if crate::theme::checkbox(ui, &mut changed_meta.muted, "Mute")
+                                    .changed()
+                                {
                                     *request = Some(ChainRequest::DrumPadCommit {
                                         pad,
                                         meta: changed_meta.clone(),
                                     });
                                     ui.close();
                                 }
-                                if ui.checkbox(&mut changed_meta.solo, "Solo").changed() {
+                                if crate::theme::checkbox(ui, &mut changed_meta.solo, "Solo")
+                                    .changed()
+                                {
                                     *request = Some(ChainRequest::DrumPadCommit {
                                         pad,
                                         meta: changed_meta,
@@ -3165,15 +3167,23 @@ impl DawApp {
                                label: &str,
                                value: &mut f32,
                                range: std::ops::RangeInclusive<f32>,
-                               suffix: &'static str| {
+                               format: fn(f64) -> String,
+                               parse: fn(&str) -> Option<f64>| {
                     ui.horizontal(|ui| {
                         theme::caption_fixed(ui, label);
+                        let original = f64::from(*value);
+                        let speed = f64::from(range.end() - range.start()) / 200.0;
                         let resp = ui.add(crate::theme::boxed(
                             egui::DragValue::new(value)
                                 .update_while_editing(false)
                                 .range(range)
-                                .speed(0.05)
-                                .custom_formatter(move |v, _| format!("{v:.2}{suffix}")),
+                                .speed(speed)
+                                .custom_formatter(move |v, _| format(v))
+                                .custom_parser(theme::keep_unedited(
+                                    original,
+                                    format(original),
+                                    parse,
+                                )),
                         ));
                         changed |= resp.changed();
                         discrete |= resp.drag_stopped();
@@ -3184,21 +3194,41 @@ impl DawApp {
                     "Gain",
                     &mut meta.gain_db,
                     DrumPadMeta::MIN_GAIN_DB..=DrumPadMeta::MAX_GAIN_DB,
-                    " dB",
+                    |v| format!("{v:+.1} dB"),
+                    crate::mixer::parse_db,
                 );
-                row(ui, "Pan", &mut meta.pan, -1.0..=1.0, "");
-                row(ui, "Pitch", &mut meta.pitch_semitones, -24.0..=24.0, " st");
-                row(ui, "Start", &mut meta.start_frac, 0.0..=1.0, "");
-                row(ui, "End", &mut meta.end_frac, 0.0..=1.0, "");
+                row(
+                    ui,
+                    "Pan",
+                    &mut meta.pan,
+                    -1.0..=1.0,
+                    |v| crate::mixer::format_pan(v as f32),
+                    |t| crate::mixer::parse_pan(t).map(|pan| pan / 100.0),
+                );
+                row(
+                    ui,
+                    "Pitch",
+                    &mut meta.pitch_semitones,
+                    -24.0..=24.0,
+                    |v| format!("{v:+.2} st"),
+                    |t| t.trim().trim_end_matches("st").trim().parse().ok(),
+                );
+                let percent = |v: f64| theme::format_unit(v, theme::Unit::Percent);
+                let typed = |t: &str| theme::parse_unit(t, theme::Unit::Percent);
+                row(ui, "Start", &mut meta.start_frac, 0.0..=1.0, percent, typed);
+                row(ui, "End", &mut meta.end_frac, 0.0..=1.0, percent, typed);
                 row(
                     ui,
                     "Decay",
                     &mut meta.decay_secs,
                     0.0..=DrumPadMeta::MAX_DECAY_SECS,
-                    " s",
+                    |v| theme::format_unit(v, theme::Unit::Seconds),
+                    |t| theme::parse_unit(t, theme::Unit::Seconds),
                 );
-                discrete |= ui.checkbox(&mut meta.one_shot, "One-Shot").changed();
-                discrete |= ui.checkbox(&mut meta.reverse, "Reverse").changed();
+                ui.horizontal(|ui| {
+                    discrete |= theme::checkbox(ui, &mut meta.one_shot, "One-Shot").changed();
+                    discrete |= theme::checkbox(ui, &mut meta.reverse, "Reverse").changed();
+                });
                 let mut choke = i32::from(meta.choke_group);
                 let choke_resp = ui.add(crate::theme::boxed(
                     egui::DragValue::new(&mut choke)
@@ -3230,40 +3260,75 @@ impl DawApp {
                 });
             });
         });
-        ui.horizontal_wrapped(|ui| {
-            for id in [16_u32, 17, 18, 19] {
-                let Some(param) = params.iter().find(|p| p.id == id) else {
-                    continue;
-                };
-                let mut shown = param.value as f32;
-                let resp = ui.add(
-                    crate::theme::ValueSlider::new(
+        // Two rows of two, inside the card's own width.
+        let column = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+        for pair in [[16_u32, 17], [18, 19]] {
+            ui.horizontal(|ui| {
+                for id in pair {
+                    let Some(param) = params.iter().find(|p| p.id == id) else {
+                        continue;
+                    };
+                    let mut shown = param.value as f32;
+                    let original = f64::from(shown);
+                    let slider = crate::theme::ValueSlider::new(
                         &mut shown,
                         param.min_value as f32..=param.max_value as f32,
                     )
-                    .text(&param.name),
-                );
-                if self.midi_learn.mode {
-                    self.learn_over(ui, resp.rect, track_id, role_slot, id);
-                    continue;
+                    .label_width(84.0)
+                    .text(&param.name);
+                    let resp = ui
+                        .allocate_ui_with_layout(
+                            egui::vec2(column, theme::Size::Medium.height()),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add(if id == 19 {
+                                    slider
+                                        .custom_formatter(|v, _| format!("{v:+.1} dB"))
+                                        .custom_parser(theme::keep_unedited(
+                                            original,
+                                            format!("{original:+.1} dB"),
+                                            crate::mixer::parse_db,
+                                        ))
+                                } else {
+                                    let unit = if id == 17 {
+                                        theme::Unit::Hertz
+                                    } else {
+                                        theme::Unit::Percent
+                                    };
+                                    slider
+                                        .logarithmic(id == 17)
+                                        .custom_formatter(move |v, _| theme::format_unit(v, unit))
+                                        .custom_parser(theme::keep_unedited(
+                                            original,
+                                            theme::format_unit(original, unit),
+                                            move |text| theme::parse_unit(text, unit),
+                                        ))
+                                })
+                            },
+                        )
+                        .inner;
+                    if self.midi_learn.mode {
+                        self.learn_over(ui, resp.rect, track_id, role_slot, id);
+                        continue;
+                    }
+                    let value = if resp.changed() {
+                        f64::from(shown)
+                    } else {
+                        param.value
+                    };
+                    let primary_held =
+                        resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
+                    *param_held |= resp.dragged() || primary_held;
+                    if resp.dragged() || primary_held {
+                        self.auto_write
+                            .queue_param(track_id, role_slot, param, value);
+                    }
+                    if resp.changed() {
+                        edited.push((role_slot, id, value));
+                    }
                 }
-                let value = if resp.changed() {
-                    f64::from(shown)
-                } else {
-                    param.value
-                };
-                let primary_held =
-                    resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down());
-                *param_held |= resp.dragged() || primary_held;
-                if resp.dragged() || primary_held {
-                    self.auto_write
-                        .queue_param(track_id, role_slot, param, value);
-                }
-                if resp.changed() {
-                    edited.push((role_slot, id, value));
-                }
-            }
-        });
+            });
+        }
         if let Some((pad, meta)) = commit {
             *request = Some(ChainRequest::DrumPadCommit { pad, meta });
         }
@@ -3861,28 +3926,27 @@ fn synth_levels(
     gesture: &mut bool,
     discrete: &mut bool,
 ) {
-    let mut adsr = patch.adsr;
-    for (label, value, range) in [
-        ("Attack", &mut adsr.attack_secs, 0.002..=1.0_f32),
-        ("Decay", &mut adsr.decay_secs, 0.005..=2.0_f32),
-        ("Sustain", &mut adsr.sustain_level, 0.0..=1.0_f32),
-        ("Release", &mut adsr.release_secs, 0.005..=2.5_f32),
+    // The same rows, units and resets as the inspector's.
+    let (time, share) = (theme::Unit::Seconds, theme::Unit::Percent);
+    let daw_core::SynthPatch { adsr, gain, .. } = patch;
+    for (label, value, range, unit, reset) in [
+        (
+            "Attack",
+            &mut adsr.attack_secs,
+            0.002..=1.0_f32,
+            time,
+            0.008,
+        ),
+        ("Decay", &mut adsr.decay_secs, 0.005..=2.0, time, 0.16),
+        ("Sustain", &mut adsr.sustain_level, 0.0..=1.0, share, 0.65),
+        ("Release", &mut adsr.release_secs, 0.005..=2.5, time, 0.18),
+        ("Level", gain, 0.0..=1.0, share, 0.25),
     ] {
-        let resp = ui.add(
-            crate::theme::ValueSlider::new(value, range)
-                .logarithmic(label != "Sustain")
-                .suffix(if label == "Sustain" { "" } else { " s" })
-                .text(label),
-        );
+        let log = unit == time;
+        let resp = theme::param_with_reset(ui, label, value, range, unit, log, Some(reset));
         *changed |= resp.changed();
         crate::track_slider_undo(&resp, &mut *gesture, &mut *discrete);
     }
-    patch.adsr = adsr;
-    let mut gain = patch.gain;
-    let resp = ui.add(crate::theme::ValueSlider::new(&mut gain, 0.0..=1.0).text("Level"));
-    *changed |= resp.changed();
-    crate::track_slider_undo(&resp, &mut *gesture, &mut *discrete);
-    patch.gain = gain;
 }
 
 #[cfg(test)]

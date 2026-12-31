@@ -495,7 +495,7 @@ impl Editor {
                         .desired_width(width)
                         .hint_text("Search commands or shortcuts"),
                 );
-                ui.checkbox(&mut self.changed_only, "Modified only");
+                crate::theme::checkbox(ui, &mut self.changed_only, "Modified only");
             });
         });
         if let Some(id) = self.recording {

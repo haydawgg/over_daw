@@ -246,8 +246,8 @@ impl TimelineView {
                 theme::palette::well_raised()
             };
             ui.painter().rect_filled(row_rect, 2.0, bg);
-            // Members of a group indent with the group's accent bar. The bar and
-            // everything after it move together, so it never crosses the name.
+            // Members of a group indent behind a thin line in the group's color.
+            // Their own bar keeps their own color, the one their clips and strip have.
             let group_accent = project.tracks[idx].output_bus.and_then(|gid| {
                 project
                     .tracks
@@ -261,14 +261,23 @@ impl TimelineView {
                 } else {
                     0.0
                 };
-            let (bar_left, bar_color) = (content_left, group_accent.unwrap_or(accent));
+            if let Some(group) = group_accent {
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_max(
+                        egui::pos2(row_rect.left() + 2.0, row_rect.top()),
+                        egui::pos2(row_rect.left() + 4.0, row_rect.bottom()),
+                    ),
+                    0.0,
+                    group,
+                );
+            }
             ui.painter().rect_filled(
                 egui::Rect::from_min_max(
-                    egui::pos2(bar_left, row_rect.top()),
-                    egui::pos2(bar_left + 4.0, row_rect.bottom()),
+                    egui::pos2(content_left, row_rect.top()),
+                    egui::pos2(content_left + 4.0, row_rect.bottom()),
                 ),
                 1.0,
-                bar_color,
+                accent,
             );
             ui.painter().rect_stroke(
                 row_rect,
@@ -316,21 +325,26 @@ impl TimelineView {
                 solo: !is_return,
                 automation: shown || reading,
             };
+            let editing_name = self
+                .renaming
+                .as_ref()
+                .is_some_and(|(id, _, _)| *id == track_id);
             let header_body = |ui: &mut egui::Ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(3.0, 2.0);
                 ui.horizontal(|ui| {
                     if compact_rows {
                         // One line: the name takes what the buttons leave, so
-                        // Mute and Solo line up from row to row.
-                        let name = (inner_rect.width() - compact.width() - 3.0).max(24.0);
+                        // Mute and Solo line up from row to row. A name being typed
+                        // gets the buttons' room too.
+                        let name = if editing_name {
+                            inner_rect.width()
+                        } else {
+                            (inner_rect.width() - compact.width() - 3.0).max(24.0)
+                        };
                         ui.set_min_width(name);
                         ui.set_max_width(name);
                     }
-                    let editing = self
-                        .renaming
-                        .as_ref()
-                        .is_some_and(|(id, _, _)| *id == track_id);
-                    if editing && let Some((_, draft, focused)) = self.renaming.as_mut() {
+                    if editing_name && let Some((_, draft, focused)) = self.renaming.as_mut() {
                         let response = ui.add(
                             egui::TextEdit::singleline(draft)
                                 .desired_width(ui.available_width() - 4.0)
@@ -422,6 +436,9 @@ impl TimelineView {
                     // lives in the header context menu, keeping
                     // headers stable under pointer movement.
                 });
+                if compact_rows && editing_name {
+                    return;
+                }
                 ui.horizontal(|ui| {
                                             // Five buttons fit even the narrowest track list.
                                             let narrow = gutter_width < 186.0;

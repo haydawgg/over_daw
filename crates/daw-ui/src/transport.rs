@@ -228,7 +228,7 @@ fn destination_button(
         })
         .unwrap_or("Arm a track");
     let (label, color) = if record.session.is_some() {
-        ("TAKE TO", role::ON_DANGER_CONTAINER)
+        ("RECORDING TO", role::ON_DANGER_CONTAINER)
     } else if armed.is_some() {
         ("ARMED", role::ON_DANGER_CONTAINER)
     } else if record.target_id.is_some() {
@@ -698,7 +698,7 @@ pub(crate) fn automation_settings(
         });
     }
     ui.separator();
-    ui.checkbox(follow, "Points follow clips")
+    crate::theme::checkbox(ui, follow, "Points follow clips")
         .on_hover_text("Automation points move, duplicate, and delete along with their clips");
 }
 
@@ -1215,8 +1215,8 @@ impl TransportBar {
                                 13.0,
                                 palette::text_muted(),
                             );
-                            if ui
-                                .checkbox(record.monitor_audio, "Monitor input")
+                            if crate::theme::checkbox(
+ui,record.monitor_audio, "Monitor input")
                                 .on_hover_text(
                                     "Hear armed audio tracks with their Monitor switch on. \
                                      Use headphones: speakers can feed back into a microphone.",
@@ -1245,7 +1245,8 @@ impl TransportBar {
                         ) {
                             *record.midi_overdub = overdub;
                         }
-                        ui.weak(
+                        theme::help_text(
+                            ui,
                             "Replace keeps earlier passes in the clip's take menu. Overdub adds the new notes to them.",
                         );
                     }
@@ -1254,8 +1255,8 @@ impl TransportBar {
                     ui.label(crate::punch::label(*record.punch_region, &meter));
                     ui.add_enabled_ui(!record.punch_locked, |ui| {
                         ui.horizontal(|ui| {
-                            let punch_in = ui.checkbox(&mut record.punch_region.punch_in, "Punch In");
-                            let punch_out = ui.checkbox(&mut record.punch_region.punch_out, "Punch Out");
+                            let punch_in = crate::theme::checkbox(ui, &mut record.punch_region.punch_in, "Punch In");
+                            let punch_out = crate::theme::checkbox(ui, &mut record.punch_region.punch_out, "Punch Out");
                             if (punch_in.changed() || punch_out.changed())
                                 && crate::punch::active(*record.punch_region)
                                 && !record.punch_region.is_valid()
@@ -1282,9 +1283,9 @@ impl TransportBar {
                         });
                     });
                     if record.punch_locked {
-                        ui.weak(crate::punch::LOCKED);
+                        theme::help_text(ui, crate::punch::LOCKED);
                     } else {
-                        ui.weak("Drag with Ctrl/⌘+Shift on the arrangement ruler to set a range without changing Loop.");
+                        theme::help_text(ui, "Drag with Ctrl/⌘+Shift on the arrangement ruler to set a range without changing Loop.");
                     }
                     ui.add_space(6.0);
                     ui.label(theme::heading("Count-in"));
@@ -1932,11 +1933,14 @@ fn draw_master_meter(
         egui::StrokeKind::Inside,
     );
     let led = egui::Rect::from_min_max(
-        egui::pos2(rect.right() - 16.0, rect.top() + 4.0),
+        egui::pos2(
+            rect.right() - 16.0,
+            rect.top() + if scaled { 3.0 } else { 4.0 },
+        ),
         egui::pos2(
             rect.right() - 4.0,
             if scaled {
-                rect.top() + 16.0
+                rect.top() + 13.0
             } else {
                 rect.bottom() - 4.0
             },
@@ -1952,11 +1956,14 @@ fn draw_master_meter(
         },
     );
     let bars = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 4.0, rect.top() + 4.0),
+        egui::pos2(
+            rect.left() + 4.0,
+            rect.top() + if scaled { 3.0 } else { 4.0 },
+        ),
         egui::pos2(
             led.left() - 4.0,
             if scaled {
-                rect.top() + 16.0
+                rect.top() + 13.0
             } else {
                 rect.bottom() - 4.0
             },
@@ -1967,11 +1974,12 @@ fn draw_master_meter(
             let x = bars.left() + bars.width() * crate::mixer::level_position(db);
             painter.vline(
                 x,
-                egui::Rangef::new(bars.bottom() + 1.0, bars.bottom() + 3.0),
+                // Short of the numbers below, whose tops start at 18.
+                egui::Rangef::new(bars.bottom() + 1.0, bars.bottom() + 3.5),
                 egui::Stroke::new(1.0, palette::text_faint()),
             );
             painter.text(
-                egui::pos2(x, rect.bottom() - 2.0),
+                egui::pos2(x, rect.bottom() - 1.0),
                 if db == 0.0 {
                     egui::Align2::RIGHT_BOTTOM
                 } else {

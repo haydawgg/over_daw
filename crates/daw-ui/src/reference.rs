@@ -229,7 +229,11 @@ mod tests {
         request.backend = None;
         request.device = Some("\0OverDAW missing output".to_owned());
         let error = app.start_audio_device(request).unwrap_err();
-        assert!(error.starts_with("Audio failed to start."), "{error}");
+        assert!(error.contains("isn't connected"), "{error}");
+        assert!(
+            app.audio.error_detail.is_some(),
+            "the driver's words are kept"
+        );
 
         let (path, retained) = app.reference.source.as_ref().unwrap();
         assert_eq!(path, &source);

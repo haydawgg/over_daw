@@ -39,6 +39,80 @@ const GRID_KEYS: &str = "Arrows move · Enter toggles · Shift+Enter fills every
 /// Alt+Left/Right moves a hit this many ticks; Alt+Shift moves it one.
 const NUDGE_KEY_TICKS: i16 = 10;
 
+// The look of a step, shared with the Rack in Patterns so that a beat reads the same
+// in both: the same names, numbers, accents and lit row.
+
+/// How strongly the row being edited is lit in its lane's color.
+pub(crate) const PICKED_ROW: f32 = 0.12;
+/// How strongly the repeats of a short lane show the hit they repeat.
+pub(crate) const ECHO: f32 = 0.22;
+
+/// An empty pad. Beats alternate, so the eye finds the fourth one.
+pub(crate) fn pad_base(beat: u8) -> egui::Color32 {
+    if beat.is_multiple_of(2) {
+        palette::bg3()
+    } else {
+        palette::bg2()
+    }
+}
+
+/// The number above column `col`: beats are brighter and the playing step is lit.
+pub(crate) fn number_ink(col: u8, playing: bool) -> egui::Color32 {
+    if playing {
+        role::PLAYHEAD
+    } else if col.is_multiple_of(4) {
+        palette::text()
+    } else {
+        palette::text_faint()
+    }
+}
+
+/// A hit's face: its lane's color, stronger the harder it is played, split into its
+/// repeats, with a dark foot for the chance that it stays silent.
+pub(crate) fn paint_hit(painter: &egui::Painter, face: Rect, lane: usize, h: Hit, brighten: f32) {
+    let fill = lane_tint(lane).gamma_multiply(0.28 + 0.72 * h.velocity as f32 / 127.);
+    for rep in 0..h.repeats {
+        let w = face.width() / h.repeats as f32;
+        let bar = Rect::from_min_size(
+            face.min + vec2(w * rep as f32, 0.),
+            vec2((w - 1.).max(1.), face.height()),
+        );
+        painter.rect_filled(bar, 3., theme::lighten(fill, brighten));
+        if h.chance < 100 {
+            painter.rect_filled(
+                Rect::from_min_size(
+                    bar.left_bottom() - vec2(0., 4.),
+                    vec2(w * (100 - h.chance) as f32 / 100., 4.),
+                ),
+                1.,
+                palette::bg0(),
+            );
+        }
+    }
+}
+
+/// What a hit carries besides its velocity: a dot for an accent, and for a hit off the
+/// grid a line from the pad's center toward where it plays, at most half the pad's width.
+pub(crate) fn paint_marks(painter: &egui::Painter, face: Rect, h: Hit, max_nudge: i16) {
+    if h.accent {
+        paint_accent(painter, face.center());
+    }
+    if h.nudge != 0 {
+        let reach = face.width() / 2. - 2.;
+        let y = face.top() + 3.;
+        let x = face.center().x + reach * f32::from(h.nudge) / f32::from(max_nudge);
+        painter.line_segment(
+            [pos2(face.center().x, y), pos2(x, y)],
+            egui::Stroke::new(2., palette::HIGHLIGHT),
+        );
+        painter.circle_filled(pos2(x, y), 2., palette::HIGHLIGHT);
+    }
+}
+
+pub(crate) fn paint_accent(painter: &egui::Painter, at: egui::Pos2) {
+    painter.circle_filled(at, 2.5, palette::HIGHLIGHT);
+}
+
 /// The grid and the velocity lane share these columns: name gutter, step width.
 fn columns(width: f32) -> (f32, f32) {
     let gutter = (width * 0.17).clamp(78., 126.);
@@ -1254,12 +1328,8 @@ impl StepEditor {
             }
             let color = if selected {
                 palette::TEXT_ON_LIGHT
-            } else if current == Some(step) {
-                role::PLAYHEAD
-            } else if col % 4 == 0 {
-                palette::text()
             } else {
-                palette::text_faint()
+                number_ink(col, current == Some(step))
             };
             painter.text(
                 pos2(origin.x + (col as f32 + 0.5) * dx, origin.y - 11.),
@@ -1280,7 +1350,7 @@ impl StepEditor {
                 painter.rect_filled(
                     row,
                     4.,
-                    tint.gamma_multiply(if focused { 0.20 } else { 0.12 }),
+                    tint.gamma_multiply(if focused { 0.20 } else { PICKED_ROW }),
                 );
                 if focused {
                     painter.rect_filled(
@@ -1328,16 +1398,12 @@ impl StepEditor {
                 let x = origin.x + col as f32 * ldx;
                 let gap = if ldx < 14. { 1. } else { 2. };
                 let pad = Rect::from_min_size(pos2(x, y), vec2(ldx, dy)).shrink2(vec2(gap, 3.));
-                let base = if (col / beat).is_multiple_of(2) {
-                    palette::bg3()
-                } else {
-                    palette::bg2()
-                };
+                let base = pad_base(col / beat);
                 if step >= cycle {
                     // What the lane plays again here, first time round.
                     painter.rect_filled(pad, 4., base.gamma_multiply(0.45));
                     if p.hit(self.bank, lane, step % cycle).is_some() {
-                        painter.rect_filled(pad, 4., tint.gamma_multiply(0.22));
+                        painter.rect_filled(pad, 4., tint.gamma_multiply(ECHO));
                     }
                     if step == cycle {
                         painter.vline(x, pad.y_range(), (2., tint));
@@ -1389,25 +1455,7 @@ impl StepEditor {
                     };
                     let face = Rect::from_center_size(pad.center(), pad.size() * scale);
                     let brighten = (0.45 * rim).max(0.3 * hit_flash);
-                    for rep in 0..h.repeats {
-                        let w = face.width() / h.repeats as f32;
-                        let bar = Rect::from_min_size(
-                            face.min + vec2(w * rep as f32, 0.),
-                            vec2((w - 1.).max(1.), face.height()),
-                        );
-                        let fill = tint.gamma_multiply(0.28 + 0.72 * h.velocity as f32 / 127.);
-                        painter.rect_filled(bar, 3., theme::lighten(fill, brighten));
-                        if h.chance < 100 {
-                            painter.rect_filled(
-                                Rect::from_min_size(
-                                    bar.left_bottom() - vec2(0., 4.),
-                                    vec2(w * (100 - h.chance) as f32 / 100., 4.),
-                                ),
-                                1.,
-                                palette::bg0(),
-                            );
-                        }
-                    }
+                    paint_hit(painter, face, lane as usize, h, brighten);
                     let edge = rim.max(hit_flash * 0.8);
                     if edge > 0.0 {
                         painter.rect_stroke(
@@ -1417,21 +1465,7 @@ impl StepEditor {
                             egui::StrokeKind::Inside,
                         );
                     }
-                    if h.accent {
-                        painter.circle_filled(face.center(), 2.5, theme::palette::HIGHLIGHT);
-                    }
-                    if h.nudge != 0 {
-                        // Off the grid: a line from the pad's centre toward
-                        // where it plays, at most half the pad's width.
-                        let reach = face.width() / 2. - 2.;
-                        let y = face.top() + 3.;
-                        let x = face.center().x + reach * f32::from(h.nudge) / f32::from(max_nudge);
-                        painter.line_segment(
-                            [pos2(face.center().x, y), pos2(x, y)],
-                            egui::Stroke::new(2., theme::palette::HIGHLIGHT),
-                        );
-                        painter.circle_filled(pos2(x, y), 2., theme::palette::HIGHLIGHT);
-                    }
+                    paint_marks(painter, face, h, max_nudge);
                 } else if let Some((false, elapsed)) = pop {
                     // An erased pad goes out: its light shrinks toward the center.
                     let k = crate::motion::ease_out_cubic((elapsed / ERASE_SECONDS).min(1.0));
@@ -1619,7 +1653,7 @@ impl StepEditor {
                     egui::Stroke::new(2., tint),
                 );
                 if h.accent {
-                    painter.circle_filled(pos2(bar.center().x, top + 5.), 2., palette::HIGHLIGHT);
+                    paint_accent(painter, pos2(bar.center().x, top + 5.));
                 }
                 if dx >= 30. {
                     let inside = top - plot.top() < 13.;

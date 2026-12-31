@@ -292,7 +292,7 @@ fn start_footer(ui: &mut egui::Ui, at_launch: &mut bool, choice: &mut Option<Cho
         if ui.link(find).clicked() {
             *choice = Some(Choice::Palette);
         }
-        ui.checkbox(at_launch, "Show at launch");
+        crate::theme::checkbox(ui, at_launch, "Show at launch");
     });
 }
 
