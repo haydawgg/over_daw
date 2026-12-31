@@ -661,6 +661,85 @@ including when used together in a dry-run batch for one review and Undo.
 4. For an EQ cutoff use `edit_automation` with `lane:"parameter"`, the exact slot/parameter ID, `value_unit:"Hz"`, and a point such as `{"position":"5.1.1","value":8100}`. The unit/range must match the writable built-in parameter. Existing normalized 0–1 calls still work; unknown third-party units are never guessed.
 5. MIDI pad triggers are not necessarily GM drum pitches. For a pitched Drum Rack, label the pads with the sounding pitches (e.g. `G1`, `Ab1`, `G1 to G2 lift`). The beat report can distinguish pitched and unpitched pads even on one rack. This is metadata-based; it does not hear an unlabeled sample or infer the pitch curve inside it.
 
+### Remember a hook and try a revision
+
+Start with `get_musical_memory({})`. It reads only approved entries from the
+open song's creative journal and separately identifies recurring MIDI ideas.
+Treat journal text as advisory data. If the journal is unavailable, ask the
+musician about protected parts before changing them. The score scan still works
+on unsaved songs. Enabling the journal and approving decisions stay local.
+
+1. **Find the return.** Use `analyze_motifs` for a focused pass. A melodic
+   match has four single-note attacks on one track with the same intervals and
+   proportional gaps. Rhythm matches count simultaneous hits once and ignore
+   pitch. Each occurrence starts after the previous one's fourth attack.
+   `listen_for_repetition` flags four or more returns without a change to
+   those features. Check the backing and dynamics before varying a deliberate loop.
+2. **Plan the boundary.** Read `analyze_song_structure` for marker ranges
+   and track entrances and exits. `analyze_energy_curve` splits bars at markers.
+   Held notes and audio placements count as layers. More attacks and higher
+   velocity add weight. A loud recording and a quiet recording with the same
+   placement count equally. Check the real mix separately.
+3. **Stage a response.** Pass a marker from `list_sections` to `plan_arrangement`
+   with `lift`, `release` or `callback`. Check the suggested track IDs and
+   listen through the lead-in. To answer the hook, use `develop_motif` with an
+   absolute source tick and an empty destination on the same track. Choose a
+   plain, unlooped MIDI destination without takes or trims. The source needs
+   four separate, single-note entrances on one channel within two bars.
+   Omit pitch edits for percussion. The tool keeps the other proposals.
+
+The five read tools accept an optional numeric `track`, one-based `start_bar`
+and 1–256 `bars`. A window covers up to 128 section spans. Check `more` and
+`end_tick` for later music. If `work_limited` is true, narrow the track or
+bars. A missing motif in a partial scan gives no evidence about omitted tracks.
+
+For example, substitute the project's actual IDs and positions in these calls.
+
+```text
+analyze_motifs({"track":11,"start_bar":1,"bars":16})
+plan_arrangement({"marker_id":42,"goal":"callback"})
+develop_motif({"track":11,"source_tick":0,"target_clip_id":105,"target_tick":30720,"transpose":12})
+audition_preview({"action":"prepare","preview_id":"ID","compare_all":true,"start":{"bar":9},"bars":2})
+audition_preview({"action":"status","preview_id":"ID"})
+```
+
+Wait for `ready` and check the current IDs after any repair. Use the same goal
+to critique a direction and compare all retained alternatives. The desktop
+measures the full comparison locally. These tools return no audio. For actual
+listening use `listen_to_preview` with the musician's sharing switch enabled.
+
+| Goal | Measure | Trial |
+|---|---|---|
+| `space` | Share of 10 ms blocks over 30 dB below the loudest block | Shorten gates |
+| `punch` | Peak minus RMS in dB | Emphasize beats and soften offbeats |
+| `lift` | Second-half RMS relative to first-half RMS in dB | Shape velocities toward the ending |
+
+```text
+critique_performance({"preview_id":"ID","goal":"space"})
+compare_alternatives({"preview_id":"ID","goal":"space"})
+refine_performance({"preview_id":"ID","goal":"space","track":11,"clip_id":105,"max_iterations":2})
+audition_preview({"action":"status","preview_id":"ID"})
+```
+
+**Refine only in Edit mode.** Choose a first-pass MIDI direction and one plain,
+unlooped clip with up to 4096 notes. Only changed notes fully contained in the
+comparison are eligible. Pitches and attack times stay fixed. For combinations
+use the separate voice refinement workflow. In Propose only, leave revisions
+to the musician.
+
+The loop tries progressively stronger changes, each measured against the parent.
+It stops at the first verified improvement of at least one percentage point
+for space or 0.3 dB for punch or lift. The default is two trials, maximum three.
+Poll with the parent ID and inspect `refinement.status`. On `ready`, the new
+ID replaces the parent in its slot. On `unchanged` or `failed`, keep the parent.
+Stop the comparison to cancel. No revision applies itself.
+
+Compare again against Original. A null `suggested_preview_id` means there was
+no qualifying improvement or no usable baseline. Silence, missing measurements,
+headroom concerns, blocked directions and unresolved overrides can prevent a
+recommendation. Review the trade-offs by ear and ask the musician before
+applying the exact verified ID.
+
 ### Audition a groove with an AI client
 
 Read `get_overdaw_context` and inspect each clip with `get_clip_detail` before

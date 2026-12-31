@@ -144,6 +144,9 @@ or trimmed data requires `discard_clip_data: true` to erase that material.
 
 | Tool | Use |
 |---|---|
+| `get_musical_memory`, `analyze_motifs`, `develop_motif` | Read approved decisions, identify recurring MIDI ideas and stage an answer in an empty passage. |
+| `analyze_song_structure`, `analyze_energy_curve`, `plan_arrangement` | Inspect track changes and score activity, then plan a lift, release or callback at a marker. |
+| `critique_performance`, `compare_alternatives`, `refine_performance` | [Compare and refine](co-producer-guide.md#remember-a-hook-and-try-a-revision) verified desktop previews for space, punch or lift. Refinement requires Edit mode and never applies a change. |
 | `list_sections`, `edit_arrangement`, `duplicate_section` | Read marker IDs and add, rename, move, copy, duplicate or delete whole sections. Deletion removes music and closes the gap. |
 | `edit_clips`, `edit_audio_clips` | Move, duplicate, trim the start, resize, split, mute, unmute or delete by track and clip ID. Muting silences a clip and keeps everything in it. Audio also supports gain, fades and stretch. Stretch preserves the source duration and requires an unlooped clip without warp pins. |
 | `edit_automation` | Merge timeline points for volume, pan or a plug-in parameter. Parameter values are normalized from 0 to 1. Create third-party lanes in the desktop first. Passing `replace: true` replaces the lane's points. |

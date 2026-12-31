@@ -71,6 +71,13 @@ impl CoProducerState {
             | "inspect_midi_file"
             | "search_samples"
             | "get_preview_status"
+            | "analyze_motifs"
+            | "get_musical_memory"
+            | "analyze_song_structure"
+            | "analyze_energy_curve"
+            | "plan_arrangement"
+            | "compare_alternatives"
+            | "critique_performance"
             | "analyze_performance"
             | "analysis_job"
             | "get_last_bounce" => true,
@@ -94,7 +101,8 @@ impl CoProducerState {
             ),
             _ if trial => false,
             // These standalone tools are always staged with keep_previous.
-            "stage_performance"
+            "develop_motif"
+            | "stage_performance"
             | "stage_ensemble"
             | "stage_mix"
             | "choose_clip_take"

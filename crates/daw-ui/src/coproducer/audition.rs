@@ -5,6 +5,7 @@ pub(super) use cache::Cache;
 mod combine;
 mod critique;
 mod parts;
+mod performance;
 mod protection;
 mod refine;
 use super::*;
@@ -249,6 +250,7 @@ fn render_comparison(
         })
         .collect();
     for v in &mut versions {
+        performance::measure(v);
         v.mix["texture"] = daw_mcp::analysis::comparison::texture(&v.raw);
     }
     critique::review(&mut versions, &phrases, briefs.as_deref(), &projects, range);
@@ -815,7 +817,11 @@ impl DawApp {
                         locked_parent: p.locked_parent().cloned(),
                         // Locked ranges include local trials. A client in
                         // Propose only must also leave every existing ID intact.
-                        exact: locked.is_some() || self.coproducer.propose_only,
+                        // Keep a verified performance revision exact even when
+                        // the musician later compares a different bar range.
+                        exact: locked.is_some()
+                            || p.locked_parent().is_some()
+                            || self.coproducer.propose_only,
                         letter: p.direction(),
                         goals: p.intent().to_vec(),
                         proposal: p.original_proposal().clone(),
