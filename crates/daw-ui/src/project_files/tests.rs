@@ -2067,3 +2067,84 @@ fn recovery_preserves_another_writers_same_size_same_time_song_and_allows_a_pure
         assert_eq!(std::fs::read(&song).unwrap(), disk);
     }
 }
+
+#[test]
+fn pending_save_as_wins_over_a_finished_collection() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _, folder) = collecting_app(dir.path());
+    let path = dir.path().join("Moved.overdaw.json");
+    let original = folder.join("Song.overdaw.json");
+    let orig_bytes = std::fs::read(&original).unwrap();
+    let lock = daw_save::save::lock_project_write(&path).unwrap();
+    app.save_project_as(path.clone(), false, false, 0.0);
+    assert!(app.save_in_progress());
+    // The writer cannot finish yet. Collection must not start a second
+    // save with the old destination.
+    finish_collecting(&mut app);
+    assert!(!folder.join("Media/external.wav").exists());
+    drop(lock);
+    app.poll_pending_save(true, 0.1);
+    assert!(path.exists());
+    assert_eq!(
+        (
+            app.doc.path.clone(),
+            std::fs::read(&original).unwrap() == orig_bytes
+        ),
+        (Some(path), true),
+        "Save As must keep its destination and original contents"
+    );
+}
+
+#[test]
+fn cancelling_a_second_collection_pass_discards_both_passes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, track, folder) = collecting_app(dir.path());
+    let second = dir.path().join("second.wav");
+    std::fs::write(&second, b"more").unwrap();
+    app.edit(crate::edit::Sync::NONE, |app| {
+        app.project
+            .add_audio_clip(track, "Late", second.to_string_lossy(), 1920, 960)
+            .unwrap();
+    });
+    let before = app.project.clone();
+    for _ in 0..2000 {
+        if app.files.collecting.as_ref().unwrap().copying_finished() {
+            app.poll_collecting(0.05);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert!(folder.join("Media/external.wav").exists());
+    assert!(app.collect_progress().is_some());
+    assert_eq!(app.project, before);
+    app.cancel_collecting();
+    finish_collecting(&mut app);
+    assert!(
+        app.status_messages_for_test()
+            .contains(&"Collect All cancelled".into())
+    );
+    assert_eq!(app.project, before);
+    assert_eq!(std::fs::read_dir(folder.join("Media")).unwrap().count(), 0);
+}
+
+#[test]
+fn stem_selection_and_publication_exclude_vca_faders() {
+    let mut app = DawApp::new();
+    app.project = Project::demo_4bar();
+    let vca = app.project.add_vca_track("Master control").unwrap();
+    let lead = app.project.tracks[0].id;
+    assert!(app.project.set_track_vca(lead, Some(vca)));
+    let ctx = egui::Context::default();
+    crate::theme::install(&ctx);
+    let export = &mut app.files.export;
+    export.choose_preset(ExportPreset::Stems);
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        export.draw_tracks(ui, &app.project);
+    });
+    output.textures_delta.clear();
+    let items = export.stem_items(&app.project);
+    assert!(items.iter().any(|(id, _)| *id == lead));
+    assert!(!export.stem_selection.contains(&vca));
+    export.stem_selection.insert(vca);
+    assert_eq!(export.stem_items(&app.project), items);
+}

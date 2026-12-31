@@ -4976,3 +4976,162 @@ fn a_cancelled_midi_take_is_not_offered_for_recovery() {
     app.reap_recovery_writer(true, 102.);
     assert!(!snapshot.exists(), "the song has nothing unsaved");
 }
+
+#[test]
+fn save_and_save_as_during_midi_take_preserve_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, track, snapshot) = midi_take_with_recovery(dir.path());
+    let song = dir.path().join("working.overdaw.json");
+    app.save_project_as(song.clone(), false, false, 1.);
+    app.poll_pending_save(true, 1.);
+    app.poll_recovery(100.);
+    app.reap_recovery_writer(true, 100.);
+    let before = daw_save::read_snapshot(&snapshot).unwrap();
+    assert!(
+        before.project.track(track).unwrap().clips.len()
+            > app.project.track(track).unwrap().clips.len()
+    );
+    app.save_project_or_pick(false, 101.);
+    app.poll_pending_save(true, 101.);
+    assert!(app.recording.session.is_some());
+    let moved = dir.path().join("moved.overdaw.json");
+    app.save_project_as(moved.clone(), false, false, 102.);
+    app.poll_pending_save(true, 102.);
+    // Even before a new snapshot is written the old one must survive.
+    assert_eq!(
+        daw_save::read_snapshot(&snapshot).unwrap().project,
+        before.project
+    );
+    app.poll_recovery(103.);
+    app.reap_recovery_writer(true, 103.);
+    let after = daw_save::read_snapshot(&snapshot).unwrap();
+    assert_eq!(after.origin, Some(moved));
+    assert_eq!(
+        after.project.track(track).unwrap().clips,
+        before.project.track(track).unwrap().clips
+    );
+}
+
+#[test]
+fn stopping_early_at_loop_start_preserves_later_midi() {
+    for enabled in [false, true] {
+        let (mut app, track) = midi_test_app();
+        app.project.track_mut(track).unwrap().clips.clear();
+        let old = app.project.add_clip(track, "Verse", 0, 3840).unwrap();
+        app.project
+            .add_note_with_channel(track, old, 72, 100, 2880, 240, None)
+            .unwrap();
+        app.project.transport.loop_region = daw_core::LoopRegion {
+            enabled,
+            start_tick: 0,
+            end_tick: 3840,
+        };
+        let RecordPhase::Recording { loop_len_ticks, .. } =
+            &mut app.recording.session.as_mut().unwrap().phase
+        else {
+            unreachable!()
+        };
+        *loop_len_ticks = if enabled { 3840 } else { 0 };
+        app.record_midi_event(
+            MidiSource::Local,
+            LiveMidiEvent::NoteOn {
+                pitch: 60,
+                velocity: 100,
+            },
+            0,
+        );
+        app.record_midi_event(MidiSource::Local, LiveMidiEvent::NoteOff { pitch: 60 }, 480);
+        app.transport.playhead_tick = 960;
+        assert!(app.finish_recording(1., true));
+        let pitches: Vec<_> = app
+            .project
+            .track(track)
+            .unwrap()
+            .clips
+            .iter()
+            .filter(|c| !c.muted)
+            .flat_map(|c| c.notes.iter().map(|n| n.pitch))
+            .collect();
+        assert_eq!(
+            pitches,
+            [60, 72],
+            "loop enabled = {enabled}, stopped before first wrap"
+        );
+    }
+}
+
+#[test]
+fn stopping_early_at_loop_start_preserves_later_audio() {
+    let (mut app, id) = midi_test_app();
+    let dir = tempfile::tempdir().unwrap();
+    app.doc.path = Some(dir.path().join("loop.overdaw.json"));
+    app.project.transport.loop_region =
+        daw_core::LoopRegion::bars(1, 1, daw_core::TimeSignature::FOUR_FOUR, true);
+    app.project
+        .add_audio_clip(id, "Later", "later.wav", 6720, 480)
+        .unwrap();
+    let session = app.recording.session.as_mut().unwrap();
+    session.midi.clear();
+    session.phase = RecordPhase::Recording {
+        start_tick: 3_840,
+        loop_len_ticks: 3_840,
+        wrap_count: 0,
+        last_raw_tick: 3_840,
+        prev_playhead_tick: 3_840,
+        audio_pass_frames: Vec::new(),
+    };
+    session.audio = Some(AudioTake {
+        sample_rate: 48_000,
+        started: true,
+        samples: vec![0.125; 48_000],
+        ..Default::default()
+    });
+    app.transport.playhead_tick = 4_800;
+    let _ = app.finish_recording(0.0, true);
+    wait_for_recording(&mut app);
+    let clips = &app.project.track(id).unwrap().audio_clips;
+    let clip = clips.iter().find(|c| c.start_tick == 3840).unwrap();
+    assert!(
+        clips.iter().any(|c| c.start_tick == 6720 && !c.muted),
+        "later clip was muted, recorded length was {} ticks",
+        clip.length_ticks
+    );
+    assert_eq!((clip.start_tick, clip.length_ticks), (3_840, 960));
+    assert!(clip.takes.is_empty());
+}
+
+#[test]
+fn input_loss_keeps_captured_audio_and_midi_together() {
+    let (mut app, track) = midi_test_app();
+    let dir = tempfile::tempdir().unwrap();
+    app.doc.path = Some(dir.path().join("input.overdaw.json"));
+    app.recording.session = Some(midi_recording_session(track));
+    app.recording.session.as_mut().unwrap().audio = Some(AudioTake {
+        sample_rate: 48_000,
+        started: true,
+        samples: vec![0.25; 48_000],
+        ..Default::default()
+    });
+    app.transport.playhead_tick = 960;
+    app.handle_input_loss(1.);
+    assert!(app.recording.session.is_none());
+    assert!(
+        app.status_messages_for_test()
+            .iter()
+            .any(|msg| msg.contains("audio input was lost"))
+    );
+    wait_for_recording(&mut app);
+    let t = app.project.track(track).unwrap();
+    assert_eq!(t.audio_clips[0].length_ticks, 960);
+    assert_eq!(t.clips[0].notes[0].pitch, 60);
+    assert_eq!(app.edits.undo_len(), 1);
+}
+
+#[test]
+fn losing_a_monitored_input_does_not_stop_midi_only_recording() {
+    let (mut app, _) = midi_test_app();
+    app.recording.monitor_audio = true;
+    app.handle_input_loss(1.);
+    assert!(!app.recording.monitor_audio);
+    assert!(app.is_recording());
+}

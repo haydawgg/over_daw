@@ -250,6 +250,11 @@ impl DawApp {
             before_action,
             collect,
         });
+        // Supersede the old folder's collection as soon as Save As starts.
+        // Even a failed writer must not fall back to saving over the source.
+        if self.save_path_change_pending() {
+            self.cancel_collecting();
+        }
         if self.files.background_saves {
             self.set_status("Saving…", false, ui_time);
         } else {
@@ -326,7 +331,9 @@ impl DawApp {
                 self.doc.on_disk = stamp;
                 // Edits made while the file was being written stay dirty.
                 self.edits.mark_saved(snapshot, &self.project);
-                if !self.edits.is_dirty() {
+                // A clean song may still have a MIDI performance in recovery.
+                // Keep that snapshot until the next poll replaces it atomically.
+                if !self.edits.is_dirty() && !self.recording.has_pending_midi() {
                     self.clear_recovery();
                 } else if let Some(recovery) = &mut self.files.recovery {
                     // A snapshot taken during the save can already contain

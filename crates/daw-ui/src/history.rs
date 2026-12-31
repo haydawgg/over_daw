@@ -9,7 +9,7 @@ impl DawApp {
         // pending imports as soon as their destination leaves the project.
         self.media_loader.retain_import_targets(&self.project);
         self.desk.retain_live_clips(&self.project);
-        if self.edits.refresh_dirty(&self.project) {
+        if self.edits.refresh_dirty(&self.project) && !self.recording.has_pending_midi() {
             self.clear_recovery();
         }
     }

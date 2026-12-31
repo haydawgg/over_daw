@@ -227,3 +227,24 @@ fn round3_playing_past_a_trimmed_end_keeps_the_take_whole_in_a_new_clip() {
         .map(|e| e.tick);
     assert_eq!(note_end, Some(700), "the whole note plays");
 }
+
+#[test]
+fn stopping_after_a_trimmed_loop_does_not_extend_it_or_repeat_the_overdub() {
+    let mut app = DawApp::new();
+    let track = app.project.tracks[0].id;
+    let old = app
+        .project
+        .add_clip(track, "Trimmed loop", 0, 1920)
+        .unwrap();
+    app.project.add_note(track, old, 52, 80, 960, 120).unwrap();
+    assert!(app.project.set_clip_looped(track, old, true));
+    assert!(app.project.resize_clip(track, old, 480));
+    assert!(sounding(&app.project, track, 52).is_empty());
+    let saved = overdub_note(&mut app, 120, 180, 300, 1100);
+    let overdub = sounding(&saved, track, 72);
+    let hidden = sounding(&saved, track, 52);
+    assert!(
+        hidden.is_empty() && overdub == [180],
+        "hidden={hidden:?} overdub={overdub:?}"
+    );
+}

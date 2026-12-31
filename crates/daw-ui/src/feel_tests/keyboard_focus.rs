@@ -384,3 +384,42 @@ fn a_song_that_opens_on_an_audio_clip_takes_clip_shortcuts_at_once() {
     w.settle();
     assert!(w.app.project.track(track).unwrap().audio_clips.is_empty());
 }
+
+#[test]
+fn audio_editor_delete_removes_linked_microphones_in_one_edit() {
+    let (mut w, track, clip) = window_with_audio_clip();
+    let room = w.app.project.add_track("Room").unwrap();
+    let other = w
+        .app
+        .project
+        .add_audio_clip(room, "Room", "room.wav", 0, 3840)
+        .unwrap();
+    for id in [track, room] {
+        w.app.project.track_mut(id).unwrap().edit_group = 1;
+    }
+    assert_eq!(
+        w.app
+            .project
+            .linked_audio_members(track, clip)
+            .unwrap()
+            .len(),
+        2
+    );
+    w.step(key_stroke(Key::Enter));
+    w.settle();
+    let del = w.find("Delete").center();
+    w.click_at(del);
+    w.settle();
+    assert!(
+        w.app.project.audio_clip(track, clip).is_none(),
+        "button didn't delete lead"
+    );
+    assert!(
+        w.app.project.audio_clip(room, other).is_none(),
+        "linked room clip was left behind"
+    );
+    w.step(modified_key(Key::Z, Modifiers::COMMAND));
+    w.settle();
+    assert!(w.app.project.audio_clip(track, clip).is_some());
+    assert!(w.app.project.audio_clip(room, other).is_some());
+}

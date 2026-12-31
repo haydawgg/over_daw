@@ -91,11 +91,25 @@ enum ClipResult {
     Consolidated(Result<Consolidation, String>),
 }
 
+struct StretchPlan {
+    tempo: daw_core::TempoMap,
+    groups: Vec<Vec<(u64, u64)>>,
+}
+
+impl StretchPlan {
+    fn matches(&self, project: &daw_core::Project) -> bool {
+        self.groups.iter().all(|group| {
+            let (track, clip) = group[0];
+            project.linked_audio_members(track, clip).as_ref() == Some(group)
+        })
+    }
+}
+
 pub(crate) struct ClipProcessJob {
     /// Project generation at request time; a result landing after a
     /// project switch is discarded instead of applied to the new project.
     project_generation: u64,
-    stretch_tempo: Option<daw_core::TempoMap>,
+    stretch: Option<StretchPlan>,
     result: mpsc::Receiver<ClipResult>,
 }
 
@@ -298,7 +312,7 @@ impl DawApp {
         });
         self.clip_process = Some(ClipProcessJob {
             project_generation: self.doc.generation,
-            stretch_tempo: None,
+            stretch: None,
             result,
         });
         self.set_status("Consolidating audio…", false, now);
@@ -383,8 +397,30 @@ impl DawApp {
             return;
         }
         let tempo = self.project.tempo_map();
+        let mut targets = Vec::new();
+        let mut stretch = None;
+        if matches!(process, ClipProcess::Stretch(_)) {
+            let mut groups = Vec::new();
+            for &(track, clip) in clips {
+                if targets.contains(&(track, clip)) {
+                    continue;
+                }
+                let Some(group) = self.project.linked_audio_members(track, clip) else {
+                    self.set_status(crate::timeline::LINK_WARNING, true, ui_time);
+                    return;
+                };
+                targets.extend_from_slice(&group);
+                groups.push(group);
+            }
+            stretch = Some(StretchPlan {
+                tempo: tempo.clone(),
+                groups,
+            });
+        } else {
+            targets.extend_from_slice(clips);
+        }
         let mut inputs = Vec::new();
-        for &(track_id, clip_id) in clips {
+        for (track_id, clip_id) in targets {
             let Some(clip) = self.project.audio_clip(track_id, clip_id) else {
                 continue;
             };
@@ -433,7 +469,7 @@ impl DawApp {
         });
         self.clip_process = Some(ClipProcessJob {
             project_generation: self.doc.generation,
-            stretch_tempo: matches!(process, ClipProcess::Stretch(_)).then_some(tempo),
+            stretch,
             result,
         });
         self.set_status("Processing audio…", false, ui_time);
@@ -463,8 +499,9 @@ impl DawApp {
             return;
         }
         if job
-            .stretch_tempo
-            .is_some_and(|tempo| tempo != self.project.tempo_map())
+            .stretch
+            .as_ref()
+            .is_some_and(|plan| plan.tempo != self.project.tempo_map())
         {
             self.set_status(
                 "Tempo changed during the stretch. Apply the edit again.",
@@ -488,6 +525,13 @@ impl DawApp {
                 return;
             }
         };
+        if let Some(plan) = &job.stretch
+            && !plan.matches(&self.project)
+        {
+            self.set_status(crate::timeline::LINK_WARNING, true, ui_time);
+            return;
+        }
+        let tempo = self.project.tempo_map();
         let before = self.project.clone();
         let (mut applied, mut stale, mut errors) = (0, 0, Vec::new());
         let mut kept: Vec<std::path::PathBuf> = Vec::new();
@@ -534,14 +578,17 @@ impl DawApp {
                 continue;
             };
             let old_offset_secs = clip.offset_secs;
-            clip.file_path = path.to_string_lossy().into_owned();
-            clip.offset_secs = 0.0;
-            clip.source_window_secs = Some(duration);
-            let scale = if let ClipProcess::Stretch(percent) = process {
-                f64::from(percent) / 100.
+            // A followed clip's tick duration can differ from its source.
+            // Gaps are measured in the original file's seconds.
+            let scale = if matches!(process, ClipProcess::Stretch(_)) {
+                let (_, frames) = source_window(clip, &tempo, output.audio.sample_rate);
+                output.audio.frame_count() as f64 / frames as f64
             } else {
                 1.
             };
+            clip.file_path = path.to_string_lossy().into_owned();
+            clip.offset_secs = 0.0;
+            clip.source_window_secs = Some(duration);
             clip.recording_gaps.retain_mut(|gap| {
                 let a = ((gap.0 - old_offset_secs) * scale).clamp(0., duration);
                 let b = ((gap.1 - old_offset_secs) * scale).clamp(0., duration);
@@ -587,6 +634,23 @@ impl DawApp {
             }
             self.audio_cache.insert(path, output.audio);
             applied += 1;
+        }
+        // A failed or stale member must not leave the other mics stretched.
+        // Check the new bounds too: another clip may now match the group.
+        if let Some(plan) = &job.stretch
+            && (stale > 0 || !errors.is_empty() || !plan.matches(&self.project))
+        {
+            self.project = before;
+            for path in kept {
+                self.audio_cache.invalidate_source(&path);
+                let _ = std::fs::remove_file(path);
+            }
+            let reason = errors.first().map_or(
+                "A clip changed or the linked clips no longer align",
+                String::as_str,
+            );
+            self.set_status(format!("Stretch cancelled: {reason}"), true, ui_time);
+            return;
         }
         if applied > 0
             && !self.commit_edit(&before, crate::edit::Sync::AUDIO)
@@ -919,12 +983,15 @@ mod tests {
             let clip = app.project.audio_clip_mut(track, id).unwrap();
             clip.source_window_secs = Some(2.0);
             clip.follow_tempo = true;
+            clip.recording_gaps = vec![(1., 1.2)];
         }
         app.request_clip_process(ClipProcess::Stretch(150), &[(track, id)], 0.0);
         assert!(app.clip_process.is_some(), "job queued");
         finish_clip_job(&mut app);
         let clip = app.project.audio_clip(track, id).unwrap();
         assert_eq!(clip.length_ticks, 5_760, "3840 ticks at 150%");
+        let (start, end) = clip.recording_gaps[0];
+        assert!((start - 3.).abs() < 1e-6 && (end - 3.6).abs() < 1e-6);
         assert_eq!(
             clip.source_window_secs,
             Some(6.0),
@@ -1040,5 +1107,45 @@ mod tests {
             !rendered_path.exists(),
             "stale frozen completion must delete its render, not keep it: {rendered_path:?}"
         );
+    }
+
+    #[test]
+    fn stretch_keeps_linked_mics_aligned_or_discards_both_renders() {
+        for stale in [false, true] {
+            let mut app = DawApp::new();
+            let dir = tempfile::tempdir().unwrap();
+            app.doc.path = Some(dir.path().join("linked.overdaw.json"));
+            let lead = app.project.tracks[0].id;
+            let room = app.project.add_track("Room").unwrap();
+            let mut members = Vec::new();
+            for (track, file) in [(lead, "lead.wav"), (room, "room.wav")] {
+                app.project.track_mut(track).unwrap().edit_group = 1;
+                let clip = app
+                    .project
+                    .add_audio_clip(track, file, file, 0, 960)
+                    .unwrap();
+                app.audio_cache.insert(file, source(2_000));
+                members.push((track, clip));
+            }
+            app.request_clip_process(ClipProcess::Stretch(150), &members[..1], 0.);
+            if stale {
+                app.project.audio_clip_mut(room, members[1].1).unwrap().gain = 0.25;
+            }
+            let before = app.project.clone();
+            finish_clip_job(&mut app);
+            if stale {
+                assert_eq!(app.project, before);
+                let folder = crate::recording::recordings_dir(app.doc.path.as_deref());
+                assert_eq!(std::fs::read_dir(folder).unwrap().count(), 0);
+            } else {
+                for (track, id) in members {
+                    assert_eq!(
+                        app.project.audio_clip(track, id).unwrap().length_ticks,
+                        1440
+                    );
+                }
+                assert_eq!(app.edits.undo_len(), 1);
+            }
+        }
     }
 }

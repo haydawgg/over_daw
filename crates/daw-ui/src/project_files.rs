@@ -493,7 +493,7 @@ impl ExportDialog {
             self.stem_selection = project
                 .tracks
                 .iter()
-                .filter(|t| !t.is_return())
+                .filter(|t| !t.is_vca() && !t.is_return())
                 .map(|t| t.id)
                 .collect();
             self.stem_selection_initialized = true;
@@ -517,7 +517,7 @@ impl ExportDialog {
                 self.stem_selection = project
                     .tracks
                     .iter()
-                    .filter(|t| !t.is_return() || self.include_returns)
+                    .filter(|t| !t.is_vca() && (!t.is_return() || self.include_returns))
                     .map(|t| t.id)
                     .collect();
                 changed = true;
@@ -528,7 +528,7 @@ impl ExportDialog {
             }
         });
         let mut selected = 0;
-        for track in &project.tracks {
+        for track in project.tracks.iter().filter(|t| !t.is_vca()) {
             let mut checked = self.stem_selection.contains(&track.id);
             ui.horizontal(|ui| {
                 let enabled = !track.is_return() || self.include_returns;
@@ -810,7 +810,7 @@ impl ExportDialog {
         project
             .tracks
             .iter()
-            .filter(|track| self.stem_selection.contains(&track.id))
+            .filter(|track| !track.is_vca() && self.stem_selection.contains(&track.id))
             .enumerate()
             .map(|(index, track)| {
                 (
