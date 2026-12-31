@@ -87,7 +87,7 @@ impl Settings {
         let auto_buses = scope == "auto"
             && source_count > MAX_STEM_ANALYSIS_TRACKS
             && bus_count > 0
-            && bus_covers_sources(project);
+            && buses_carry_every_source(project);
         let scope_count = ids.as_ref().map_or_else(
             || {
                 if scope == "buses" || auto_buses {
@@ -140,7 +140,7 @@ impl Settings {
             || (self.scope == "auto"
                 && sources.len() > MAX_STEM_ANALYSIS_TRACKS
                 && !buses.is_empty()
-                && bus_covers_sources(project))
+                && buses_carry_every_source(project))
         {
             ("buses", buses)
         } else {
@@ -160,17 +160,31 @@ fn top_level_buses(project: &Project) -> Vec<&Track> {
         .collect()
 }
 
-fn bus_covers_sources(project: &Project) -> bool {
-    let buses = top_level_buses(project);
-    let bus_ids: Vec<u64> = buses.iter().map(|t| t.id).collect();
-    if bus_ids.is_empty() {
-        return false;
-    }
-    let deps = daw_engine::export::audible_dependency_ids(project, &bus_ids);
-    project
+/// Whether measuring the top-level buses hears every audible source track.
+fn buses_carry_every_source(project: &Project) -> bool {
+    let mut sources = project
         .tracks
         .iter()
-        .any(|t| !t.is_group() && !t.is_return() && !t.is_vca() && deps.contains(&t.id))
+        .filter(|t| !t.is_group() && !t.is_return() && !t.is_vca() && !t.muted)
+        .peekable();
+    sources.peek().is_some() && sources.all(|t| plays_through_bus(project, t))
+}
+
+/// Whether `source`'s own output runs into a top-level bus. A send does not
+/// count: a return carries its reverb, not the track.
+pub(super) fn plays_through_bus(project: &Project, source: &Track) -> bool {
+    let mut bus = source.output_bus.and_then(|id| project.track(id));
+    // Groups can nest; a damaged project could route one into itself.
+    for _ in 0..daw_core::MAX_TRACKS {
+        match bus {
+            Some(t) if t.output_bus.is_some() => {
+                bus = t.output_bus.and_then(|id| project.track(id));
+            }
+            Some(t) => return t.hardware_output.is_none(),
+            None => return false,
+        }
+    }
+    false
 }
 
 /// For simple independent built-in sources, keeping every unrelated
