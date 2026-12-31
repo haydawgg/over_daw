@@ -1,5 +1,36 @@
 use super::*;
 
+/// Side of a button in a one-line header, and the space after it.
+const COMPACT_BUTTON: f32 = 18.0;
+const COMPACT_GAP: f32 = 2.0;
+/// Width of "GRP", "RET" or "FRZ" in a one-line header.
+const COMPACT_LABEL: f32 = 24.0;
+
+/// The controls a one-line header shows beside the name.
+struct CompactButtons {
+    label: bool,
+    arm: bool,
+    monitor: bool,
+    solo: bool,
+    automation: bool,
+}
+
+impl CompactButtons {
+    fn width(&self) -> f32 {
+        let buttons = 1 // Mute is always there.
+            + usize::from(self.arm)
+            + usize::from(self.monitor)
+            + usize::from(self.solo)
+            + usize::from(self.automation);
+        buttons as f32 * (COMPACT_BUTTON + COMPACT_GAP)
+            + if self.label {
+                COMPACT_LABEL + COMPACT_GAP
+            } else {
+                0.0
+            }
+    }
+}
+
 /// How far a group member's header moves in from the group's own.
 const GROUP_INDENT: f32 = 10.0;
 
@@ -268,11 +299,32 @@ impl TimelineView {
                 egui::pos2(row_rect.right() - 12.0, row_rect.bottom() - 4.0),
             );
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(inner_rect));
+            let shown = self.automation_lanes.contains_key(&track_id);
+            let reading = {
+                let track = &project.tracks[idx];
+                track.volume_automation.is_active()
+                    || track.pan_automation.is_active()
+                    || track.send_automation.iter().any(|s| s.lane.is_active())
+                    || track.param_automation.iter().any(|p| p.lane.is_active())
+            };
+            // What a one-line row keeps: monitoring and automation only while
+            // they are in play. The inspector and right-click menu have both.
+            let compact = CompactButtons {
+                label: !accepts_clips,
+                arm: accepts_clips,
+                monitor: accepts_clips && (armed || !monitor),
+                solo: !is_return,
+                automation: shown || reading,
+            };
             let header_body = |ui: &mut egui::Ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(3.0, 2.0);
                 ui.horizontal(|ui| {
                     if compact_rows {
-                        ui.set_max_width((inner_rect.width() - 134.0).max(24.0));
+                        // One line: the name takes what the buttons leave, so
+                        // Mute and Solo line up from row to row.
+                        let name = (inner_rect.width() - compact.width() - 3.0).max(24.0);
+                        ui.set_min_width(name);
+                        ui.set_max_width(name);
                     }
                     let editing = self
                         .renaming
@@ -374,7 +426,7 @@ impl TimelineView {
                                             // Five buttons fit even the narrowest track list.
                                             let narrow = gutter_width < 186.0;
                                             // A group member's row is narrower by its indent.
-                                            let tight = narrow || (group_accent.is_some() && !compact_rows);
+                                            let tight = narrow || group_accent.is_some();
                                             let tight_button = ((inner_rect.width() - if narrow { 14.0 } else { 24.0 }) / 5.0)
                                                 .floor()
                                                 .clamp(18.0, if narrow { 22.0 } else { 26.0 });
@@ -383,42 +435,43 @@ impl TimelineView {
                                                 // R / In / A read as icons; M and S stay letters (the DAW convention).
                                                 let btn = match text {
                                                     "R" => Button::icon(Icon::Record),
-                                                    "In" => Button::icon(Icon::Monitor),
+                                                    "In" => Button::icon(theme::monitor_look(on, armed).0),
                                                     "A" => Button::icon(Icon::Automation),
                                                     _ => Button::new(text),
                                                 }
-                                                    .min_width(if compact_rows { 18.0 } else { 26.0 })
+                                                    .min_width(if compact_rows { COMPACT_BUTTON } else { 26.0 })
                                                     .toggled(on, color, style)
                                                     .accessible_label(tip)
                                                     .tooltip(tip);
-                                                let btn = if tight { btn.fixed_width(tight_button) } else { btn };
+                                                let btn = if compact_rows { btn.fixed_width(COMPACT_BUTTON) } else if tight { btn.fixed_width(tight_button) } else { btn };
                                                 if compact_rows { btn.small() } else { btn }
                                             };
                                             if !accepts_clips {
                                                 let (label, tip, color) = if is_return {
                                                     (
-                                                        "RETURN",
+                                                        if compact_rows { "RET" } else { "RETURN" },
                                                         "Return track: fed by other tracks' sends",
                                                         theme::role::MONITOR,
                                                     )
                                                 } else if project.tracks[idx].is_group() {
                                                     (
-                                                        "GROUP",
+                                                        if compact_rows { "GRP" } else { "GROUP" },
                                                         "Group bus: sums its member tracks",
                                                         theme::role::accent(),
                                                     )
                                                 } else {
                                                     (
-                                                        "FROZEN",
+                                                        if compact_rows { "FRZ" } else { "FROZEN" },
                                                         "Frozen track: plays its rendered audio; unfreeze to edit",
                                                         theme::palette::text_muted(),
                                                     )
                                                 };
-                                                ui.label(
-                                                    egui::RichText::new(label)
-                                                        .size(10.5)
-                                                        .color(color),
-                                                )
+                                                let text = egui::Label::new(egui::RichText::new(label).size(10.5).color(color));
+                                                if compact_rows {
+                                                    ui.add_sized([COMPACT_LABEL, COMPACT_BUTTON], text)
+                                                } else {
+                                                    ui.add(text)
+                                                }
                                                 .on_hover_text(tip);
                                             } else {
                                             if ui
@@ -443,12 +496,12 @@ impl TimelineView {
                                                 }
                                                 out.discrete_edited = true;
                                             }
-                                            if ui
+                                            if (!compact_rows || compact.monitor) && ui
                                                 .add(toggle(
                                                     "In",
                                                     monitor,
                                                     role::MONITOR,
-                                                    OnStyle::Tint,
+                                                    theme::monitor_look(monitor, armed).1,
                                                     "Hear this armed track. For audio, enable Monitor input in Recording options.",
                                                 ))
                                                 .clicked()
@@ -457,7 +510,28 @@ impl TimelineView {
                                                 out.discrete_edited = true;
                                             }
                                             }
-                                            ui.add_space(if compact_rows { 2.0 } else { 4.0 });
+                                            if !compact_rows { ui.add_space(4.0); }
+                                            // On one line Mute and Solo come last, where they line up.
+                                            for automation in [compact_rows, !compact_rows] {
+                                            if automation {
+                                            if compact_rows && !compact.automation { continue; }
+                                            let a_tip = if reading {
+                                                "Automation (in use): show or hide the automation lane"
+                                            } else {
+                                                "Automation: draw volume, pan, or plug-in parameter changes over this track's lane"
+                                            };
+                                            if ui
+                                                .add(toggle("A", shown || reading, AutoParam::Volume.color(), if shown { OnStyle::Solid } else { OnStyle::Tint }, a_tip))
+                                                .clicked()
+                                            {
+                                                if shown {
+                                                    self.automation_lanes.remove(&track_id);
+                                                } else {
+                                                    self.automation_lanes
+                                                        .insert(track_id, vec![AutoParam::Volume]);
+                                                }
+                                            }
+                                            } else {
                                             if ui
                                                 .add(toggle("M", muted, role::MUTE, OnStyle::Solid, "Mute · Alt-click: unmute all"))
                                                 .clicked()
@@ -475,27 +549,7 @@ impl TimelineView {
                                                 out.commands.extend(crate::click_solo(project, track_id, alt));
                                                 out.discrete_edited = true;
                                             }
-                                            let shown = self.automation_lanes.contains_key(&track_id);
-                                            let track = &project.tracks[idx];
-                                            let reading = track.volume_automation.is_active()
-                                                || track.pan_automation.is_active()
-                                                || track.send_automation.iter().any(|s| s.lane.is_active())
-                                                || track.param_automation.iter().any(|p| p.lane.is_active());
-                                            let a_tip = if reading {
-                                                "Automation (in use): show or hide the automation lane"
-                                            } else {
-                                                "Automation: draw volume, pan, or plug-in parameter changes over this track's lane"
-                                            };
-                                            if ui
-                                                .add(toggle("A", shown || reading, AutoParam::Volume.color(), if shown { OnStyle::Solid } else { OnStyle::Tint }, a_tip))
-                                                .clicked()
-                                            {
-                                                if shown {
-                                                    self.automation_lanes.remove(&track_id);
-                                                } else {
-                                                    self.automation_lanes
-                                                        .insert(track_id, vec![AutoParam::Volume]);
-                                                }
+                                            }
                                             }
                                         });
             };
@@ -694,15 +748,7 @@ impl TimelineView {
                             0.0
                         } else {
                             let takes_extra = if self.expanded_takes.contains(&t.id) {
-                                let take_rows = t
-                                    .clips
-                                    .iter()
-                                    .map(|c| c.takes.len())
-                                    .chain(t.audio_clips.iter().map(|c| c.takes.len()))
-                                    .max()
-                                    .filter(|&n| n > 1)
-                                    .unwrap_or(0);
-                                TAKE_LANE_HEIGHT * take_rows as f32
+                                TAKE_LANE_HEIGHT * take_rows(t) as f32
                             } else {
                                 0.0
                             };

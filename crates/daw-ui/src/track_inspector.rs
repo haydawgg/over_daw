@@ -15,6 +15,9 @@ use crate::{
 /// pixels wider every frame until it hit its maximum width.
 const SLIDER_OVERHANG: f32 = 6.0;
 
+/// Panel height that holds the channel header and every section open.
+const ROOMY_INSPECTOR: f32 = 800.0;
+
 #[derive(Clone, Copy)]
 enum InspectorOutputChoice {
     Master,
@@ -353,6 +356,9 @@ impl DawApp {
             }
             return;
         }
+        // A tall panel opens its folded sections instead of leaving the space
+        // under them empty. Each size remembers what was folded in it.
+        let roomy = ui.available_height() >= ROOMY_INSPECTOR;
         egui::ScrollArea::vertical()
             .id_salt("synth_panel_scroll")
             // Fill the panel's width exactly; a shrink-to-content scroll area let
@@ -551,7 +557,8 @@ impl DawApp {
                             .add(
                                 Button::new("Monitor")
                                     .small()
-                                    .toggled(track.monitor_input, role::MONITOR, OnStyle::Tint)
+                                    .toggled(
+ track.monitor_input, role::MONITOR, theme::monitor_look(track.monitor_input, track.armed).1)
                                     .tooltip("Hear this armed track. For audio, enable Monitor input in Recording options."),
                             )
                             .clicked()
@@ -791,8 +798,8 @@ impl DawApp {
                         || track.midi_output_port.is_some()
                         || track.input_source != daw_core::TrackInputSource::Midi;
                     egui::CollapsingHeader::new(io_summary)
-                        .id_salt(("inspector_io_routing", generation, tid))
-                        .default_open(non_default_io)
+                        .id_salt(("inspector_io_routing", generation, tid, roomy))
+                        .default_open(roomy || non_default_io)
                         .show(ui, |ui| {
                     if input_locked { ui.weak("Input routing is locked during recording."); ui.disable(); }
                     ui.horizontal_wrapped(|ui| {
@@ -827,6 +834,8 @@ impl DawApp {
                             midi_routing_changed = true;
                             synth_discrete = true;
                         }
+                        ui.end_row();
+                        theme::caption_fixed(ui, "Channel");
                         let channel = track
                             .midi_input_channel
                             .map_or_else(|| "Omni".to_owned(), |c| format!("Ch {}", c + 1));
@@ -861,8 +870,8 @@ impl DawApp {
                             midi_routing_changed = true;
                             synth_discrete = true;
                         }
-                        ui.add_space(6.0);
-                        theme::caption_fixed(ui, "Out");
+                        ui.end_row();
+                        theme::caption_fixed(ui, "MIDI Out");
                         let port = track
                             .midi_output_port
                             .clone()
@@ -870,7 +879,7 @@ impl DawApp {
                         let mut chosen_output: Option<Option<String>> = None;
                         theme::Dropdown::new(format!("midi_out_port_{tid}"), &port)
                             .small()
-                            .width(130.0)
+                            .width(104.0)
                             .tooltip("Send this track's notes and CCs to hardware MIDI")
                             .show(ui, |ui| {
                                 if ui.selectable_label(port == "Off", "Off").clicked() {
@@ -896,7 +905,7 @@ impl DawApp {
                             midi_routing_changed = true;
                             synth_discrete = true;
                         }
-                        ui.add_space(6.0);
+                        ui.end_row();
                         }
                         theme::caption_fixed(ui, "Rec Input");
                         let label = match track.input_source {
@@ -977,8 +986,8 @@ impl DawApp {
                         || track.stereo_width != 1.0
                         || track.phase_invert;
                     egui::CollapsingHeader::new("Trim, Width & Polarity")
-                        .id_salt(("inspector_utility", generation, tid))
-                        .default_open(utility_set)
+                        .id_salt(("inspector_utility", generation, tid, roomy))
+                        .default_open(roomy || utility_set)
                         .show(ui, |ui| {
                     // Same shape as Volume and Pan: caption, slider, editable value box.
                     ui.horizontal(|ui| {
@@ -1103,8 +1112,8 @@ impl DawApp {
                     } else {
                         "Folder & Edit Group"
                     })
-                    .id_salt(("track_options", generation, tid))
-                    .default_open(organised)
+                    .id_salt(("track_options", generation, tid, roomy))
+                    .default_open(roomy || organised)
                     .show(ui, |ui| {
                         track_edit_options(ui,track,input_locked,&mut synth_gesture,&mut synth_discrete,&mut midi_routing_changed,&mut pending_cmds);
                     });

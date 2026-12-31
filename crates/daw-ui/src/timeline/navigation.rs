@@ -202,6 +202,11 @@ impl TimelineView {
         };
         // Alt+wheel steps the track height.
         if alt && wheel != 0.0 {
+            if self.fit_rows {
+                // Step from the size on screen.
+                self.fit_rows = false;
+                self.row_height_index = usize::from(self.fit_row_height >= TRACK_ROW_HEIGHT);
+            }
             self.row_height_index = if wheel > 0.0 {
                 (self.row_height_index + 1).min(ROW_HEIGHTS.len() - 1)
             } else {

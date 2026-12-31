@@ -631,30 +631,27 @@ impl TimelineView {
                 {
                     frame.rename_rect = Some(header_rect.intersect(lp.clip_rect()));
                 }
-                lp.with_clip_rect(header_rect).text(
-                    egui::pos2(cr.left() + 6.0, cr.top() + 1.0),
-                    egui::Align2::LEFT_TOP,
-                    // The note preview already says "MIDI"; the header is for the name.
-                    format!("{}{}", if clip.muted { "[Muted] " } else { "" }, clip.name),
-                    egui::FontId::proportional(12.0),
-                    theme::palette::HIGHLIGHT,
-                );
+                // The note preview already says "MIDI"; the header is for the name.
+                let title = format!("{}{}", if clip.muted { "[Muted] " } else { "" }, clip.name);
+                if !short_clip(cr) {
+                    paint_clip_title(&lp, header_rect, title.clone(), None);
+                }
                 if clip.takes.len() > 1 {
                     let rect = paint_take_pill(&lp, cr, clip.takes.len(), clip.active_take);
                     self.take_pill_rects_next
                         .push((track_id, SelectedClip::Midi(clip.id), rect));
                 }
 
-                let preview_rect = egui::Rect::from_min_max(
-                    egui::pos2(cr.left() + 2.0, cr.top() + header_h + 2.0),
-                    egui::pos2(cr.right() - 2.0, cr.bottom() - 3.0),
-                );
+                let preview_rect = clip_preview_rect(cr);
                 draw_midi_preview(
                     &lp,
                     preview_rect,
                     clip,
                     lerp_color(track_accent, theme::palette::HIGHLIGHT, 0.72),
                 );
+                if short_clip(cr) {
+                    paint_clip_title(&lp, header_rect, title, Some(fill));
+                }
                 if clip.looped {
                     paint_loop_dividers(&lp, cr, clip.length_ticks, clip.loop_cycle_ticks());
                 }
@@ -787,23 +784,16 @@ impl TimelineView {
                         (s, c) => format!(" ({s:+} st {c:+} ct)"),
                     });
                 }
-                lp.with_clip_rect(header_rect).text(
-                    egui::pos2(cr.left() + 6.0, cr.top() + 1.0),
-                    egui::Align2::LEFT_TOP,
-                    title_label,
-                    egui::FontId::proportional(12.0),
-                    theme::palette::HIGHLIGHT,
-                );
+                if !short_clip(cr) {
+                    paint_clip_title(&lp, header_rect, title_label.clone(), None);
+                }
                 if ac.takes.len() > 1 {
                     let rect = paint_take_pill(&lp, cr, ac.takes.len(), ac.active_take);
                     self.take_pill_rects_next
                         .push((track_id, SelectedClip::Audio(ac.id), rect));
                 }
 
-                let preview_rect = egui::Rect::from_min_max(
-                    egui::pos2(cr.left() + 2.0, cr.top() + header_h + 2.0),
-                    egui::pos2(cr.right() - 2.0, cr.bottom() - 3.0),
-                );
+                let preview_rect = clip_preview_rect(cr);
                 if let Some(buf) = decoded
                     && preview_rect.height() > 4.0
                     && !buf.peaks.is_empty()
@@ -820,6 +810,11 @@ impl TimelineView {
                             if selected { 0.68 } else { 0.42 },
                         ),
                     );
+                }
+                if short_clip(cr) {
+                    // The waveform right behind the name already says "audio".
+                    let title = title_label.replacen("AUD · ", "", 1);
+                    paint_clip_title(&lp, header_rect, title, Some(fill));
                 }
                 paint_fades(&lp, cr, ac, px_per_tick);
                 if !ac.recording_gaps.is_empty() {

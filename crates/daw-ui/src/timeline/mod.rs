@@ -60,6 +60,10 @@ pub(crate) const TRACK_ROW_HEIGHT: f32 = 56.0;
 const HEADER_INSET: f32 = 4.0;
 /// Small, medium (default), and large track rows.
 const ROW_HEIGHTS: [f32; 3] = [40.0, TRACK_ROW_HEIGHT, 88.0];
+/// The Add Track button under the last row, with the space above it.
+const ADD_TRACK_HEIGHT: f32 = 30.0;
+/// Rows sized to fit never get smaller than one line of buttons.
+const MIN_FIT_ROW_HEIGHT: f32 = 28.0;
 
 /// Result returned from [`TimelineView::ui`] so the host can dispatch audio updates cleanly.
 #[derive(Debug, Default)]
@@ -220,8 +224,12 @@ pub struct TimelineView {
     /// Saved track templates offered by the "From template" menu (kept
     /// current by the app; see `track_templates`).
     pub track_templates: Vec<crate::track_templates::TemplateEntry>,
-    /// Index into [`ROW_HEIGHTS`].
+    /// Index into [`ROW_HEIGHTS`], unless the rows fit the view.
     row_height_index: usize,
+    /// Rows shrink from the medium size until every track is in view.
+    pub(crate) fit_rows: bool,
+    /// The row height that fits, worked out as the tracks are drawn.
+    fit_row_height: f32,
     /// Track whose header is being dragged to a new position.
     track_drag: Option<u64>,
     /// Clips (drag clips, marquee) or Range (select a span of time).
@@ -340,6 +348,8 @@ impl Default for TimelineView {
             track_levels: HashMap::new(),
             track_templates: Vec::new(),
             row_height_index: 1,
+            fit_rows: true,
+            fit_row_height: TRACK_ROW_HEIGHT,
             track_drag: None,
             height_drag: None,
             edit_mode: EditMode::Clips,
@@ -466,13 +476,73 @@ impl TimelineView {
 
     /// Default height of a track row (lane and header): View zoom's row size.
     pub(crate) fn row_height(&self) -> f32 {
-        ROW_HEIGHTS[self.row_height_index]
+        if self.fit_rows {
+            self.fit_row_height
+        } else {
+            ROW_HEIGHTS[self.row_height_index]
+        }
+    }
+
+    /// The height `track`'s row asks for when the arrangement is sized to its
+    /// tracks: rows that fit want the medium size.
+    pub(crate) fn wanted_track_height(&self, track: &daw_core::Track) -> f32 {
+        track.lane_height.unwrap_or(if self.fit_rows {
+            TRACK_ROW_HEIGHT
+        } else {
+            self.row_height()
+        })
+    }
+
+    /// Sizes the rows so that every track and Add Track fit in `room` points.
+    /// Rows the user resized keep their height; open lanes keep theirs.
+    fn fit_row_height_to(&mut self, project: &Project, room: f32) {
+        if !self.fit_rows {
+            return;
+        }
+        let mut fixed = ADD_TRACK_HEIGHT;
+        let mut rows = 0_u32;
+        for (idx, track) in project.tracks.iter().enumerate() {
+            if self.track_hidden(project, idx) {
+                continue;
+            }
+            match track.lane_height {
+                Some(height) => fixed += height,
+                None => rows += 1,
+            }
+            if track.is_frozen() {
+                continue;
+            }
+            fixed +=
+                self.automation_lanes.get(&track.id).map_or(0, Vec::len) as f32 * AUTO_LANE_HEIGHT;
+            if self.expanded_takes.contains(&track.id) {
+                fixed += take_rows(track) as f32 * TAKE_LANE_HEIGHT;
+            }
+        }
+        if self.show_master_automation {
+            rows += 1;
+            fixed += self.master_auto_lanes.len() as f32 * AUTO_LANE_HEIGHT;
+        }
+        self.fit_row_height = ((room - fixed) / rows.max(1) as f32)
+            .floor()
+            .clamp(MIN_FIT_ROW_HEIGHT, TRACK_ROW_HEIGHT);
     }
 
     /// Height of `track`'s row: its own size if resized, else the default.
     pub(crate) fn track_height(&self, track: &daw_core::Track) -> f32 {
         track.lane_height.unwrap_or_else(|| self.row_height())
     }
+}
+
+/// Take lanes `track` shows when its takes are expanded.
+fn take_rows(track: &daw_core::Track) -> usize {
+    track
+        .clips
+        .iter()
+        .map(|c| c.takes.len())
+        .chain(track.audio_clips.iter().map(|c| c.takes.len()))
+        .max()
+        .filter(|&n| n > 1)
+        .unwrap_or(0)
 }
 
 /// Appends a track named after its position, registers it with the engine, and

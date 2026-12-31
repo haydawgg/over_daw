@@ -2042,34 +2042,48 @@ fn targeting_uses_whole_folded_row_without_crossing_pitch_boundary() {
     }
 }
 
-#[test]
-fn compact_chord_and_notes_have_distinct_click_targets() {
-    let mut editor = Editor::new();
+/// Clicks a button of the toolbar by its label.
+fn click_label(editor: &mut Editor, label: &str) {
     let (_, frame) = editor.frame(vec![]);
     let nodes = frame.platform_output.accesskit_update.unwrap().nodes;
-    let button = |label: &str| {
+    let r = nodes
+        .iter()
+        .find_map(|(_, n)| {
+            n.label().filter(|name| *name == label)?;
+            n.bounds()
+        })
+        .unwrap_or_else(|| panic!("missing {label}"));
+    editor.click(egui::pos2(
+        ((r.x0 + r.x1) * 0.5) as f32,
+        ((r.y0 + r.y1) * 0.5) as f32,
+    ));
+    // Let a menu it opened take its size.
+    for _ in 0..3 {
+        editor.frame(vec![]);
+    }
+}
+
+#[test]
+fn rarely_used_controls_live_in_menus_that_still_work() {
+    let mut editor = Editor::new();
+    let labels = |editor: &mut Editor| -> Vec<String> {
+        let (_, frame) = editor.frame(vec![]);
+        let nodes = frame.platform_output.accesskit_update.unwrap().nodes;
         nodes
             .iter()
-            .find_map(|(_, n)| {
-                n.label().filter(|name| *name == label)?;
-                n.bounds()
-            })
-            .unwrap_or_else(|| panic!("missing {label}"))
+            .filter_map(|(_, n)| n.label().map(str::to_owned))
+            .collect()
     };
-    let chord = button("Chord");
-    let notes = button("Notes");
-    assert!(chord.x1 <= notes.x0 || chord.y1 <= notes.y0);
-    editor.click(egui::pos2(
-        ((chord.x0 + chord.x1) / 2.) as f32,
-        ((chord.y0 + chord.y1) / 2.) as f32,
-    ));
-    let (_, frame) = editor.frame(vec![]);
-    assert!(
-        frame
-            .shapes
-            .iter()
-            .any(|s| matches!(&s.shape,egui::Shape::Text(t) if t.galley.text()=="Major"))
-    );
+    let bar = labels(&mut editor);
+    for moved in ["Insert Chord", "Chord", "Link", "Lock"] {
+        assert!(!bar.iter().any(|l| l == moved), "{moved} is on the toolbar");
+    }
+    click_label(&mut editor, "Piano roll view options");
+    assert!(editor.view.link_seeks);
+    click_label(&mut editor, "Follow the playhead when seeking");
+    assert!(!editor.view.link_seeks);
+    click_label(&mut editor, PitchViewMode::DrumKit.label());
+    assert_eq!(editor.view.pitch_view_mode, PitchViewMode::DrumKit);
 }
 
 /// Press at `from_tick`, move to the middle, then move to `to_tick` and
@@ -2297,20 +2311,10 @@ fn insert_chord_menu_follows_the_selected_channel() {
         .project
         .add_note_with_channel(editor.track, editor.clip, 72, 90, 2000, 240, Some(6))
         .unwrap();
-    let (_, frame) = editor.frame(vec![]);
+    editor.frame(vec![]);
     editor.view.selected_notes = vec![id];
-    let nodes = frame.platform_output.accesskit_update.unwrap().nodes;
-    let r = nodes
-        .iter()
-        .find_map(|(_, n)| {
-            n.label().filter(|name| *name == "Chord")?;
-            n.bounds()
-        })
-        .unwrap();
-    editor.click(egui::pos2(
-        ((r.x0 + r.x1) * 0.5) as f32,
-        ((r.y0 + r.y1) * 0.5) as f32,
-    ));
+    click_label(&mut editor, "Notes");
+    click_label(&mut editor, "Insert Chord");
     let (_, frame) = editor.frame(vec![]);
     let pos = frame
         .shapes

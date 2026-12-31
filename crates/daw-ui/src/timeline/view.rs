@@ -359,15 +359,24 @@ impl TimelineView {
                             ui.separator();
                         }
                         ui.label(theme::micro_heading("Track height"));
-                        let mut index = self.row_height_index;
+                        // Past the fixed sizes: rows that fit the view.
+                        const FIT: usize = ROW_HEIGHTS.len();
+                        let mut index = if self.fit_rows {
+                            FIT
+                        } else {
+                            self.row_height_index
+                        };
                         if theme::segmented(
                             ui,
                             "arrangement_row_height",
                             &mut index,
-                            &[(0, "Small"), (1, "Medium"), (2, "Large")],
+                            &[(FIT, "Fit all"), (0, "Small"), (1, "Medium"), (2, "Large")],
                             theme::Size::Small,
                         ) {
-                            self.row_height_index = index;
+                            self.fit_rows = index == FIT;
+                            if !self.fit_rows {
+                                self.row_height_index = index;
+                            }
                         }
                         ui.label(
                             egui::RichText::new("Or Alt+scroll over the tracks")
@@ -486,13 +495,23 @@ impl TimelineView {
             } else {
                 12.0
             };
-        let lane_height = self.row_height();
         let gutter_width = (ui.available_width() * 0.22).clamp(144.0, 190.0);
 
-        let canvas_ticks = meter.bar_tick(u64::from(canvas_bars(total_display_bars)));
-        let canvas_width =
-            (canvas_ticks as f32 * self.pixels_per_beat / ticks_per_beat as f32).max(400.0);
         let px_per_tick = self.pixels_per_beat / (ticks_per_beat as f32);
+        // The grid runs to the end of the song or of the view, whichever is
+        // further, so a short song leaves no dead area to its right.
+        let song_ticks = meter.bar_tick(u64::from(canvas_bars(total_display_bars)));
+        let song_width = (song_ticks as f32 * px_per_tick).max(400.0);
+        let view_width = ui.available_width() - gutter_width;
+        let (canvas_ticks, canvas_width) = if song_width < view_width {
+            let last = (view_width / px_per_tick) as u64;
+            (
+                meter.bar_tick(meter.bar_index(last) + 1).max(song_ticks),
+                view_width,
+            )
+        } else {
+            (song_ticks, song_width)
+        };
 
         // 1. Reserve pinned Header + Bar/Beat Ruler row ABOVE vertical scroll.
         let mut ruler_viewport_rect = egui::Rect::NOTHING;
@@ -715,6 +734,9 @@ Right-click: set a punch locator or add a marker",
             })
             .inner
         });
+
+        self.fit_row_height_to(project, ui.available_height());
+        let lane_height = self.row_height();
 
         // 2. Vertically scrollable Track Gutter + Horizontally scrollable Track Lanes.
         let mut h_scroll_x = 0.0_f32;
