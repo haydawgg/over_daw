@@ -4,6 +4,7 @@
 //! without the ML, download and hashing dependencies.
 
 pub mod beatbox;
+pub mod beats;
 pub mod drum_kit;
 mod expression;
 pub mod ingest;
