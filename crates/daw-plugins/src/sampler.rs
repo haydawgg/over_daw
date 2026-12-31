@@ -25,7 +25,7 @@ const RESONANCE: usize = 11;
 const LEVEL: usize = 12;
 
 const PARAMS: &[ParamSpec] = &[
-    ParamSpec::new(0, "Root Key", 0.0, 127.0, 60.0, Unit::Plain).stepped(),
+    ParamSpec::new(0, "Root Key", 0.0, 127.0, 60.0, Unit::Key).stepped(),
     ParamSpec::new(1, "Tune", -100.0, 100.0, 0.0, Unit::Cents),
     ParamSpec::new(2, "Start", 0.0, 1.0, 0.0, Unit::Percent),
     ParamSpec::new(3, "End", 0.0, 1.0, 1.0, Unit::Percent),
