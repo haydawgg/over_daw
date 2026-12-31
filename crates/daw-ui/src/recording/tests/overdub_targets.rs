@@ -248,3 +248,34 @@ fn stopping_after_a_trimmed_loop_does_not_extend_it_or_repeat_the_overdub() {
         "hidden={hidden:?} overdub={overdub:?}"
     );
 }
+
+#[test]
+fn an_overdub_into_a_linked_clip_plays_in_every_copy() {
+    let mut app = DawApp::new();
+    let track = app.project.tracks[0].id;
+    app.project.track_mut(track).unwrap().clips.clear();
+    let first = app.project.add_clip(track, "Hook", 0, 3840).unwrap();
+    app.project.add_note(track, first, 50, 80, 0, 120).unwrap();
+    let copy = daw_core::model::ClipPlacement::Copy;
+    let source = daw_core::model::TimelineClip::Midi(first);
+    let second = app
+        .project
+        .place_timeline_clip(track, source, track, 7680, copy)
+        .unwrap();
+    app.project.link_phrases(&[first, second]).unwrap();
+    let steps = app.edits.undo_len();
+
+    // Recorded with a bend, which linked clips share as well.
+    let saved = record_overdub(&mut app, 7680);
+    let clips = [first, second].map(|id| saved.clip(track, id).unwrap());
+    let played: Vec<_> = clips[0]
+        .notes
+        .iter()
+        .map(|n| (n.start_tick, n.pitch))
+        .collect();
+    assert_eq!(played, [(0, 50), (60, 72)]);
+    assert!(clips[0].same_phrase(clips[1]));
+    assert_eq!(clips[0].control_events.len(), 1);
+    assert_eq!(saved.linked_copies(first).len(), 2);
+    assert_eq!(app.edits.undo_len(), steps + 1);
+}

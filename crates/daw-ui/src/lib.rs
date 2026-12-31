@@ -944,6 +944,7 @@ impl eframe::App for DawApp {
         }
         self.handle_dropped_files(&ctx, ui_time);
         self.show_file_workflows(&ctx, frame, ui_time);
+        self.report_phrase_news(ui_time);
         self.focus.end_pass(&ctx);
     }
 }

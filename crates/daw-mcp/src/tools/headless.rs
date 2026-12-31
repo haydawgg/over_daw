@@ -307,7 +307,7 @@ impl LiveHostBackend for HeadlessHost {
         let before = self.project.clone();
         let mut focus = None;
         match f(&mut self.project, &mut focus) {
-            Ok(val) => {
+            Ok(mut val) => {
                 // The desktop's commit rules: one labeled step, none for a
                 // no-op, and a rollback when the result could not be saved.
                 let outcome = self.edits.commit(
@@ -319,6 +319,7 @@ impl LiveHostBackend for HeadlessHost {
                 if let CommitOutcome::Rejected(err) = outcome {
                     return Err(err);
                 }
+                super::add_phrase_news(&mut val, &self.edits.take_phrase_news());
                 Ok(val)
             }
             Err(err) => {

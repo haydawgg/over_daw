@@ -245,8 +245,8 @@ impl DawApp {
                     arrange::link(&mut p, pair, bar)?;
                     "Placed a linked clip. Edit notes in either copy."
                 }
-                Action::Unique((t, c)) => {
-                    p.make_unique(t, c);
+                Action::Unique((_, c)) => {
+                    p.make_independent(c);
                     "This clip now edits independently."
                 }
                 Action::New(role) => {

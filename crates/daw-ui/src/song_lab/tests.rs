@@ -20,7 +20,7 @@ fn linked_notes_reopen_follow_widget_edits_and_detach() {
     assert_eq!(a.project, before);
     a.lab_action(Action::Place((t, id), 1)).unwrap();
     a.project = reopen(&a.project);
-    let other = a.project.phrase_group(t, id).unwrap().clips[1];
+    let other = a.project.linked_copies(id)[1];
     let local = a.project.clip(t, id).unwrap().notes[0].id;
     assert_ne!(a.project.clip(t, other).unwrap().notes[0].id, local);
     a.edits.begin_frame(Some(a.project.clone()));
@@ -35,7 +35,7 @@ fn linked_notes_reopen_follow_widget_edits_and_detach() {
     assert_eq!(a.project.clip(t, other).unwrap().notes[0].pitch, 64);
     a.perform_undo(1.);
     a.perform_undo(2.);
-    assert!(a.project.phrase_group(t, id).is_some());
+    assert_eq!(a.project.linked_copies(id), [id, other]);
 }
 
 #[test]
@@ -44,7 +44,7 @@ fn step_edits_propagate_and_a_split_breaks_the_link() {
     let t = a.project.add_track("Beat").unwrap();
     let id = a.project.add_pattern(t, 0).unwrap();
     a.lab_action(Action::Place((t, id), 2)).unwrap();
-    let other = a.project.phrase_group(t, id).unwrap().clips[1];
+    let other = a.project.linked_copies(id)[1];
     let mut pattern = *a.project.clip(t, id).unwrap().pattern.clone().unwrap();
     pattern.set(0, 0, 2, Some(Hit::default()));
     a.edit(Sync::SEQUENCE, |a| {
@@ -55,9 +55,42 @@ fn step_edits_propagate_and_a_split_breaks_the_link() {
     assert_eq!(b.notes.len(), 1);
     assert_ne!(b.notes[0].id, a.project.clip(t, id).unwrap().notes[0].id);
     a.edit(Sync::SEQUENCE, |a| {
-        a.project.clip_mut(t, id).unwrap().length_ticks /= 2
+        a.project.split_midi_clip(t, id, 960).unwrap()
     });
-    assert!(a.project.phrase_group(t, other).is_none());
+    assert!(a.project.linked_copies(other).is_empty());
+}
+
+/// The first prototype kept links inside `song_lab`.
+#[test]
+fn links_saved_by_the_first_prototype_still_follow() {
+    let mut a = DawApp::new();
+    let t = a.project.add_track("Phrase").unwrap();
+    let id = a.project.add_clip(t, "Idea", 0, 3840).unwrap();
+    let note = a.project.add_note(t, id, 60, 90, 0, 480).unwrap();
+    a.lab_action(Action::Place((t, id), 1)).unwrap();
+    let other = a.project.linked_copies(id)[1];
+    let mut json = serde_json::to_value(&a.project).unwrap();
+    let song = json.as_object_mut().unwrap();
+    song.remove("phrase_links");
+    song.insert(
+        "song_lab".into(),
+        serde_json::json!({ "links": [{ "track": t, "clips": [id, other] }] }),
+    );
+    let (opened, notes) = Project::from_json_with_report(&json.to_string()).unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+    a.project = opened;
+    assert_eq!(a.project.linked_copies(id), [id, other]);
+    assert!(
+        !serde_json::to_string(&a.project)
+            .unwrap()
+            .contains("song_lab")
+    );
+    a.edit(Sync::SEQUENCE, |a| {
+        a.project.clip_mut(t, id).unwrap().notes[0].pitch = 64
+    });
+    let copy = a.project.clip(t, other).unwrap().notes[0];
+    assert_eq!(copy.pitch, 64);
+    assert_ne!(copy.id, note);
 }
 
 #[test]

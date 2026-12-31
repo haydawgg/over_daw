@@ -422,6 +422,9 @@ pub(super) fn stage(
         result["preview_id"] = Value::Null;
         return Ok(result);
     }
+    // Show and compare what an accepted preview will really change.
+    let news = after.follow_linked_phrases(&before);
+    super::add_phrase_news(&mut result, &news);
     after.normalize_derived_state();
     roles.prune(&after);
     result["remembered_notes"] = json!(roles.len());
@@ -456,6 +459,9 @@ pub(super) fn stage(
                 break;
             }
         }
+    }
+    if !news.unlinked.is_empty() {
+        warnings.extend(news.message());
     }
     result["warnings"] = json!(warnings);
     result["description"] = json!(brief.description);

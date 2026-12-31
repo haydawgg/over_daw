@@ -23,7 +23,9 @@ mod control_time;
 mod instrument;
 mod note_edit;
 mod persistence;
+mod phrase_links;
 mod pitch_inversion;
+pub use phrase_links::{PhraseLink, PhraseNews, Unlinked};
 mod placement;
 pub use placement::{ClipPlacement, TimelineClip};
 mod production;
@@ -196,6 +198,10 @@ pub struct Project {
     /// Optional stable identity for a user-enabled creative journal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal_id: Option<String>,
+    /// MIDI clips that share a phrase. They stay ordinary clips, so a version
+    /// that ignores this still plays all their notes.
+    #[serde(default, skip_serializing_if = "Project::no_phrase_links")]
+    pub phrase_links: Shared<Vec<PhraseLink>>,
     pub name: String,
     /// On-disk schema version (see [`CURRENT_FORMAT_VERSION`]).
     #[serde(default)]
@@ -593,6 +599,7 @@ impl Project {
         Self {
             journal_id: None,
             song_lab: Default::default(),
+            phrase_links: Shared::default(),
             name: "OverDAW Starter".to_owned(),
             format_version: CURRENT_FORMAT_VERSION,
             transport: TransportState {
