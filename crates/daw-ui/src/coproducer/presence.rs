@@ -26,6 +26,11 @@ pub(super) fn request_label(req: &JsonRpcRequest) -> Option<&'static str> {
             "export_midi_clip" => "Request MIDI export",
             "analyze_harmony" | "beat_report" => "Analyze music",
             "analysis_job" => "Review production and track coverage",
+            "stage_performance" | "stage_ensemble" => "Propose a performance",
+            "analyze_performance" => "Measure performance",
+            "listen_to_preview" | "listen_to_project" | "listen_to_track" => {
+                "Request audio excerpt"
+            }
             "stage_mix" => "Propose a mix change",
             "sound_design" => "Create a processed sample",
             "compare_reference" => "Compare reference audio",

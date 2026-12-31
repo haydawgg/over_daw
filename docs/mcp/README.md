@@ -248,6 +248,14 @@ audio without its plug-ins, and remove any on a group, a return or the master.
 Undo restores them afterwards. A connected AI app can also use
 `bounce_and_analyze`, which renders those plug-ins on desktop.
 
+For timing, articulation and interaction between parts, see
+[Audition a groove with an AI client](co-producer-guide.md#audition-a-groove-with-an-ai-client).
+The desktop can share short WAV excerpts when the musician turns on
+**Share audio with AI clients** in Setup. Any connected client can then
+request repeated excerpts and may send them to a remote model. Leave this
+off for local measurements and desktop playback. The [two-bar trial](groove-trial.md)
+provides a control with exact timing offsets.
+
 For a full native review, send `analysis_job` with
 `{"action":"start","range":"song"}`. Poll `status` with the returned `job_id`
 and request `result` to verify the media and read the aggregate report. One

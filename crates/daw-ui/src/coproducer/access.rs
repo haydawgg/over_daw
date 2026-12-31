@@ -17,6 +17,18 @@ impl CoProducerState {
     // New tools are denied in Propose only until their effects have been reviewed.
     pub(super) fn authorize_client(&self, req: &JsonRpcRequest) -> Result<(), String> {
         let trial = self.trial.is_some();
+        if req.method == "tools/call"
+            && matches!(
+                req.params["name"].as_str(),
+                Some("listen_to_project" | "listen_to_track" | "listen_to_preview")
+            )
+        {
+            return if self.share_audio && !self.read_only && !trial {
+                Ok(())
+            } else {
+                Err("Audio sharing unavailable. Use local analyze_performance or enable sharing in Co-Producer Setup outside Read-Only Lock and local trials.".into())
+            };
+        }
         // The tools check the lock before they write to the song. Pending
         // proposals are the musician's to keep or discard while it is on.
         if self.read_only && req.method == "tools/call" && req.params["name"] == "discard_preview" {
@@ -59,6 +71,7 @@ impl CoProducerState {
             | "inspect_midi_file"
             | "search_samples"
             | "get_preview_status"
+            | "analyze_performance"
             | "analysis_job"
             | "get_last_bounce" => true,
             "compare_reference" => {
@@ -81,7 +94,9 @@ impl CoProducerState {
             ),
             _ if trial => false,
             // These standalone tools are always staged with keep_previous.
-            "stage_mix"
+            "stage_performance"
+            | "stage_ensemble"
+            | "stage_mix"
             | "choose_clip_take"
             | "edit_midi_expression"
             | "write_pitch_glide"
@@ -145,6 +160,16 @@ impl DawApp {
             "read_only" => "Clients can inspect the song. Editing and rendering are locked.",
             _ => "Clients can edit directly, control playback and export files.",
         });
+        if self.coproducer.read_only {
+            self.coproducer.share_audio = false;
+        }
+        if self.coproducer.enabled && !self.coproducer.read_only {
+            ui.checkbox(
+                &mut self.coproducer.share_audio,
+                "Share audio with AI clients",
+            );
+            ui.small("Any connected client can request repeated excerpts of the mix, stems and previews and may send them to a remote model. Resets when the server stops.");
+        }
         ui.checkbox(&mut self.coproducer.follow_ai, "Follow AI")
             .on_hover_text("Select the tracks and clips edited by Co-Producer.");
     }
@@ -313,5 +338,118 @@ mod tests {
         };
         daw_mcp::tools::discard_preview(&mut desktop, first.as_str().unwrap()).unwrap();
         assert_eq!(pending(&app).1, [second.as_str().unwrap()]);
+    }
+}
+
+#[cfg(test)]
+mod listening_tests {
+    use super::super::{
+        recorded_take_tests::rpc,
+        tests::{finish, submit},
+    };
+    use super::*;
+    #[test]
+    fn audio_sharing_is_local_opt_in_and_expires_with_project_or_server() {
+        let mut app = DawApp::new();
+        let ctx = egui::Context::default();
+        app.coproducer.enabled = true;
+        app.coproducer.read_only = false;
+        app.coproducer.propose_only = true;
+        app.ensure_coproducer_at(&ctx, || None);
+        let t = app.project.add_track("Answer").unwrap();
+        let c = app.project.add_clip(t, "Trial", 0, 3840).unwrap();
+        app.project.add_note(t, c, 48, 100, 240, 240).unwrap();
+        let before = app.project.clone();
+        let job=rpc(&mut app,&ctx,"analysis_job",json!({"action":"start","start_tick":0,"end_tick":960,"performance_excerpt":true,"stem_track_ids":[t],"tail_secs":0})).unwrap();
+        let id = &job["job_id"];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+        loop {
+            let result = rpc(
+                &mut app,
+                &ctx,
+                "analysis_job",
+                json!({"action":"status","job_id":id}),
+            )
+            .unwrap();
+            if result["status"] != "pending" {
+                assert_eq!(result["status"], "complete", "{result}");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+        }
+        let source = json!({"job_id":id});
+        assert!(rpc(&mut app, &ctx, "listen_to_project", source.clone()).is_err());
+        let local = submit(&app, "analyze_performance", source.clone());
+        let report = finish(&mut app, &ctx, local);
+        assert_eq!(report["isError"], false, "{report}");
+        assert_eq!(report["content"].as_array().unwrap().len(), 1);
+        app.coproducer.share_audio = true;
+        assert_eq!(
+            rpc(&mut app, &ctx, "get_overdaw_context", json!({})).unwrap()["access"]["audio_sharing"],
+            true
+        );
+        for (tool, args) in [
+            ("listen_to_project", source.clone()),
+            ("listen_to_track", json!({"job_id":id,"track":t})),
+        ] {
+            let req = submit(&app, tool, args);
+            let res = finish(&mut app, &ctx, req);
+            assert_eq!(res["isError"], false, "{}", res["content"][0]);
+            assert_eq!(res["content"][1]["mimeType"], "audio/wav");
+            assert!(
+                res["content"][1]["data"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("UklG")
+            );
+        }
+        let staged = rpc(
+            &mut app,
+            &ctx,
+            "stage_performance",
+            json!({"feel":"laid_back","parts":[{"role":"keys","track":t,"clip_id":c}]}),
+        )
+        .unwrap();
+        let preview = &staged["preview_id"];
+        app.audition_with(
+            &ctx,
+            &json!({"action":"prepare","preview_id":preview,"start":"1.1.1","bars":1}),
+            |job, _| daw_mcp::analysis::bounce_and_analyze_project(&job.project, None, &job.args),
+        )
+        .unwrap();
+        loop {
+            let status = rpc(
+                &mut app,
+                &ctx,
+                "audition_preview",
+                json!({"action":"status","preview_id":preview}),
+            )
+            .unwrap();
+            if status["status"] != "rendering" {
+                assert_eq!(status["status"], "ready", "{status}");
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+        }
+        for version in ["original", "proposed"] {
+            let args = json!({"preview_id":preview,"version":version});
+            let req = submit(&app, "listen_to_preview", args.clone());
+            let res = finish(&mut app, &ctx, req);
+            assert_eq!(res["content"][1]["type"], "audio", "{}", res["content"][0]);
+            assert!(
+                rpc(&mut app, &ctx, "analyze_performance", args).unwrap()["frames"]
+                    .as_u64()
+                    .unwrap()
+                    > 0
+            );
+        }
+        assert_eq!(app.project, before);
+        app.coproducer.read_only = true;
+        assert!(rpc(&mut app, &ctx, "listen_to_project", source.clone()).is_err());
+        app.coproducer.read_only = false;
+        app.project.add_track("Edit").unwrap();
+        assert!(rpc(&mut app, &ctx, "listen_to_project", source).is_err());
+        app.stop_coproducer_server();
+        assert!(!app.coproducer.share_audio);
     }
 }

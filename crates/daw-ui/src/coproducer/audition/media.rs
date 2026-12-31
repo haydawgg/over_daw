@@ -271,7 +271,10 @@ impl DawApp {
             return None;
         }
         let id = match tool? {
-            "apply_preview" | "get_preview_status" => args["preview_id"].as_str()?,
+            "listen_to_preview"
+            | "analyze_performance"
+            | "apply_preview"
+            | "get_preview_status" => args["preview_id"].as_str()?,
             "batch" if args.get("preview_id").is_some() => args["preview_id"].as_str()?,
             "combine_directions" => args["parts"].as_array()?.first()?["preview_id"].as_str()?,
             "audition_preview"

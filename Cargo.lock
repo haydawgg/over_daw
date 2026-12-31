@@ -1238,11 +1238,13 @@ dependencies = [
 name = "daw-mcp"
 version = "1.3.0"
 dependencies = [
+ "base64 0.22.1",
  "daw-core",
  "daw-engine",
  "daw-plugins",
  "daw-save",
  "getrandom 0.4.3",
+ "hound",
  "midly",
  "percent-encoding",
  "rustfft",

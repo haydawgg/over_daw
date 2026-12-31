@@ -211,6 +211,54 @@ pub(crate) fn review_events(
     )
 }
 
+/// Compare *paired* attacks within each bar. A late offstep alone could
+/// equally be a pickup, and a chord should contribute only one observation.
+fn subdivision(bars: &BTreeMap<u64, Vec<u64>>) -> Value {
+    let mut pairs = Vec::new();
+    let mut triples = 0;
+    for times in bars.values() {
+        let mut groups = BTreeMap::<u64, [Option<u64>; 3]>::new();
+        for &t in times {
+            let index = (t + 24) / 480;
+            let base = index * 480;
+            let slot = match t.saturating_sub(base) {
+                0..=24 => 0,
+                136..=184 => 1,
+                192..=352 => 2,
+                _ => continue,
+            };
+            let group = groups.entry(index).or_default();
+            group[slot].get_or_insert(t);
+        }
+        for [start, middle, end] in groups.into_values() {
+            if let (Some(a), Some(b)) = (start, end) {
+                if middle.is_some() && b - a >= 288 {
+                    triples += 1;
+                } else if middle.is_none() {
+                    pairs.push(b - a);
+                }
+            }
+        }
+    }
+    pairs.sort_unstable();
+    let median = pairs.get(pairs.len() / 2).copied();
+    let evidence = if triples >= 2 && triples >= pairs.len() {
+        "triplets"
+    } else if pairs.len() < 3 {
+        "insufficient"
+    } else if pairs[pairs.len() * 3 / 4] - pairs[pairs.len() / 4] > 36 {
+        "mixed"
+    } else if median.is_some_and(|m| m > 258) {
+        "delayed_offsteps"
+    } else if median.is_some_and(|m| m < 222) {
+        "early_offsteps"
+    } else {
+        "straight"
+    };
+    json!({"evidence":evidence,"sixteenth_pairs":pairs.len(),"complete_triplets":triples,
+           "median_pair_share":median.map(|m|(m as f64/480.*1000.).round()/1000.)})
+}
+
 fn musicianship(
     p: &Project,
     g: &Grid,
@@ -309,6 +357,7 @@ fn musicianship(
                     .or_default()
                     .push(ev.start - meter.bar_tick(bar));
             }
+            let grid_evidence = subdivision(&bar_times);
             let mut patterns = BTreeMap::new();
             for times in bar_times.values_mut() {
                 times.sort_unstable();
@@ -327,7 +376,7 @@ fn musicianship(
                 focus.push(json!({"category":"groove","track_id":t.track.id,"instrument":class,"on_grid":quantized,"listen_for":"Compare the exact grid against the requested loose pocket. Preserve intentional anchors."}));
             }
             let center = mean(&offsets);
-            groove.push(json!({"track_id":t.track.id,"instrument":class,"attacks":events.len(),"grid_hits":quantized,
+            groove.push(json!({"subdivision":grid_evidence,"track_id":t.track.id,"instrument":class,"attacks":events.len(),"grid_hits":quantized,
                 "offset_ms_p10_median_p90":[offsets[offsets.len()/10],offsets[offsets.len()/2],offsets[offsets.len()*9/10]],
                 "unique_active_bar_rhythms":patterns.len(),"most_repeated_bar_rhythm_count":patterns.values().max(),
                 "mean_offset_ms":center,"off_sixteenth_mean_ms":mean(&offbeats),"reference_difference_ms":center.zip(baseline).map(|(a,b)|a-b),
@@ -388,12 +437,32 @@ fn musicianship(
     json!({"intent":intent,"priorities":focus,"groove":{"instruments":groove,"reference_track":reference,"reference_mean_ms":baseline,"mean_snare_after_kick_ms":mean(&gaps)},
     "arrangement":{"sections":sections,"activity_changes":transitions},"sound_design":textures,
     "vocal_readiness":{"entry_windows":entries,"scope":"Section entries are proxies. Check center-band profiles with the intended voice."},
-    "limits":"Written attack times against straight sixteenths. Section attack timings use exact marker bounds; density and activity use intersecting bars and include audio placements. Roles and quiet accents are inferred. Repetition and syncopation are descriptive."})
+    "limits":"Written offsets use straight sixteenths. Subdivision compares within-bar sixteenth pairs and complete triplets. Delayed offsteps can be swing or incomplete triplets. Section attack timings use exact marker bounds; density and activity use intersecting bars and include audio placements. Roles and quiet accents are inferred. Repetition and syncopation are descriptive."})
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn subdivision_separates_triplets_delayed_pairs_and_sparse_chords() {
+        let check = |times| subdivision(&BTreeMap::from([(0, times)]));
+        assert_eq!(
+            check(vec![0, 160, 320, 480, 640, 800])["evidence"],
+            "triplets"
+        );
+        let late = check(vec![0, 288, 480, 768, 960, 1248]);
+        assert_eq!(late["evidence"], "delayed_offsteps");
+        assert_eq!(late["median_pair_share"], 0.6);
+        assert_eq!(
+            check(vec![0, 0, 0, 240, 240, 240])["evidence"],
+            "insufficient"
+        );
+        assert_eq!(
+            check(vec![10, 250, 490, 730, 970, 1210])["evidence"],
+            "straight"
+        );
+    }
+
     #[test]
     fn midbar_sections_only_count_their_own_attacks_and_timing() {
         let mut p = Project::demo_4bar();

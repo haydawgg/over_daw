@@ -65,6 +65,7 @@ pub(crate) struct CoProducerState {
     ideas: ideas::Sidebar,
     pub(crate) ideas_open: bool,
     pub(crate) enabled: bool,
+    share_audio: bool,
     pub(crate) follow_ai: bool,
     pub(crate) read_only: bool,
     pub(crate) propose_only: bool,
@@ -130,6 +131,7 @@ impl CoProducerState {
             ideas: Default::default(),
             ideas_open: false,
             enabled: settings.coproducer_enabled,
+            share_audio: false,
             follow_ai: settings.coproducer_follow_ai,
             read_only: settings.coproducer_read_only,
             propose_only: settings.coproducer_propose_only,
@@ -274,6 +276,7 @@ impl DawApp {
     pub(crate) fn stop_coproducer_server(&mut self) {
         self.stop_reference();
         self.coproducer.recent_request = None;
+        self.coproducer.share_audio = false;
         self.coproducer.memory.forget_client();
         audition::media::cancel_client(&mut self.coproducer.media_check);
         self.coproducer.server = None;
@@ -440,6 +443,32 @@ impl DawApp {
             .flatten();
         if matches!(
             tool,
+            Some("listen_to_project" | "listen_to_track" | "listen_to_preview")
+        ) || (tool == Some("analyze_performance")
+            && env.request.params["arguments"].get("preview_id").is_some())
+        {
+            let args = &env.request.params["arguments"];
+            let clip = self.listening_excerpt(args, ui_time);
+            let mut response = tool_call_response(
+                env.request.id.unwrap_or(Value::Null),
+                clip.as_ref()
+                    .map(|c| c.measurements())
+                    .map_err(Clone::clone),
+            );
+            if tool != Some("analyze_performance")
+                && let Ok(clip) = clip
+                && let Some(content) = response
+                    .result
+                    .as_mut()
+                    .and_then(|r| r["content"].as_array_mut())
+            {
+                content.push(clip.audio_block());
+                self.coproducer
+                    .record_activity("Shared an audio excerpt with an AI client");
+            }
+            let _ = env.reply_tx.send(Some(response));
+        } else if matches!(
+            tool,
             Some("audition_preview" | "combine_directions" | "compare_reference")
         ) {
             let args = &env.request.params["arguments"];
@@ -467,7 +496,9 @@ impl DawApp {
         let reviewing = matches!(
             env.request.params["name"].as_str(),
             Some(
-                "stage_mix"
+                "stage_performance"
+                    | "stage_ensemble"
+                    | "stage_mix"
                     | "import_midi_clip"
                     | "choose_clip_take"
                     | "edit_midi_expression"
@@ -858,7 +889,7 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
     }
     fn session_access(&self) -> Value {
         let state = &self.app.coproducer;
-        json!({"mode":state.access_mode(),"read_only":state.read_only,"recording":self.app.recording.session.is_some(),"finalizing":self.app.recording.is_finalizing(),"follow_ai":self.app.coproducer.follow_ai})
+        json!({"mode":state.access_mode(),"audio_sharing":state.share_audio && !state.read_only && state.trial.is_none(),"read_only":state.read_only,"recording":self.app.recording.session.is_some(),"finalizing":self.app.recording.is_finalizing(),"follow_ai":self.app.coproducer.follow_ai})
     }
     fn recording_status(&self, offset: usize, limit: usize) -> Result<Value, String> {
         Ok(self.app.mcp_recording_status(offset, limit))
