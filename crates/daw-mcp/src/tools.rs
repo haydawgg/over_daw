@@ -39,6 +39,8 @@ use crate::plugins::{
 
 mod arrangement;
 mod mixing;
+mod performance;
+pub(crate) use performance::schema as performance_schema;
 mod sound_design;
 pub use arrangement::master_path;
 pub(crate) use arrangement::{
@@ -345,6 +347,14 @@ pub fn call_tool(
         "get_audio_clip_detail" => timeline_audio::inspect(host.project(), args_obj),
         "analyze_mix" | "bounce_and_analyze" => host.bounce_and_analyze(args_obj),
         "sound_design" => sound_design::request(host,args_obj),
+        "listen_to_preview" | "listen_to_track" | "listen_to_project" => Err("Audio sharing requires the desktop and explicit permission".into()),
+        "analyze_performance" => {
+            if args_obj.contains_key("version") || args_obj.contains_key("preview_id") { return Err("For preview analysis supply preview_id and version on desktop".into()); }
+            let id=args_obj.get("job_id").and_then(Value::as_str).ok_or("Supply job_id")?;
+            let track=args_obj.get("track").and_then(Value::as_u64);
+            Ok(crate::analysis::jobs::excerpt(host,id,track)?.measurements())
+        }
+        "stage_performance" | "stage_ensemble" => performance::stage(host,name,args_obj),
         "stage_mix" => mixing::stage(host,args_obj),
         "analysis_job" => crate::analysis::jobs::request(host,args_obj),
         "get_last_bounce" => host.last_bounce(),

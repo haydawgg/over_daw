@@ -4,6 +4,7 @@
 pub mod comparison;
 mod diagnostics;
 pub mod jobs;
+pub mod listening;
 mod review;
 mod stems;
 use std::path::{Path, PathBuf};
@@ -439,6 +440,11 @@ fn bounce_with_stem_renderers(
         } else {
             Value::Null
         };
+        if let Some(j) = job
+            && args.get("performance_excerpt") == Some(&Value::Bool(true))
+        {
+            j.capture(None, &decoded)?;
+        }
         drop(decoded);
         if let Some(j) = job {
             j.save_master(summary.clone(), mix.clone(), sections.clone());
@@ -664,6 +670,15 @@ fn bounce_with_stem_renderers(
                     continue;
                 }
             };
+            if let Some(j) = job
+                && args.get("performance_excerpt") == Some(&Value::Bool(true))
+                && args
+                    .get("stem_track_ids")
+                    .and_then(Value::as_array)
+                    .is_some_and(|ids| ids.len() == 1 && ids[0] == track.id)
+            {
+                j.capture(Some(track.id), &stem_audio)?;
+            }
             let has =
                 |t: &daw_core::Track| !t.clips.is_empty() || !t.playback_audio_clips().is_empty();
             let (has_content, has_content_in_range) = if is_bus {

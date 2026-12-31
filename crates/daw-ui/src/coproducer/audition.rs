@@ -436,6 +436,57 @@ impl DawApp {
             self.coproducer.refresh_in_flight = true;
         }
     }
+    pub(super) fn listening_excerpt(
+        &mut self,
+        args: &Value,
+        ui_time: f64,
+    ) -> Result<Arc<daw_mcp::analysis::listening::Excerpt>, String> {
+        if let Some(id) = args["preview_id"].as_str() {
+            if args.get("job_id").is_some() || args.get("track").is_some() {
+                return Err("Choose one preview or job".into());
+            }
+            self.poll_audition();
+            self.check_direction(id)?;
+            let a = self
+                .coproducer
+                .audition
+                .as_ref()
+                .ok_or("Prepare the preview first")?;
+            let direction = a.index(id).ok_or("Preview expired")?;
+            let i = match args["version"].as_str() {
+                Some("original") => 0,
+                Some("proposed") => direction,
+                _ => return Err("Specify original or proposed".into()),
+            };
+            let audio = a
+                .result
+                .as_ref()
+                .ok_or("Wait for the comparison")?
+                .as_ref()
+                .map_err(Clone::clone)?;
+            // Native-only comparisons can have no external media. Otherwise
+            // require the exact receipt just verified by the RPC worker.
+            if audio.media.stale()
+                || (!audio.media.is_empty()
+                    && !self
+                        .coproducer
+                        .checked_media
+                        .as_ref()
+                        .is_some_and(|m| Arc::ptr_eq(m, &audio.media)))
+            {
+                return Err(media::STALE.into());
+            }
+            return daw_mcp::analysis::listening::Excerpt::capture(&audio.versions[i].matched)
+                .map(Arc::new);
+        }
+        let id = args["job_id"].as_str().ok_or("Supply job_id")?;
+        daw_mcp::analysis::jobs::excerpt(
+            &mut DawAppMcpAdapter { app: self, ui_time },
+            id,
+            args["track"].as_u64(),
+        )
+    }
+
     pub(super) fn check_direction(&self, id: &str) -> Result<(), String> {
         let state = &self.coproducer;
         let preview = state

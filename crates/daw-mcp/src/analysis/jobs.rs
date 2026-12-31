@@ -1,4 +1,4 @@
-//! Session-owned, bounded checkpoints. Never publish a job WAV or retain PCM.
+//! Session-owned, bounded checkpoints. Only explicit listening jobs retain short in-memory excerpts.
 use super::*;
 use crate::tools::LiveHostBackend;
 use sha2::{Digest, Sha256};
@@ -17,6 +17,7 @@ pub(super) struct Measured {
 }
 #[derive(Default)]
 struct State {
+    excerpts: BTreeMap<Option<u64>, Arc<listening::Excerpt>>,
     phase: &'static str,
     planned: Vec<u64>,
     active: Option<u64>,
@@ -42,6 +43,11 @@ impl Worker {
     }
     pub fn save_master(&self, s: ExportSummary, m: MixAnalysisDto, sections: Value) {
         self.lock().master = Some((s, m, sections));
+    }
+    pub fn capture(&self, track: Option<u64>, audio: &DecodedAudio) -> Result<(), String> {
+        let excerpt = listening::Excerpt::capture(audio)?;
+        self.lock().excerpts.insert(track, Arc::new(excerpt));
+        Ok(())
     }
     pub fn plan(&self, ids: Vec<u64>) {
         self.lock().planned = ids;
@@ -209,6 +215,7 @@ fn run(
             state.master = previous.master.clone();
             state.reused_master = state.master.is_some();
             if exact {
+                state.excerpts.clone_from(&previous.excerpts);
                 state.cached = true;
                 state.planned = previous.planned.clone();
                 return Ok(report.clone());
@@ -429,6 +436,31 @@ fn busy(jobs: &VecDeque<Job>, revision: (u64, u64), p: &Project, path: Option<&P
     busy
 }
 
+/// Use the same project, revision and media checks as a final analysis result.
+pub fn excerpt(
+    host: &mut impl LiveHostBackend,
+    id: &str,
+    track: Option<u64>,
+) -> Result<Arc<listening::Excerpt>, String> {
+    let status = request(
+        host,
+        json!({"action":"result","job_id":id}).as_object().unwrap(),
+    )?;
+    if status["status"] != "complete" {
+        return Err(format!("Analysis is {}", status["status"]));
+    }
+    let job = host
+        .memory()
+        .analysis
+        .0
+        .iter()
+        .find(|j| j.id == id)
+        .ok_or("Unknown or expired analysis job")?;
+    job.work.lock().excerpts.get(&track).cloned().ok_or_else(|| {
+        "Start analysis_job with performance_excerpt:true. For a stem request exactly one stem_track_ids entry.".into()
+    })
+}
+
 pub fn request(
     host: &mut impl LiveHostBackend,
     args: &Map<String, Value>,
@@ -479,6 +511,8 @@ pub fn request(
         // an identical render can supply Master statistics and section energy.
         let compatible = |j: &&Job| {
             !fresh
+                && (settings.get("performance_excerpt") != Some(&Value::Bool(true))
+                    || j.args == settings)
                 && same_song(&j.snapshot, &p)
                 && j.path == path
                 && j.work.lock().phase == "complete"
@@ -565,6 +599,41 @@ mod tests {
         }
         panic!("timeout")
     }
+    #[test]
+    fn performance_excerpt_is_explicit_cached_and_bound_to_the_song() {
+        let mut h = TestHost::default();
+        let t = h.project.tracks[0].id;
+        let mut args = json!({"action":"start","start_tick":0,"end_tick":480,"stem_track_ids":[t],"tail_secs":0});
+        let mut previous = Value::Null;
+        for i in 0..3 {
+            if i > 0 {
+                args["performance_excerpt"] = json!(true);
+            }
+            let job = call(&mut h, args.clone());
+            let id = &job["job_id"];
+            let report = finish(&mut h, id);
+            assert_eq!(report["status"], "complete", "{report}");
+            let source = json!({"job_id":id,"track":t});
+            let stats = call_tool(&mut h, "analyze_performance", &source);
+            if i == 0 {
+                assert!(stats.is_err());
+                continue;
+            }
+            let stats = stats.unwrap();
+            assert!(stats["frames"].as_u64().unwrap() > 0);
+            assert!(stats.get("data").is_none());
+            assert!(call_tool(&mut h, "listen_to_track", &source).is_err());
+            assert!(excerpt(&mut h, id.as_str().unwrap(), None).is_ok());
+            if i == 2 {
+                assert_eq!(report["cache_hit"], true);
+                assert_eq!(stats, previous);
+                h.project.add_track("Edit").unwrap();
+                assert!(call_tool(&mut h, "analyze_performance", &source).is_err());
+            }
+            previous = stats;
+        }
+    }
+
     #[test]
     fn all_pages_match_fresh_and_edits_expire() {
         let mut h = TestHost::default();

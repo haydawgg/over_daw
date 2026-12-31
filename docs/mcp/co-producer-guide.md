@@ -661,10 +661,115 @@ including when used together in a dry-run batch for one review and Undo.
 4. For an EQ cutoff use `edit_automation` with `lane:"parameter"`, the exact slot/parameter ID, `value_unit:"Hz"`, and a point such as `{"position":"5.1.1","value":8100}`. The unit/range must match the writable built-in parameter. Existing normalized 0–1 calls still work; unknown third-party units are never guessed.
 5. MIDI pad triggers are not necessarily GM drum pitches. For a pitched Drum Rack, label the pads with the sounding pitches (e.g. `G1`, `Ab1`, `G1 to G2 lift`). The beat report can distinguish pitched and unpitched pads even on one rack. This is metadata-based; it does not hear an unlabeled sample or infer the pitch curve inside it.
 
+### Audition a groove with an AI client
+
+Read `get_overdaw_context` and inspect each clip with `get_clip_detail` before
+choosing roles or pitches. Use `include_hits:true` for patterns. Check existing
+directions with `get_preview_status`. All IDs below are examples.
+
+**Measure a short passage.** Start a native job and wait for completion.
+
+```text
+analysis_job({"action":"start","start_tick":0,"end_tick":7680,"performance_excerpt":true,"stem_track_ids":[12],"tail_secs":0})
+analysis_job({"action":"status","job_id":"JOB"})
+analysis_job({"action":"result","job_id":"JOB"})
+analyze_performance({"job_id":"JOB"})
+analyze_performance({"job_id":"JOB","track":12})
+```
+
+The first measurement covers the Master. The second covers the requested
+diagnostic stem. Include exactly one stem ID to capture that stem. Each explicit
+excerpt stays in job memory for up to six seconds of sound (288,000 frames
+maximum), starting at the requested range. Ordinary jobs retain no excerpt.
+A new job can evict an old one. Changed projects or source files invalidate
+results. Pick a later start tick to inspect another passage.
+
+Read `report.musical_review.musicianship.groove.instruments[].subdivision`
+for written pair timing and complete triplets. A pair share of 0.60 places
+the second sixteenth 60% through its eighth. Delayed pairs can also be partial
+triplets. Compare with `attack_candidates_ms` from the render. These are
+approximate energy rises relative to the excerpt start. A slow attack,
+compression or overlapping parts can change the apparent onset. Check
+`active_fraction`, `median_gap_ms`, `clamped_samples` and `truncated`.
+On isolated parts, inspect the spread of detected attack levels in dB and
+`median_decay_12db_ms`. A decay counts only when energy falls 12 dB from
+the early peak before the next detected attack or the excerpt ends.
+A missing attack is inconclusive. Compare against the musician's intent.
+
+**Stage the groove.** Use `stage_performance` for role-specific timing and
+velocity. Each request starts from the live song and retains earlier proposals.
+For example, relax the kit, then try the same kit with two selected bass notes
+following its fixed kick. Pick actual note IDs so the bass pickups stay put.
+
+```text
+stage_performance({"feel":"laid_back","intensity":0.7,"seed":42,"phrase_bars":4,"parts":[{"track":11,"clip_id":101,"role":"drums"}]})
+stage_performance({"feel":"laid_back","intensity":0.7,"seed":42,"phrase_bars":4,"parts":[{"track":11,"clip_id":101,"role":"drums"},{"track":12,"clip_id":102,"role":"bass","note_ids":[201,205],"follow":{"track":11,"clip_id":101,"pitch":36,"behavior":"lock","strength":0.8,"window_ms":35}}]})
+```
+
+- Choose `laid_back`, `driving` or `tight`. Tight moves small deviations
+  (up to 32 ticks) toward straight sixteenths. Optional `swing` (0.50–0.70)
+  delays exact offsteps. Existing pattern swing and triplet grids skip this
+  extra swing. Explicit pattern accents and kick anchors stay fixed. The seed
+  sets a shared phrase contour. A repeated pattern keeps one performance.
+- Roles are `drums`, `bass`, `keys`, `guitar`, `strings` and `synth`. Check
+  drum assignments. The engine uses available sampler or rack metadata and
+  falls back to conventional drum pitches. The role describes the written
+  part. Audition to check how the instrument responds.
+- Use up to 16 distinct target clips. Plain MIDI targets must be unlooped,
+  with at most 4,096 notes. Omit `note_ids` to target the whole clip.
+  Use editable, unmuted clips without takes or trimmed starts. Step targets
+  must be synchronized single variations with complete cycles. Their
+  changes affect all repeats. They can lead other parts. Only plain MIDI
+  can follow. Check `performance[].held_at_boundary` and `staged`.
+- For pitched parts, optional `articulation` keeps original gates by default.
+  `short` reduces duration, `connected` extends toward the next written
+  onset across small gaps and `strum` spreads a chord from low to high.
+  Edits that introduce same-pitch crossings or overlaps are rejected.
+
+**Try just the interaction.** Each `stage_ensemble` part specifies `follow`.
+Use `lock` to move toward the nearest attack within `window_ms`,
+`complement` to soften coincident attacks or `leave_space` to move releases
+toward a gap of `window_ms` before the next attack. The default window is
+35 ms. Strength defaults to 0.65. The global intensity scales edits.
+Use an unchanged leader or specify a protected kick pitch in a separate
+drum part. Leaders use written attacks in song time.
+
+```text
+stage_ensemble({"parts":[{"track":12,"clip_id":102,"role":"bass","follow":{"track":11,"clip_id":101,"pitch":36,"behavior":"leave_space","window_ms":25,"strength":0.8}}]})
+audition_preview({"action":"prepare","preview_id":"ID","compare_all":true,"matched":true,"start":"1.1.1","bars":2})
+audition_preview({"action":"status","preview_id":"ID"})
+analyze_performance({"preview_id":"ID","version":"original"})
+analyze_performance({"preview_id":"ID","version":"proposed"})
+```
+
+Wait for ready and check the current IDs and blockers before comparing.
+Choose bars covering every edit. Review Original and the options at matched
+level. Preserve the original when there is no preference. Apply only a current
+approved direction in Edit mode. In Propose only leave decisions to the musician.
+
+**Optional audio sharing.** The desktop musician controls **Co-Producer →
+Setup → Share audio with AI clients**. It starts off and resets when the server
+stops. While enabled, any connected client can request repeated excerpts,
+including isolated stems, and may forward them to a remote model. Check
+`access.audio_sharing`. The switch does not grant editing permission. Local
+measurements and desktop A/B playback work without sharing. If enabled, an
+audio-capable client can request stereo PCM16 WAV blocks alongside the text.
+
+```text
+listen_to_project({"job_id":"JOB"})
+listen_to_track({"job_id":"JOB","track":12})
+listen_to_preview({"preview_id":"ID","version":"original"})
+listen_to_preview({"preview_id":"ID","version":"proposed"})
+```
+
+The preview calls read the matched render. Confirm the client actually
+received and evaluated the audio before reporting listening impressions.
+Keep signal measurements, subjective observations and user feedback separate.
+
 ### Critique a render, revise one thing, and A/B it
 
 1. Call `bounce_and_analyze` with `{"range":"loop","musical_review":true,"analyze_tracks":true}` (or use `"song"`). The original stays untouched. A loop's listening cues refer to that loop; its legacy beat-report MIDI checklist is labeled whole-project.
-2. Read `musical_review.cues`. A cue identifies tracks, absolute song times and ticks, a measured observation, and a question. Kick/bass alignment, actual rack choke groups and shared phrase onsets/pitches describe the **score**, not sound quality. Isolated dry stems can show simultaneous low-frequency energy, or level balance that changes under a mono 180 Hz–7 kHz monitor filter. With simple gain routes, cue windows must fit simultaneous possible Master paths; a block crossing a closed gain boundary is skipped. The raw stem peak/RMS still measures the isolated stem. Check `route_filter_mode`: active downstream bus/master processing or a dense route scan retains conservative whole-window evidence because effects may preserve signal over a gain boundary. Neither the filtered nor conservative cues prove masking, reconstruct the processed Master, or simulate a specific speaker. Check coverage: at most 16 diagnostic stems per page, first three minutes of listening-cue audio, bounded event/section scan; use explicit source pages for large mixes; no audio claim on an unmeasured stem. Nothing is uploaded or sent to an audio model.
+2. Read `musical_review.cues`. A cue identifies tracks, absolute song times and ticks, a measured observation, and a question. Kick/bass alignment, actual rack choke groups and shared phrase onsets/pitches describe the **score**, not sound quality. Isolated dry stems can show simultaneous low-frequency energy, or level balance that changes under a mono 180 Hz–7 kHz monitor filter. With simple gain routes, cue windows must fit simultaneous possible Master paths; a block crossing a closed gain boundary is skipped. The raw stem peak/RMS still measures the isolated stem. Check `route_filter_mode`: active downstream bus/master processing or a dense route scan retains conservative whole-window evidence because effects may preserve signal over a gain boundary. Neither the filtered nor conservative cues prove masking, reconstruct the processed Master, or simulate a specific speaker. Check coverage: at most 16 diagnostic stems per page, first three minutes of listening-cue audio, bounded event/section scan; use explicit source pages for large mixes; no audio claim on an unmeasured stem. This analysis call sends no audio to a model.
 3. Preserve intentional pocket and familiar hooks. Pick **one** listening question; stage the smallest edit with `batch(dry_run:true)`. Take the cue's `audition` arguments, add that batch's `preview_id`, and call `audition_preview`. For a previously locked combination, omit start and bars to keep its protected range. The desktop offers the equivalent **Listening notes → Prepare A/B here** inside Co-Producer when a proposal is staged.
 4. Once status is ready, switch `original` / `proposed` at matched level in the same phrase. Ask the listener which works, including “no preference.” Discard an unconvincing idea. Only apply an approved, current preview; re-bounce the same settings to see what changed. Applying is one Undo step. A measurement is not a substitute for listening.
 

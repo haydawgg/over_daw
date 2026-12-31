@@ -136,7 +136,7 @@ impl Report {
     }
 }
 
-fn drum_class(pitch: u8) -> &'static str {
+pub(super) fn drum_class(pitch: u8) -> &'static str {
     match pitch {
         35 | 36 => "kick",
         37 | 38 | 40 => "snare",
@@ -1551,10 +1551,10 @@ pub(super) struct RackPitches {
     chokes: [u8; daw_plugins::PAD_COUNT],
     open_hats: [bool; daw_plugins::PAD_COUNT],
     pub mapped: [Option<u8>; daw_plugins::PAD_COUNT],
-    classes: [Option<&'static str>; daw_plugins::PAD_COUNT],
+    pub(super) classes: [Option<&'static str>; daw_plugins::PAD_COUNT],
     pub muted: [bool; daw_plugins::PAD_COUNT],
     pub empty: [bool; daw_plugins::PAD_COUNT],
-    is_rack: bool,
+    pub(super) is_rack: bool,
 }
 pub(super) fn rack_pitches(t: &Track) -> RackPitches {
     // Sampler addresses are not sounding notes. Respect an explicitly named
