@@ -268,10 +268,11 @@ fn gain_bridge_catches_up_after_falling_behind_without_a_reload() {
         let status = remote.chain.lock().unwrap().realtime_status();
         status.is_some_and(|s| s.resync)
     };
-    // Blocks far faster than real time: the helper runs out of lanes.
+    // Every block takes the plug-in 20 ms (SLOW_BLOCK in its source), so the
+    // helper runs out of lanes however fast the computer is.
     let (mut l, mut r) = ([0.; 256], [0.; 256]);
-    for _ in 0..100_000 {
-        node.process_block(&[0.5; 256], &[0.5; 256], &mut l, &mut r, 256, None);
+    for _ in 0..1000 {
+        node.process_block(&[64.; 256], &[64.; 256], &mut l, &mut r, 256, None);
         if resync(&loaded) {
             break;
         }
