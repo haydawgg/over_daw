@@ -1,0 +1,57 @@
+name: Mac crash hunt (temporary)
+on:
+  push:
+    branches: [tmp/mac-crash-hunt]
+permissions:
+  contents: read
+jobs:
+  hunt:
+    name: ${{ matrix.mode }}
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [full-a, full-b, audition, scribble, asan]
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      MODE: ${{ matrix.mode }}
+      RUST_BACKTRACE: full
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100"
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+          shared-key: hunt-${{ matrix.mode == 'asan' && 'asan' || 'plain' }}
+      - name: Build
+        run: |
+          if [ "$MODE" = asan ]; then
+            export RUSTC_BOOTSTRAP=1 RUSTFLAGS="-Zsanitizer=address"
+            cargo test -p daw-ui --lib --no-run --target aarch64-apple-darwin
+          else
+            cargo build -p daw-engine --bin overdaw-plugin-host
+            cargo test -p daw-ui --lib --no-run
+          fi
+      - name: Repeat until it crashes
+        run: |
+          set +e
+          dir=$([ "$MODE" = asan ] && echo target/aarch64-apple-darwin/debug || echo target/debug)
+          bin=$(find $dir -type f -perm +111 -name 'daw_ui-*' | head -1); echo "$bin"
+          sysctl hw.ncpu; ulimit -c unlimited
+          reports=~/Library/Logs/DiagnosticReports; ls $reports 2>/dev/null
+          cd crates/daw-ui; bin=../../$bin
+          filter=""; [ "$MODE" = audition ] && filter="coproducer::audition"
+          if [ "$MODE" = scribble ]; then export MallocScribble=1 MallocPreScribble=1 MallocGuardEdges=1 MallocCheckHeapStart=1000 MallocCheckHeapEach=5000; fi
+          crashes=0; end=$((SECONDS+2100)); n=0
+          while [ $SECONDS -lt $end ] && [ $crashes -lt 2 ]; do
+            n=$((n+1)); "$bin" $filter > out.txt 2>&1; code=$?
+            echo "run $n exit $code: $(grep -E '^test result' out.txt)"
+            grep FAILED out.txt | head -5
+            if [ $code -gt 101 ] || grep -q AddressSanitizer out.txt; then
+              crashes=$((crashes+1)); tail -25 out.txt; grep -A80 AddressSanitizer out.txt | head -200
+              sleep 25; for f in $(ls -t $reports/*.ips $reports/*.crash 2>/dev/null | head -1); do echo "== $f"; cat "$f"; done
+            fi
+          done
+          echo "runs $n crashes $crashes"
