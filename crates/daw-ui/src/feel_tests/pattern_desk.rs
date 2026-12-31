@@ -250,3 +250,23 @@ fn a_rack_shift_wraps_the_selected_voice_and_undo_restores_the_pattern() {
     w.app.perform_undo(w.time);
     assert_eq!(w.app.project.clip(t, c).unwrap(), &before);
 }
+
+#[test]
+fn song_lab_playlist_links_and_detaches_without_changing_copy() {
+    let mut w = Window::new(1280., 800.);
+    w.app.set_desk_open(true);
+    w.app.new_drum_track();
+    w.settle();
+    let (t, c) = w.app.pattern_target().unwrap();
+    w.click_at(w.segment("Playlist").center());
+    w.settle();
+    let at = w.find("Place linked").center();
+    assert!(w.screen.contains(at));
+    w.click_at(at);
+    w.settle();
+    assert_eq!(w.app.project.phrase_group(t, c).unwrap().clips.len(), 2);
+    w.click_at(w.find("Make unique").center());
+    w.settle();
+    assert!(w.app.project.phrase_group(t, c).is_none());
+    assert!(w.screen.contains(w.find("Place Copy").center()));
+}

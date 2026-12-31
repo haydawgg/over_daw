@@ -35,6 +35,7 @@ impl DawApp {
         let mut select = None;
         let mut set_dest = None;
         let mut place = false;
+        let mut link = None;
         let mut vary = None;
         let mut notice = None;
         region().show(ui, |ui| {
@@ -298,7 +299,7 @@ impl DawApp {
             self.draw_stroke(ui, &cells_on_screen, time);
             ui.add_space(7.);
             ui.separator();
-            caption(ui, "04  /  PLACE AN INDEPENDENT COPY");
+            caption(ui, "04  /  PLACE A PHRASE");
             let name = self
                 .selected_track_id
                 .and_then(|tid| {
@@ -317,23 +318,43 @@ impl DawApp {
                 ui.label(format!("→  bar {}", dest.saturating_add(1)));
             });
             let plan = self.desk_place_plan(dest);
-            if ui
-                .add_enabled(
-                    plan.is_ok(),
-                    egui::Button::new(RichText::new("Place Copy").strong()),
-                )
-                .on_hover_text(
-                    "Keep the source and its routing. Undo removes only the new independent copy.",
-                )
-                .clicked()
-            {
-                place = true;
-            }
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        plan.is_ok(),
+                        egui::Button::new(RichText::new("Place Copy").strong()),
+                    )
+                    .on_hover_text(
+                        "Keep the source and its routing. Undo removes only the new independent copy.",
+                    )
+                    .clicked()
+                {
+                    place = true;
+                }
+                if let Ok((t, SelectedClip::Midi(c))) = self.desk_source() {
+                    if ui
+                        .add_enabled(plan.is_ok(), egui::Button::new("Place linked"))
+                        .on_hover_text("Song Lab prototype. Note edits affect every linked placement.")
+                        .clicked()
+                    {
+                        link = Some(((t, c), Some(dest)));
+                    }
+                    if let Some(g) = self.project.phrase_group(t, c) {
+                        ui.colored_label(mint(), format!("Linked × {}", g.clips.len()));
+                        if ui
+                            .add_enabled(self.desk_edit_lock().is_none(), egui::Button::new("Make unique"))
+                            .clicked()
+                        {
+                            link = Some(((t, c), None));
+                        }
+                    }
+                }
+            });
             if let Err(reason) = plan {
                 ui.colored_label(CORAL, reason);
             } else {
                 ui.weak(
-                    "Pick an empty bar on this channel, then place. The source will not change.",
+                    "Place Copy edits independently. Linked placements share note edits.",
                 );
             }
             if ui.ctx().input(|i| i.content_rect().height() >= 600.)
@@ -372,6 +393,12 @@ impl DawApp {
         }
         if let Some(message) = notice {
             self.set_status(message, false, time);
+        }
+        if let Some((source, bar)) = link {
+            match self.lab_placement(source, bar) {
+                Ok(msg) => self.set_undoable_status(msg.to_owned(), time),
+                Err(e) => self.set_status(e, true, time),
+            }
         }
         if place {
             match self.desk_place(dest) {

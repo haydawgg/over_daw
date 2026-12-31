@@ -33,7 +33,9 @@ pub use routing::{SubmixError, SubmixOutput};
 mod sanitize;
 mod sections;
 pub use sections::SongSection;
+mod song_lab;
 mod split;
+pub use song_lab::*;
 pub use split::RangePiece;
 mod take_stack;
 pub use take_stack::ReplacedClips;
@@ -188,6 +190,9 @@ impl DeviceComparison {
 /// Top-level DAW project document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
+    /// Optional prototype metadata. The playable events remain ordinary clips.
+    #[serde(default, skip_serializing_if = "SongLab::empty")]
+    pub song_lab: Shared<SongLab>,
     /// Optional stable identity for a user-enabled creative journal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal_id: Option<String>,
@@ -587,6 +592,7 @@ impl Project {
 
         Self {
             journal_id: None,
+            song_lab: Default::default(),
             name: "OverDAW Starter".to_owned(),
             format_version: CURRENT_FORMAT_VERSION,
             transport: TransportState {

@@ -509,6 +509,15 @@ impl DawApp {
 
     /// Status-bar summary of what is selected in the focused editor.
     fn selection_summary(&self) -> Option<String> {
+        if let (Some(t), Some(crate::SelectedClip::Midi(c))) =
+            (self.selected_track_id, self.selected_clip)
+            && let Some(group) = self.project.phrase_group(t, c)
+        {
+            return Some(format!(
+                "Linked × {} · Make unique in Song Lab",
+                group.clips.len()
+            ));
+        }
         let notes = match self.focus.editor {
             EditorFocus::PianoRoll => self.piano_roll.selection_summary(&self.project),
             EditorFocus::Mixer => return None,

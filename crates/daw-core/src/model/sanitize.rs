@@ -71,6 +71,7 @@ impl Project {
             notes.push(note);
             self.normalize_plugin_refs();
         }
+        self.validate_song_lab();
         (self, notes)
     }
 

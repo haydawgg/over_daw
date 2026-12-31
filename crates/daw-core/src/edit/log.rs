@@ -272,6 +272,7 @@ impl EditLog {
         self.last_edit_rejected = false;
         // Chain edits only mutate chains: references re-derive their slots
         // from stable plug-in uids here (and drop when their plug-in left).
+        project.sync_phrase_links(before);
         project.normalize_derived_state();
         if !undoable_change(before, project) {
             return CommitOutcome::Unchanged;
@@ -353,6 +354,7 @@ impl EditLog {
     ) -> Option<String> {
         // Widget edits (device chain, mixer inserts) may have changed a
         // chain or created references this frame.
+        project.sync_phrase_links(before);
         project.normalize_derived_state();
         self.last_edit_rejected = false;
         if unsaved_change(before, project) {
