@@ -132,7 +132,8 @@ impl DawApp {
                     ui.set_width(150. * scale);
                     ui.set_min_height(height - 16.);
                     ui.vertical(|ui| {
-                        self.now_and_next(ui, current_name, queued, height < 100., scale)
+                        self.now_and_next(ui, current_name, queued, height < 100., scale);
+                        self.section_ahead(ui, &sections, &meter, queued.is_some(), height, scale);
                     });
                 });
             // The bar dial needs its full height and some width.
@@ -181,12 +182,87 @@ impl DawApp {
                 )
                 .truncate(),
             );
+        }
+    }
+
+    /// Where the song is in this section and what follows if nothing is
+    /// queued. A tall card also has room for how far along the section is.
+    fn section_ahead(
+        &self,
+        ui: &mut egui::Ui,
+        sections: &[SongSection],
+        meter: &SignatureMap,
+        queued: bool,
+        height: f32,
+        scale: f32,
+    ) {
+        let tick = self.transport.playhead_tick;
+        let small = 12. * scale.min(1.5);
+        let line = |ui: &mut egui::Ui, text: String, size: f32, color| {
+            ui.add(egui::Label::new(RichText::new(text).size(size).color(color)).truncate())
+        };
+        let Some(index) = sections
+            .iter()
+            .position(|s| (s.start_tick..s.end_tick).contains(&tick))
+        else {
+            // Before the first section, or in a gap: only a later one is ahead.
+            if !queued && let Some(next) = sections.iter().find(|s| s.start_tick > tick) {
+                line(ui, format!("NEXT  /  {}", next.name), small, muted());
+            }
+            return;
+        };
+        let section = &sections[index];
+        let first = meter.bar_index(section.start_tick);
+        let bar = meter.bar_index(tick);
+        let last = meter.bar_index(section.end_tick.saturating_sub(1).max(tick));
+        let (bars, left) = (last - first + 1, last - bar + 1);
+        let count = |n: u64| format!("{n} bar{}", if n == 1 { "" } else { "s" });
+
+        let held = self
+            .latest_telemetry
+            .is_some_and(|t| t.held_section.is_some());
+        let looped = self.project.transport.loop_region;
+        let next = if held {
+            "Repeats until released".to_owned()
+        } else if looped.enabled && looped.is_valid() && looped.end_tick <= section.end_tick {
+            "Loop repeats".to_owned()
         } else {
-            ui.label(
-                RichText::new("NEXT  /  none queued")
-                    .size(12. * scale.min(1.5))
-                    .color(muted()),
-            );
+            match sections.get(index + 1) {
+                Some(next) => next.name.clone(),
+                None => "End of song".to_owned(),
+            }
+        };
+        if height < 190. {
+            if !queued {
+                line(ui, format!("NEXT  /  {next}"), small, muted());
+            }
+            return;
+        }
+        ui.add_space(2.);
+        line(
+            ui,
+            format!("Bar {} of {bars}", bar - first + 1),
+            small,
+            muted(),
+        );
+        let (track, _) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 6.), egui::Sense::hover());
+        ui.painter().rect_filled(track, 3., theme::palette::bg3());
+        let span = (section.end_tick - section.start_tick).max(1) as f32;
+        let mut done = track;
+        done.set_width(track.width() * (tick - section.start_tick) as f32 / span);
+        ui.painter()
+            .rect_filled(done, 3., crate::timeline::section_color(&section.name));
+        line(
+            ui,
+            format!("{} left", count(left)),
+            15. * scale.min(1.6),
+            theme::palette::text(),
+        );
+        if !queued {
+            ui.add_space(6.);
+            eyebrow(ui, "NEXT", muted());
+            line(ui, next, 15. * scale, theme::palette::text());
         }
     }
 

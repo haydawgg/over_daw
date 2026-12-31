@@ -238,23 +238,6 @@ impl PianoRollView {
                     }
                 });
             let mut extra = |ui: &mut egui::Ui| {
-                theme::Dropdown::new("piano_roll_pitch_view", self.pitch_view_mode.label())
-                    .small()
-                    .width(92.0)
-                    .tooltip("Pitch rows: full piano, folded to scale/used notes, or the GM drum kit")
-                    .show(ui, |ui| {
-                        for mode in PitchViewMode::ALL {
-                            let resp =
-                                ui.selectable_value(&mut self.pitch_view_mode, mode, mode.label());
-                            if resp.changed() {
-                                *editor_focus = EditorFocus::PianoRoll;
-                            }
-                            if resp.clicked() {
-                                ui.close();
-                            }
-                        }
-                    });
-                group_gap(ui);
                 if ui
                     .add(Button::icon(Icon::Minus).small().kind(Kind::Ghost).tooltip("Zoom out (Ctrl+scroll; add Shift for pitch)"))
                     .clicked()
@@ -280,22 +263,12 @@ impl PianoRollView {
                     self.pixels_per_beat = 88.0;
                 }
                 group_gap(ui);
-                if ui
-                    .add(
-                        Button::new("Link")
-                            .small()
-                            .toggled(self.link_seeks, role::accent(), OnStyle::Tint)
-                            .tooltip(
-                                "Reveal the playhead in this clip when seeking in the arrangement or Cue Desk",
-                            ),
-                    )
-                    .clicked()
-                {
-                    self.link_seeks = !self.link_seeks;
-                }
                 let scale_text = self.scale.map_or_else(
                     || "Scale: Off".to_owned(),
-                    |(root, kind)| format!("{} {}", KEY_NAMES[usize::from(root % 12)], kind.label()),
+                    |(root, kind)| {
+                        let lock = if self.scale_lock { " · Locked" } else { "" };
+                        format!("{} {}{lock}", KEY_NAMES[usize::from(root % 12)], kind.label())
+                    },
                 );
                 theme::Dropdown::new("piano_roll_scale", scale_text)
                     .small()
@@ -307,6 +280,12 @@ impl PianoRollView {
                             self.scale = None;
                             ui.close();
                         }
+                        ui.add_enabled_ui(self.scale.is_some(), |ui| {
+                            ui.checkbox(&mut self.scale_lock, "Lock notes to the scale")
+                                .on_hover_text(
+                                    "Snap new, moved, and nudged notes into the highlighted scale",
+                                );
+                        });
                         ui.separator();
                         let (root, kind) = self.scale.unwrap_or((0, ScaleKind::Major));
                         theme::caption(ui, "Root");
@@ -335,17 +314,6 @@ impl PianoRollView {
                             }
                         }
                     });
-                if ui
-                    .add(
-                        Button::new("Lock")
-                            .small()
-                            .toggled(self.scale_lock && self.scale.is_some(), role::accent(), OnStyle::Tint)
-                            .tooltip("Scale Lock: snap new, moved, and nudged notes into the highlighted scale"),
-                    )
-                    .clicked()
-                {
-                    self.scale_lock = !self.scale_lock;
-                }
             };
             if compact {
                 theme::menu_button(ui, Button::new("More").small(), |ui| {
@@ -355,10 +323,33 @@ impl PianoRollView {
             } else {
                 extra(ui);
             }
-            theme::Dropdown::new("piano_roll_chord", if narrow { "Chord" } else { "Insert Chord" })
-                .small()
-                .tooltip("Insert a chord at the playhead")
-                .show(ui, |ui| {
+            if self.pitch_view_mode == PitchViewMode::DrumKit
+                && ui
+                    .add(
+                        Button::new("Steps")
+                            .small()
+                            .toggled(self.drum_step_mode, role::accent(), OnStyle::Tint)
+                            .tooltip("Drum step mode: click toggles a hit, drag vertically for velocity"),
+                    )
+                    .clicked()
+            {
+                self.drum_step_mode = !self.drum_step_mode;
+            }
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        has_notes,
+                        Button::new("Shape")
+                            .small()
+                            .toggled(self.show_shape, role::accent(), OnStyle::Tint)
+                            .tooltip("Voice, strum, flam and loosen notes. Play the song to hear it as you drag"),
+                    )
+                    .clicked()
+                {
+                    self.show_shape = !self.show_shape;
+                }
+                theme::menu_button(ui, Button::new("Notes").small(), |ui| {
+                    ui.menu_button("Insert Chord", |ui| {
                     ui.set_min_width(220.0);
                     theme::caption(ui, "Root");
                     egui::Grid::new("piano_roll_chord_roots")
@@ -427,32 +418,48 @@ impl PianoRollView {
                             ui.close();
                         }
                     }
+                    });
+                    ui.separator();
+                    self.draw_notes_menu(
+                        ui, project, track_id, clip_id, editor_focus, playhead_tick, snap_step,
+                        &mut out,
+                    );
                 });
-            if self.pitch_view_mode == PitchViewMode::DrumKit
-                && ui
-                    .add(
-                        Button::new("Steps")
-                            .small()
-                            .toggled(self.drum_step_mode, role::accent(), OnStyle::Tint)
-                            .tooltip("Drum step mode: click toggles a hit, drag vertically for velocity"),
-                    )
-                    .clicked()
-            {
-                self.drum_step_mode = !self.drum_step_mode;
-            }
-            ui.horizontal(|ui| {
                 let options = ui.add(
                     Button::icon(Icon::MoreVert)
                         .small()
                         .kind(Kind::Ghost)
-                        .toggled(self.show_ghosts || self.show_note_editor, role::accent(), OnStyle::Tint)
+                        .toggled(
+                            self.show_ghosts
+                                || self.show_note_editor
+                                || self.pitch_view_mode != PitchViewMode::default(),
+                            role::accent(),
+                            OnStyle::Tint,
+                        )
                         .accessible_label("Piano roll view options")
-                        .tooltip("View options: ghost notes and the numeric note editor"),
+                        .tooltip("View options: pitch rows, ghost notes, the note editor and following the playhead"),
                 );
                 egui::Popup::menu(&options)
                     .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                     .show(|ui| {
                         ui.set_min_width(220.0);
+                        theme::caption(ui, "Pitch rows");
+                        for mode in PitchViewMode::ALL {
+                            if ui
+                                .selectable_value(&mut self.pitch_view_mode, mode, mode.label())
+                                .on_hover_text(
+                                    "Full piano, folded to scale or used notes, or the GM drum kit",
+                                )
+                                .changed()
+                            {
+                                *editor_focus = EditorFocus::PianoRoll;
+                            }
+                        }
+                        ui.separator();
+                        ui.checkbox(&mut self.link_seeks, "Follow the playhead when seeking")
+                            .on_hover_text(
+                                "Reveal the playhead in this clip when seeking in the arrangement or Cue Desk",
+                            );
                         ui.checkbox(&mut self.show_ghosts, "Ghost notes").on_hover_text(
                             "Show notes from other clips that play at the same time as faint outlines",
                         );
@@ -460,24 +467,6 @@ impl PianoRollView {
                             "Edit the selected note's pitch, position, length, and velocity as numbers",
                         );
                     });
-                if ui
-                    .add_enabled(
-                        has_notes,
-                        Button::new("Shape")
-                            .small()
-                            .toggled(self.show_shape, role::accent(), OnStyle::Tint)
-                            .tooltip("Voice, strum, flam and loosen notes. Play the song to hear it as you drag"),
-                    )
-                    .clicked()
-                {
-                    self.show_shape = !self.show_shape;
-                }
-                theme::menu_button(ui, Button::new("Notes").small(), |ui| {
-                    self.draw_notes_menu(
-                        ui, project, track_id, clip_id, editor_focus, playhead_tick, snap_step,
-                        &mut out,
-                    );
-                });
             });
         });
 

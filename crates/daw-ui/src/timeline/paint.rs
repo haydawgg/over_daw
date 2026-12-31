@@ -357,6 +357,55 @@ pub(super) fn paint_loop_dividers(
     }
 }
 
+/// A clip too short for both a name strip and a preview below it.
+pub(super) fn short_clip(cr: egui::Rect) -> bool {
+    cr.height() < CLIP_HEADER_HEIGHT * 2.0
+}
+
+/// Where a clip's notes or waveform go: under the name strip, or the whole
+/// clip when it is short and the name sits on top.
+pub(super) fn clip_preview_rect(cr: egui::Rect) -> egui::Rect {
+    let top = if short_clip(cr) {
+        0.0
+    } else {
+        CLIP_HEADER_HEIGHT
+    };
+    egui::Rect::from_min_max(
+        egui::pos2(cr.left() + 2.0, cr.top() + top + 2.0),
+        egui::pos2(cr.right() - 2.0, cr.bottom() - 3.0),
+    )
+}
+
+/// A clip's name in its header. `backing` keeps it readable over a preview.
+pub(super) fn paint_clip_title(
+    painter: &egui::Painter,
+    header: egui::Rect,
+    title: String,
+    backing: Option<egui::Color32>,
+) {
+    let painter = painter.with_clip_rect(header.intersect(painter.clip_rect()));
+    let at = header.min + egui::vec2(6.0, 1.0);
+    let galley = painter.layout_no_wrap(
+        title,
+        egui::FontId::proportional(12.0),
+        theme::palette::HIGHLIGHT,
+    );
+    if let Some(fill) = backing {
+        // A name nearly as long as the clip lets the preview show through.
+        let opacity = if galley.size().x < header.width() * 0.6 {
+            225
+        } else {
+            130
+        };
+        painter.rect_filled(
+            egui::Rect::from_min_size(at, galley.size()).expand2(egui::vec2(3.0, 0.0)),
+            2.0,
+            theme::alpha(fill, opacity),
+        );
+    }
+    painter.galley(at, galley, theme::palette::HIGHLIGHT);
+}
+
 /// Shades the faded part of an audio clip and draws its fade curve over it
 /// (the clip's own curve, as the engine renders it).
 pub(super) fn paint_fades(

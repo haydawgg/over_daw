@@ -520,7 +520,7 @@ impl DawApp {
         .inner
     }
 
-    /// The selected channel's filter and effects, stacked beside the Mixer's strips.
+    /// The selected channel's effects, stacked beside the Mixer's strips.
     pub(super) fn draw_channel_panel(
         &mut self,
         ui: &mut egui::Ui,
@@ -686,8 +686,9 @@ impl DawApp {
                     }
                 }
 
-                // Track filter card (frozen renders carry it baked in).
-                if !frozen {
+                // Track filter card (frozen renders carry it baked in). In the
+                // Mixer the strip beside this panel has the same controls.
+                if !frozen && !(mix.is_some() && self.mixer.filters_on_strips) {
                     let track = self.project.track(track_id).unwrap();
                     let mut filter = track.filter;
                     let mut changed = false;

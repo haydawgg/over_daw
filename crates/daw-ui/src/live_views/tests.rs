@@ -547,3 +547,49 @@ fn hovering_solos_in_the_engine_only_and_always_lets_go() {
     assert_eq!(frame(&mut app, None, 1.3), None);
     assert!(peak(&mut app, &mut engine) > 0.01);
 }
+
+#[test]
+fn the_now_card_counts_down_to_the_next_section_and_fits_its_bar() {
+    let mut app = DawApp::new();
+    app.project.markers.clear();
+    for (bar, name) in [(0, "Verse"), (8, "Chorus"), (12, "Out")] {
+        let id = app.project.add_marker(bar * 3840);
+        app.project.rename_marker(id, name);
+    }
+    let _engine = attach_engine(&mut app);
+    app.project.transport.loop_region.enabled = false;
+    let has = |texts: &[String], wanted: &str| texts.iter().any(|t| t == wanted);
+
+    app.transport.playhead_tick = 2 * 3840 + 1920;
+    for height in [190., 216., 260., 340., 520.] {
+        let (texts, bottom) = drawn(1580., height, |ui| app.cue_desk(ui));
+        for wanted in ["Bar 3 of 8", "6 bars left", "NEXT", "Chorus"] {
+            assert!(has(&texts, wanted), "no {wanted:?} at {height}: {texts:?}");
+        }
+        assert!(bottom <= height + 0.5, "{bottom} in {height}");
+    }
+    // The docked bar has one line for what follows.
+    let (texts, bottom) = drawn(1580., 114., |ui| app.cue_desk(ui));
+    assert!(has(&texts, "NEXT  /  Chorus"), "{texts:?}");
+    assert!(bottom <= 114.5, "{bottom}");
+
+    app.transport.playhead_tick = 7 * 3840;
+    assert!(has(
+        &drawn(1580., 340., |ui| app.cue_desk(ui)).0,
+        "1 bar left"
+    ));
+    app.transport.playhead_tick = 12 * 3840;
+    assert!(has(
+        &drawn(1580., 340., |ui| app.cue_desk(ui)).0,
+        "End of song"
+    ));
+    // A loop around the verse never reaches the chorus.
+    app.transport.playhead_tick = 3840;
+    app.project.transport.loop_region = daw_core::LoopRegion {
+        enabled: true,
+        start_tick: 0,
+        end_tick: 4 * 3840,
+    };
+    let texts = drawn(1580., 340., |ui| app.cue_desk(ui)).0;
+    assert!(has(&texts, "Loop repeats"), "{texts:?}");
+}

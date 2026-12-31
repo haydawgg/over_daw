@@ -445,7 +445,7 @@ impl DawApp {
                 .tracks
                 .iter()
                 .take(rows as usize)
-                .map(|track| self.timeline.track_height(track))
+                .map(|track| self.timeline.wanted_track_height(track))
                 .sum();
             let fit_h = 112.0 + crate::timeline::sections_lane_height(&self.project) + rows_h + sublane_h + master_sublane_h
                 + if self.timeline.tempo_lane.visible { tempo_lane::HEIGHT } else { 0.0 }

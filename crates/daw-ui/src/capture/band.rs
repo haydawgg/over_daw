@@ -193,15 +193,21 @@ impl DawApp {
             Scenario::BandPerform => {
                 self.open_live_view(crate::live_views::View::Desk);
                 self.enter_perform();
-                let bar = self.project.signature_map().shift_bars(0, 1);
-                self.transport.playhead_tick = 9 * bar;
-                self.project.transport.playhead_tick = 9 * bar;
             }
             _ => {}
         }
         // The song that opened first left its message behind.
         self.clear_toast();
         self.sync_project_to_engine(false, None);
+        if scenario == Scenario::BandPerform {
+            // Part of the way through the verse.
+            let bar = self.project.signature_map().shift_bars(0, 1);
+            self.transport.issue_seek_tick(
+                6 * bar + bar / 2,
+                &mut self.project.transport,
+                self.audio.engine.as_mut().map(|ch| &mut ch.cmd_tx),
+            );
+        }
         Some(())
     }
 }

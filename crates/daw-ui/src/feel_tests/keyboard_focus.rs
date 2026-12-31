@@ -163,7 +163,13 @@ fn inspector_commits_each_midi_routing_drag_just_once() {
         } else {
             "Folder, Edit Group"
         };
-        {
+        // A tall panel starts with its sections open.
+        let shown = |w: &Window| {
+            w.nodes
+                .iter()
+                .any(|n| n.0 == label && n.1 == Role::SpinButton)
+        };
+        if !shown(&w) {
             let at = w
                 .nodes
                 .iter()

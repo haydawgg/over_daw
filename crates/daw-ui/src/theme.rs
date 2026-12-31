@@ -782,6 +782,19 @@ pub enum OnStyle {
     /// Tinted fill with role-colored text, for "normal" on states such as input
     /// monitoring, so a column of them doesn't shout.
     Tint,
+    /// On, but only waiting: a colored mark with no fill, for a state nearly
+    /// every row shares.
+    Quiet,
+}
+
+/// How a track's Monitor switch looks. It is on for nearly every track and does
+/// nothing until the track is armed, so it lights only then; a track whose
+/// monitoring is off is the one that stands out, with a struck-through icon.
+pub fn monitor_look(on: bool, armed: bool) -> (Icon, OnStyle) {
+    (
+        if on { Icon::Monitor } else { Icon::MonitorOff },
+        if armed { OnStyle::Tint } else { OnStyle::Quiet },
+    )
 }
 
 /// Vector icons painted at any size (no icon font needed).
@@ -804,6 +817,7 @@ pub enum Icon {
     Alert,
     /// Speaker: input monitoring.
     Monitor,
+    MonitorOff,
     /// Breakpoint curve: automation lanes.
     Automation,
     /// Magnifying glass: command palette and parameter filters.
@@ -1039,6 +1053,11 @@ impl Button {
                 border: color.gamma_multiply(0.7),
                 text: mix(text(), color, 0.45),
             },
+            (Some((true, color, OnStyle::Quiet)), _) => Look {
+                fill: clear,
+                border: BORDER,
+                text: mix(text_muted(), color, 0.5),
+            },
             (Some((false, ..)) | None, Kind::Ghost) => Look {
                 fill: clear,
                 border: clear,
@@ -1089,7 +1108,7 @@ impl Button {
                     border: clear,
                     text: text_muted(),
                 },
-                (_, Kind::Ghost) => Look {
+                (Some((true, _, OnStyle::Quiet)), _) | (_, Kind::Ghost) => Look {
                     fill: clear,
                     border: clear,
                     text: text_faint(),
@@ -1132,6 +1151,11 @@ impl Button {
                 fill: mix(rest.fill, color, 0.12),
                 border: color,
                 text: Color32::WHITE,
+            },
+            (Some((true, color, OnStyle::Quiet)), _) => Look {
+                fill: bg3(),
+                border: BORDER_STRONG,
+                text: mix(text(), color, 0.45),
             },
             (Some((false, ..)) | None, Kind::Ghost) => Look {
                 fill: bg3(),
@@ -3369,6 +3393,10 @@ pub fn paint_icon(painter: &egui::Painter, icon: Icon, center: Pos2, size: f32, 
                 ],
                 thin,
             );
+        }
+        Icon::MonitorOff => {
+            paint_icon(painter, Icon::Monitor, center, size, color);
+            painter.line_segment([p(-0.42, 0.46), p(0.42, -0.46)], Stroke::new(1.6, color));
         }
         Icon::Monitor => {
             painter.add(egui::Shape::convex_polygon(

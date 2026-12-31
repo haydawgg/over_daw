@@ -210,6 +210,8 @@ pub struct MixerView {
     loudness_short_term: Option<f32>,
     loudness_momentary: Option<f32>,
     show_fx_in_compact: bool,
+    /// The strips draw their own filters, so the channel panel leaves them out.
+    pub(crate) filters_on_strips: bool,
     /// View-only: faders edit sends to this return instead of the main mix.
     send_return: Option<u64>,
     reveal_track: Option<u64>,
@@ -380,6 +382,7 @@ impl MixerView {
         let was_field = self.field_mode;
         let fold_fx = compact || short || self.strip_size == StripSize::Compact;
         let show_fx = !fold_fx || self.show_fx_in_compact;
+        self.filters_on_strips = show_fx;
         let any_clipped =
             self.master_meter.clipped || self.track_meters.values().any(|m| m.clipped);
 
@@ -1430,11 +1433,12 @@ impl MixerView {
                                                         arm_request = Some((track.id, !track.armed));
                                                         out.discrete_edited = true;
                                                     }
+                                                    let (icon, on_style) = theme::monitor_look(track.monitor_input, track.armed);
                                                     if ui
                                                         .add(
-                                                            Button::icon(Icon::Monitor)
+                                                            Button::icon(icon)
                                                                 .size(button_size).fixed_width(btn_w)
-                                                                .toggled(track.monitor_input, role::MONITOR, OnStyle::Tint)
+                                                                .toggled(track.monitor_input, role::MONITOR, on_style)
                                                                 .tooltip("Hear this armed track. For audio, enable Monitor input in Recording options."),
                                                         )
                                                         .clicked()
