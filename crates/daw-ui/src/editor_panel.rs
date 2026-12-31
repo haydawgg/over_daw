@@ -1361,6 +1361,20 @@ impl DawApp {
         }
     }
 
+    /// The audio clip editor has no keys of its own: Delete, Copy, Duplicate
+    /// and the arrows act on the clip as they do in the arrangement. Opening
+    /// a clip, a song or the Devices strip focuses the editor pane whatever
+    /// the clip holds, so pass the keys on while the arrangement can take them.
+    pub(crate) fn focus_audio_clip_keys(&mut self, compact: bool) {
+        if self.focus.editor == EditorFocus::PianoRoll
+            && self.bottom_tab == BottomTab::PianoRoll
+            && matches!(self.selected_clip, Some(SelectedClip::Audio(_)))
+            && self.timeline_visible(compact)
+        {
+            self.focus.editor = EditorFocus::Timeline;
+        }
+    }
+
     /// The strip went away: hand the keys back to an editor that is shown.
     fn leave_devices_focus(&mut self) {
         if self.focus.editor == EditorFocus::Devices {

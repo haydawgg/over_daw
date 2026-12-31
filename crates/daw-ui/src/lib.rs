@@ -814,6 +814,7 @@ impl eframe::App for DawApp {
         let ui_time = ctx.input(|i| i.time);
         let compact = modal_focus::compact(&ctx);
         self.sync_selection_bounds();
+        self.focus_audio_clip_keys(compact);
         // The tab can change in the command palette or the menu bar before the editors draw.
         let previous_tab = self.bottom_tab;
         let previous_focus = self.focus.editor;
