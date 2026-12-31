@@ -1771,17 +1771,22 @@ impl DawApp {
         // Three columns when the pane has the room, so the whole chain still
         // shows without scrolling; the same parts stacked when it doesn't.
         let columns = synth_columns(room.x, track.clap_effects.len());
+        // A short pane folds the presets into the wave's row, so the envelope
+        // ends inside the pane instead of being cut off by it.
+        let short = room.y < SYNTH_TALL_CHROME + SYNTH_GRAPH_HEIGHT;
         // Side by side, the graphs take the height the controls leave.
-        let envelope = if columns == 3 {
-            (room.y - 240.0).clamp(SYNTH_GRAPH_HEIGHT, 150.0)
+        let envelope = if short {
+            (room.y - SYNTH_SHORT_CHROME).clamp(28.0, 100.0)
+        } else if columns == 3 {
+            (room.y - SYNTH_TALL_CHROME).min(150.0)
         } else {
             SYNTH_GRAPH_HEIGHT
         };
         // Both graphs on the right end level with the envelope on the left.
-        let scope = if columns == 3 {
-            (envelope + 97.0) / 2.0
-        } else {
-            SYNTH_GRAPH_HEIGHT
+        let scope = match (columns, short) {
+            (3, false) => (envelope + 97.0) / 2.0,
+            (3, true) => ((envelope + 1.0) / 2.0).max(28.0),
+            _ => SYNTH_GRAPH_HEIGHT,
         };
         rack_card(ui, |ui| {
             let gap = ui.spacing().item_spacing.x * 2.0;
@@ -1797,7 +1802,15 @@ impl DawApp {
                 ui.spacing_mut().item_spacing.x = gap;
                 column(ui, &mut |ui| {
                     ui.spacing_mut().item_spacing.x = gap / 2.0;
-                    synth_sound(ui, envelope, &mut patch, &mut changed, discrete, request);
+                    synth_sound(
+                        ui,
+                        envelope,
+                        short,
+                        &mut patch,
+                        &mut changed,
+                        discrete,
+                        request,
+                    );
                     if columns == 1 {
                         synth_levels(ui, &mut patch, &mut changed, gesture, discrete);
                     }
@@ -3721,6 +3734,10 @@ pub(crate) fn eq_response_db(params: &[ClapParamInfo], freq_hz: f32, sample_rate
 const EMPTY_CARD_WIDTH: f32 = 116.0;
 const SYNTH_COLUMN: f32 = 214.0;
 const SYNTH_GRAPH_HEIGHT: f32 = 56.0;
+/// What the synth's card holds above and below its envelope: with every preset
+/// button showing, and with the presets folded into a menu.
+const SYNTH_TALL_CHROME: f32 = 240.0;
+const SYNTH_SHORT_CHROME: f32 = 106.0;
 
 /// Columns the built-in synth gets in a pane `room` points wide, leaving the
 /// other cards and `effects` insert cards in view.
@@ -3734,23 +3751,15 @@ fn synth_columns(room: f32, effects: usize) -> usize {
 fn synth_sound(
     ui: &mut egui::Ui,
     height: f32,
+    short: bool,
     patch: &mut daw_core::SynthPatch,
     changed: &mut bool,
     discrete: &mut bool,
     request: &mut Option<ChainRequest>,
 ) {
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        for (index, preset) in SYNTH_CARD_PRESETS.iter().enumerate() {
-            if ui.add(Button::new(preset.name).small()).clicked() {
-                *request = Some(ChainRequest::SynthPreset(index));
-            }
-        }
-    });
-    ui.horizontal(|ui| {
-        theme::caption(ui, "Wave");
+    let wave = |ui: &mut egui::Ui, patch: &mut daw_core::SynthPatch| {
         let mut wave = patch.waveform;
-        if theme::segmented(
+        let picked = theme::segmented(
             ui,
             "device_waveform",
             &mut wave,
@@ -3763,20 +3772,52 @@ fn synth_sound(
                 ),
             ],
             theme::Size::Small,
-        ) {
-            patch.waveform = wave;
-            *changed = true;
-            *discrete = true;
-        }
-    });
+        );
+        patch.waveform = wave;
+        picked
+    };
+    let picked = if short {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            theme::menu_button(ui, Button::new("Preset").small(), |ui| {
+                for (index, preset) in SYNTH_CARD_PRESETS.iter().enumerate() {
+                    if ui.button(preset.name).clicked() {
+                        *request = Some(ChainRequest::SynthPreset(index));
+                        ui.close();
+                    }
+                }
+            });
+            wave(ui, patch)
+        })
+        .inner
+    } else {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            for (index, preset) in SYNTH_CARD_PRESETS.iter().enumerate() {
+                if ui.add(Button::new(preset.name).small()).clicked() {
+                    *request = Some(ChainRequest::SynthPreset(index));
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            theme::caption(ui, "Wave");
+            wave(ui, patch)
+        })
+        .inner
+    };
+    if picked {
+        *changed = true;
+        *discrete = true;
+    }
     theme::caption(ui, "Envelope");
     let adsr = patch.adsr;
     // Live ADSR graph.
     {
-        let (rect, _) = ui.allocate_exact_size(
+        let (rect, graph) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), height),
             egui::Sense::hover(),
         );
+        graph.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, "Envelope shape"));
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 3.0, theme::palette::well());
         let points = daw_plugins::host_api::envelope::adsr_curve_points(

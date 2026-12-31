@@ -113,6 +113,30 @@ fn track_output_dropdown(
     }
 }
 
+/// Whether the track is an audio track to the person looking at it: it holds
+/// or records audio and has no notes. The badge and the routing summary both
+/// go by this, so they never disagree.
+fn plays_audio(track: &daw_core::Track) -> bool {
+    track.clips.is_empty()
+        && (!track.audio_clips.is_empty() || track.input_source != daw_core::TrackInputSource::Midi)
+}
+
+/// What the folded routing section says: where MIDI comes from, then what the
+/// track records. `audio_only` leaves out the MIDI port, which is hidden too.
+fn io_summary(track: &daw_core::Track, audio_only: bool) -> String {
+    let records = match track.input_source {
+        daw_core::TrackInputSource::Midi => "MIDI",
+        daw_core::TrackInputSource::AudioMono(_) => "Audio Mono",
+        daw_core::TrackInputSource::AudioStereo(_) => "Audio Stereo",
+    };
+    match track.midi_input_port.as_deref() {
+        // Imported audio on a track that was never set to record audio.
+        None if plays_audio(track) && records == "MIDI" => "Audio clips".to_owned(),
+        _ if audio_only => records.to_owned(),
+        port => format!("{} · {records}", port.unwrap_or("All MIDI")),
+    }
+}
+
 impl DawApp {
     /// The inspector visibility flag for the current window size and view.
     pub(crate) fn inspector_open_mut(&mut self, compact: bool) -> &mut bool {
@@ -478,10 +502,7 @@ impl DawApp {
                                 theme::badge(ui, "RET", theme::role::MONITOR);
                             } else if track.is_group() {
                                 theme::badge(ui, "GRP", theme::role::accent());
-                            } else if track.clips.is_empty()
-                                && (!track.audio_clips.is_empty()
-                                    || !matches!(track.input_source, daw_core::TrackInputSource::Midi))
-                            {
+                            } else if plays_audio(track) {
                                 // A recorded vocal or guitar take: say what it holds.
                                 theme::badge(ui, "AUDIO", theme::role::accent());
                             } else {
@@ -764,19 +785,7 @@ impl DawApp {
                     // Hardware routing lives behind a collapsing header so
                     // the inspector stays uncluttered (UX Batch 2.3); it
                     // opens by default only for non-default routing.
-                    let mut io_summary = "I/O & Routing (".to_owned();
-                    if !audio_only {
-                        io_summary += track.midi_input_port.as_deref().unwrap_or("All MIDI");
-                        io_summary += " · ";
-                    }
-                    io_summary += &format!(
-                        "{})",
-                        match track.input_source {
-                            daw_core::TrackInputSource::Midi => "MIDI",
-                            daw_core::TrackInputSource::AudioMono(_) => "Audio Mono",
-                            daw_core::TrackInputSource::AudioStereo(_) => "Audio Stereo",
-                        }
-                    );
+                    let io_summary = format!("I/O & Routing ({})", io_summary(track, audio_only));
                     let non_default_io = track.midi_input_port.is_some()
                         || track.midi_input_channel.is_some()
                         || track.midi_output_port.is_some()
@@ -1905,5 +1914,29 @@ mod tab_tests {
         );
         assert!(has(&texts, "Rec Input"), "{texts:?}");
         assert_eq!(app.layout.inspector_tab, InspectorTab::Track);
+    }
+
+    #[test]
+    fn a_track_of_imported_audio_is_never_called_midi() {
+        let mut app = DawApp::new();
+        app.apply_capture_scenario(crate::capture::Scenario::BandAudio);
+        let texts = inspector_texts(&mut app);
+        assert!(
+            has(&texts, "AUDIO") && has(&texts, "I/O & Routing (Audio clips)"),
+            "{texts:?}"
+        );
+        // It can still be set up to record MIDI, and then says from where.
+        assert!(has(&texts, "Instrument"), "{texts:?}");
+        let id = app.active_track_id().unwrap();
+        app.project.track_mut(id).unwrap().midi_input_port = Some("Keys".to_owned());
+        let texts = inspector_texts(&mut app);
+        assert!(has(&texts, "I/O & Routing (Keys · MIDI)"), "{texts:?}");
+
+        app.apply_capture_scenario(crate::capture::Scenario::Band);
+        let texts = inspector_texts(&mut app);
+        assert!(
+            has(&texts, "INST") && has(&texts, "I/O & Routing (All MIDI · MIDI)"),
+            "{texts:?}"
+        );
     }
 }
