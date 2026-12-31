@@ -36,6 +36,7 @@ pub struct HeadlessHost {
     /// When set, every bounce is written here and nowhere else.
     bounce_dir: Option<PathBuf>,
     bounces: u32,
+    share_images: bool,
 }
 
 impl HeadlessHost {
@@ -57,6 +58,7 @@ impl HeadlessHost {
             metronome: (false, 0.5),
             bounce_dir: None,
             bounces: 0,
+            share_images: false,
         }
     }
 
@@ -68,6 +70,13 @@ impl HeadlessHost {
     #[must_use]
     pub fn with_bounce_dir(mut self, dir: PathBuf) -> Self {
         self.bounce_dir = Some(dir);
+        self
+    }
+
+    /// Lets `view_audio` answer. Off unless whoever starts the session asks.
+    #[must_use]
+    pub fn with_image_sharing(mut self, share: bool) -> Self {
+        self.share_images = share;
         self
     }
 
@@ -226,6 +235,10 @@ impl LiveHostBackend for HeadlessHost {
 
     fn memory(&mut self) -> &mut SessionMemory {
         &mut self.memory
+    }
+
+    fn session_access(&self) -> Value {
+        json!({"read_only":false,"recording":false,"image_sharing":self.share_images})
     }
 
     fn batch_preview(&mut self) -> &mut Option<BatchPreview> {

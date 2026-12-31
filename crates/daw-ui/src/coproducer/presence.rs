@@ -41,6 +41,7 @@ pub(super) fn request_label(req: &JsonRpcRequest) -> Option<&'static str> {
             "listen_to_preview" | "listen_to_project" | "listen_to_track" => {
                 "Request audio excerpt"
             }
+            "view_audio" => "Request a picture of the sound",
             "stage_mix" => "Propose a mix change",
             "sound_design" => "Create a processed sample",
             "compare_reference" => "Compare reference audio",

@@ -66,6 +66,7 @@ pub(crate) struct CoProducerState {
     pub(crate) ideas_open: bool,
     pub(crate) enabled: bool,
     share_audio: bool,
+    share_images: bool,
     pub(crate) follow_ai: bool,
     pub(crate) read_only: bool,
     pub(crate) propose_only: bool,
@@ -132,6 +133,7 @@ impl CoProducerState {
             ideas_open: false,
             enabled: settings.coproducer_enabled,
             share_audio: false,
+            share_images: false,
             follow_ai: settings.coproducer_follow_ai,
             read_only: settings.coproducer_read_only,
             propose_only: settings.coproducer_propose_only,
@@ -277,6 +279,7 @@ impl DawApp {
         self.stop_reference();
         self.coproducer.recent_request = None;
         self.coproducer.share_audio = false;
+        self.coproducer.share_images = false;
         self.coproducer.memory.forget_client();
         audition::media::cancel_client(&mut self.coproducer.media_check);
         self.coproducer.server = None;
@@ -504,6 +507,7 @@ impl DawApp {
 
     fn execute_coproducer(&mut self, env: LiveRpcEnvelope, ui_time: f64) {
         let mut adapter = DawAppMcpAdapter { app: self, ui_time };
+        let is_view = env.request.params["name"] == "view_audio";
         let is_journal = env.request.params["name"] == "session_journal";
         let reviewing = matches!(
             env.request.params["name"].as_str(),
@@ -524,6 +528,15 @@ impl DawApp {
         let resp = handle_request(&mut adapter, env.request);
         if is_journal {
             self.coproducer.journal.loaded = None;
+        }
+        if is_view
+            && resp
+                .as_ref()
+                .and_then(|r| r.result.as_ref())
+                .is_some_and(|v| v["isError"] == false)
+        {
+            self.coproducer
+                .record_activity("Shared a picture of the sound with an AI client");
         }
         if reviewing
             && resp
@@ -901,7 +914,7 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
     }
     fn session_access(&self) -> Value {
         let state = &self.app.coproducer;
-        json!({"mode":state.access_mode(),"audio_sharing":state.share_audio && !state.read_only && state.trial.is_none(),"read_only":state.read_only,"recording":self.app.recording.session.is_some(),"finalizing":self.app.recording.is_finalizing(),"follow_ai":self.app.coproducer.follow_ai})
+        json!({"mode":state.access_mode(),"audio_sharing":state.share_audio && !state.read_only && state.trial.is_none(),"image_sharing":state.share_images && !state.read_only && state.trial.is_none(),"read_only":state.read_only,"recording":self.app.recording.session.is_some(),"finalizing":self.app.recording.is_finalizing(),"follow_ai":self.app.coproducer.follow_ai})
     }
     fn recording_status(&self, offset: usize, limit: usize) -> Result<Value, String> {
         Ok(self.app.mcp_recording_status(offset, limit))

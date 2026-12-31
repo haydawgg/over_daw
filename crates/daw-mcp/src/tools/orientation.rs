@@ -85,7 +85,7 @@ pub(super) fn read(host: &impl LiveHostBackend) -> Value {
             "capabilities":["audio and MIDI editing","arrangement","instruments and effects","mixing and offline bounce"]},
         "project": {"name":label(&p.name),"document_generation":host.edit_revision().0,"track_count":p.tracks.len()},
         "selection": {"track_id":track_id,"track_name":focus.and_then(|t| label(&t.name)),"clip_id":clip_id},
-        "access": {"mode":mode,"audio_sharing":access["audio_sharing"]==true,"can_stage":available && mode!="read_only",
+        "access": {"mode":mode,"audio_sharing":access["audio_sharing"]==true,"image_sharing":access["image_sharing"]==true,"can_stage":available && mode!="read_only",
             "can_apply":available && mode=="edit","can_edit_directly":available && mode=="edit",
             "read_only":access["read_only"].as_bool(),"recording":access["recording"].as_bool(),
             "finalizing":access["finalizing"].as_bool(),"write_blocker":blocker},

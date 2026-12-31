@@ -351,6 +351,8 @@ pub fn call_tool(
         "analyze_mix" | "bounce_and_analyze" => host.bounce_and_analyze(args_obj),
         "sound_design" => sound_design::request(host,args_obj),
         "listen_to_preview" | "listen_to_track" | "listen_to_project" => Err("Audio sharing requires the desktop and explicit permission".into()),
+        // Reached inside other tools only. protocol::view_response draws it.
+        "view_audio" => Err("Call view_audio on its own".into()),
         "analyze_performance" => {
             if args_obj.contains_key("version") || args_obj.contains_key("preview_id") { return Err("For preview analysis supply preview_id and version on desktop".into()); }
             let id=args_obj.get("job_id").and_then(Value::as_str).ok_or("Supply job_id")?;

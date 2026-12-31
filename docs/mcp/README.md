@@ -259,6 +259,12 @@ request repeated excerpts and may send them to a remote model. Leave this
 off for local measurements and desktop playback. The [two-bar trial](groove-trial.md)
 provides a control with exact timing offsets.
 
+Models that read images but not audio can look at a render instead. Turn on
+**Share pictures of the sound with AI clients** in Setup and they can use
+`view_audio` to see hits, notes, gaps, sweeps and stereo width over time. This
+switch is separate, sends no audio and also resets when the server stops. See
+[See the sound when you cannot hear it](co-producer-guide.md#see-the-sound-when-you-cannot-hear-it).
+
 For a full native review, send `analysis_job` with
 `{"action":"start","range":"song"}`. Poll `status` with the returned `job_id`
 and request `result` to verify the media and read the aggregate report. One

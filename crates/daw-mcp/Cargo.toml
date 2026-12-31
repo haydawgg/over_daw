@@ -14,6 +14,8 @@ daw-engine.workspace = true
 daw-plugins.workspace = true
 daw-save.workspace = true
 rustfft = "6.4"
+# Palette images for view_audio. Already in the tree through the desktop.
+png = "0.18"
 getrandom = "0.4"
 percent-encoding = "2"
 serde.workspace = true
