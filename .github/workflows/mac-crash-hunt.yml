@@ -9,10 +9,13 @@ jobs:
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
-      - name: Crash on purpose and find the report
+      - uses: actions/checkout@v4
+      - name: Nothing crashed yet
+        run: python3 scripts/show-mac-crashes.py 5
+      - name: Crash on purpose
         run: |
           set +e
-          mkdir -p t && cd t
+          mkdir -p /tmp/t && cd /tmp/t
           cat > boom.rs <<'R'
           #[inline(never)]
           fn read(p: *const u32) -> u32 { unsafe { p.read_volatile() } }
@@ -21,20 +24,7 @@ jobs:
               println!("{}", t.join().unwrap());
           }
           R
-          rustc -g boom.rs -o boom || exit 1
-          ./boom; echo "exit $?"
-          for i in $(seq 1 12); do
-            sleep 5; f=$(ls -t ~/Library/Logs/DiagnosticReports/boom*.ips 2>/dev/null | head -1)
-            [ -n "$f" ] && echo "report after $((i*5)) s: $f" && break
-          done
-          ls -la ~/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports
-          [ -n "$f" ] && tail -n +2 "$f" | python3 -c '
-          import json, sys
-          r = json.load(sys.stdin)
-          print(r.get("exception"), r.get("termination"))
-          images = r["usedImages"]
-          for t in r["threads"]:
-              print("thread", t.get("name") or t.get("queue") or "?", "CRASHED" if t.get("triggered") else "")
-              for f in t["frames"][:40]:
-                  print("   ", images[f["imageIndex"]].get("name"), f.get("symbol", hex(f["imageOffset"])), f.get("sourceFile", ""), f.get("sourceLine", ""))
-          '
+          rustc -g boom.rs -o daw_ui-0123boom || exit 1
+          ./daw_ui-0123boom; echo "exit $?"
+      - name: Report
+        run: time python3 scripts/show-mac-crashes.py; ls -la ~/Library/Logs/DiagnosticReports
