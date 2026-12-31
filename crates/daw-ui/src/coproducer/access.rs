@@ -29,6 +29,13 @@ impl CoProducerState {
                 Err("Audio sharing unavailable. Use local analyze_performance or enable sharing in Co-Producer Setup outside Read-Only Lock and local trials.".into())
             };
         }
+        if req.method == "tools/call" && req.params["name"] == "view_audio" {
+            return if self.share_images && !self.read_only && !trial {
+                Ok(())
+            } else {
+                Err("Image sharing unavailable. Use analysis_job results or ask the musician to enable Share pictures of the sound in Co-Producer Setup, outside Read-Only Lock and local trials.".into())
+            };
+        }
         // The tools check the lock before they write to the song. Pending
         // proposals are the musician's to keep or discard while it is on.
         if self.read_only && req.method == "tools/call" && req.params["name"] == "discard_preview" {
@@ -170,6 +177,7 @@ impl DawApp {
         });
         if self.coproducer.read_only {
             self.coproducer.share_audio = false;
+            self.coproducer.share_images = false;
         }
         if self.coproducer.enabled && !self.coproducer.read_only {
             ui.checkbox(
@@ -177,6 +185,11 @@ impl DawApp {
                 "Share audio with AI clients",
             );
             ui.small("Any connected client can request repeated excerpts of the mix, stems and previews and may send them to a remote model. Resets when the server stops.");
+            ui.checkbox(
+                &mut self.coproducer.share_images,
+                "Share pictures of the sound with AI clients",
+            );
+            ui.small("For models that read images but cannot hear. Any connected client can request pictures of the mix and single tracks, with track and section names, and may send them to a remote model. No audio is sent. Resets when the server stops.");
         }
         ui.checkbox(&mut self.coproducer.follow_ai, "Follow AI")
             .on_hover_text("Select the tracks and clips edited by Co-Producer.");
@@ -368,7 +381,7 @@ mod listening_tests {
         let c = app.project.add_clip(t, "Trial", 0, 3840).unwrap();
         app.project.add_note(t, c, 48, 100, 240, 240).unwrap();
         let before = app.project.clone();
-        let job=rpc(&mut app,&ctx,"analysis_job",json!({"action":"start","start_tick":0,"end_tick":960,"performance_excerpt":true,"stem_track_ids":[t],"tail_secs":0})).unwrap();
+        let job=rpc(&mut app,&ctx,"analysis_job",json!({"action":"start","start_tick":0,"end_tick":960,"performance_excerpt":true,"view":true,"stem_track_ids":[t],"tail_secs":0})).unwrap();
         let id = &job["job_id"];
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
         loop {
@@ -387,11 +400,24 @@ mod listening_tests {
         }
         let source = json!({"job_id":id});
         assert!(rpc(&mut app, &ctx, "listen_to_project", source.clone()).is_err());
+        // Pictures have their own switch. Neither one opens the other.
+        assert!(rpc(&mut app, &ctx, "view_audio", source.clone()).is_err());
+        app.coproducer.share_images = true;
+        assert!(rpc(&mut app, &ctx, "listen_to_project", source.clone()).is_err());
+        let access = rpc(&mut app, &ctx, "get_overdaw_context", json!({})).unwrap();
+        assert_eq!(access["access"]["image_sharing"], true);
+        assert_eq!(access["access"]["audio_sharing"], false);
+        let req = submit(&app, "view_audio", json!({"job_id":id,"tracks":[t]}));
+        let seen = finish(&mut app, &ctx, req);
+        assert_eq!(seen["isError"], false, "{}", seen["content"][0]);
+        assert_eq!(seen["content"][1]["mimeType"], "image/png");
+        app.coproducer.share_images = false;
         let local = submit(&app, "analyze_performance", source.clone());
         let report = finish(&mut app, &ctx, local);
         assert_eq!(report["isError"], false, "{report}");
         assert_eq!(report["content"].as_array().unwrap().len(), 1);
         app.coproducer.share_audio = true;
+        assert!(rpc(&mut app, &ctx, "view_audio", source.clone()).is_err());
         assert_eq!(
             rpc(&mut app, &ctx, "get_overdaw_context", json!({})).unwrap()["access"]["audio_sharing"],
             true
@@ -452,12 +478,14 @@ mod listening_tests {
             );
         }
         assert_eq!(app.project, before);
+        app.coproducer.share_images = true;
         app.coproducer.read_only = true;
         assert!(rpc(&mut app, &ctx, "listen_to_project", source.clone()).is_err());
+        assert!(rpc(&mut app, &ctx, "view_audio", source.clone()).is_err());
         app.coproducer.read_only = false;
         app.project.add_track("Edit").unwrap();
         assert!(rpc(&mut app, &ctx, "listen_to_project", source).is_err());
         app.stop_coproducer_server();
-        assert!(!app.coproducer.share_audio);
+        assert!(!app.coproducer.share_audio && !app.coproducer.share_images);
     }
 }

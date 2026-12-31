@@ -336,6 +336,50 @@ fn serve_reports_cannot_replace_the_starting_song_when_forking() {
     assert!(summary.is_file() && log.is_file());
 }
 
+/// `echo` stands in for a model that never looks and always says none.
+#[test]
+fn listening_test_asks_both_versions_about_the_same_song() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().display().to_string();
+    let args = |label: &str, more: &[&str]| {
+        let mut v = vec!["listen", "--agent-cmd", "echo ANSWER: none", "--out", &out];
+        v.extend(["--case", "bass-gap", "--case", "pad-width", "--label"]);
+        let v: Vec<String> = v.iter().map(|s| (*s).to_owned()).collect();
+        let more: Vec<String> = more.iter().map(|s| (*s).to_owned()).collect();
+        [v, vec![label.to_owned()], more].concat()
+    };
+    let go = |v: Vec<String>| eval(&v.iter().map(String::as_str).collect::<Vec<_>>());
+    let (ok, stdout, stderr) = go(args("a", &["--runs", "2"]));
+    assert!(ok, "{stderr}");
+    assert!(stdout.contains("| bass-gap |"), "{stdout}");
+    let summary: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("a/summary.json")).unwrap())
+            .unwrap();
+    let rows = summary["results"].as_array().unwrap();
+    assert_eq!(rows.len(), 8);
+    for pair in rows.chunks(2) {
+        assert_ne!(pair[0]["version"], pair[1]["version"]);
+        assert_eq!(pair[0]["truth"], pair[1]["truth"]);
+        assert_eq!(pair[0]["answer"], "none");
+    }
+    let song = |v: &str| {
+        std::fs::read(
+            dir.path()
+                .join(format!("a/{v}/bass-gap/run-1/Audio/part-2.wav")),
+        )
+        .unwrap()
+    };
+    assert!(song("pictures") == song("numbers"));
+    // Results are never overwritten, and mistakes are named.
+    assert!(!go(args("a", &[])).0);
+    assert!(
+        go(args("b", &["--pictures", "maybe"]))
+            .2
+            .contains("both, on or off")
+    );
+    assert!(go(args("c", &["--case", "nope"])).2.contains("nope"));
+}
+
 #[test]
 fn cases_help_and_mistakes() {
     let (ok, list, _) = eval(&["cases"]);

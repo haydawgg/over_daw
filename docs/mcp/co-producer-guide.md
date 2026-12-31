@@ -845,6 +845,47 @@ The preview calls read the matched render. Confirm the client actually
 received and evaluated the audio before reporting listening impressions.
 Keep signal measurements, subjective observations and user feedback separate.
 
+### See the sound when you cannot hear it
+
+`view_audio` draws a finished render as a picture for models that read images
+but not audio. It shows what averages hide: drum hits, note lengths, melodies
+and sweeps inside audio clips, gaps, parts that share a register, and where the
+mix gets wide or mono.
+
+The desktop musician controls **Co-Producer → Setup → Share pictures of the
+sound with AI clients**. It is separate from audio sharing. It starts off,
+resets when the server stops and is unavailable in Read-Only Lock. Check
+`access.image_sharing`. A headless server needs `--share-images`.
+
+```text
+analysis_job({"action":"start","start_tick":0,"end_tick":30720,"view":true,"tail_secs":0})
+analysis_job({"action":"status","job_id":"JOB"})
+view_audio({"job_id":"JOB"})
+view_audio({"job_id":"JOB","tracks":[11,12],"master":true})
+view_audio({"job_id":"JOB","tracks":[12],"start_bar":3,"bars":2})
+```
+
+One `view:true` job keeps the Master and every stem it measured, so further
+pictures need no new render. Look at the whole range first, then zoom to one
+to four bars on one track. Up to four lanes stack on one colour scale, which
+makes a buried part look dark. Show a quiet part alone to see its detail.
+
+- A vertical streak is an attack. A horizontal line is a held pitch, with its
+  overtones above it. The lowest strong line is usually the played note. The
+  right edge marks each C.
+- Bar lines are solid. Beat lines appear up to 16 bars.
+- LEVEL is the mono sum. WIDTH, for a single lane, is side minus mid. Higher is
+  wider and the floor is mono.
+- Below 320 Hz an attack can smear by up to 0.1 s. Judge bass timing by the
+  level strip on the bass track.
+- Track lanes are isolated taps, before the Master.
+
+An edit expires the job. Start another to see the change. The job keeps level
+grids, never samples, and a very long song with many tracks may keep fewer;
+the error names those available. A picture shows what is present. It cannot
+tell you whether a part feels good, and looking is not listening: report what
+you saw and leave that judgment to the musician.
+
 ### Critique a render, revise one thing, and A/B it
 
 1. Call `bounce_and_analyze` with `{"range":"loop","musical_review":true,"analyze_tracks":true}` (or use `"song"`). The original stays untouched. A loop's listening cues refer to that loop; its legacy beat-report MIDI checklist is labeled whole-project.

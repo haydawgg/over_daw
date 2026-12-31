@@ -15,9 +15,12 @@ pub(super) struct Measured {
     pub review: Option<review::Stem>,
     pub windows: Option<Vec<SpectrumWindow>>,
 }
+/// The Master under `None`, then tracks and buses by ID.
+pub(super) type Views = BTreeMap<Option<u64>, Arc<view::Grid>>;
 #[derive(Default)]
 struct State {
     excerpts: BTreeMap<Option<u64>, Arc<listening::Excerpt>>,
+    views: Views,
     phase: &'static str,
     planned: Vec<u64>,
     active: Option<u64>,
@@ -47,6 +50,17 @@ impl Worker {
     pub fn capture(&self, track: Option<u64>, audio: &DecodedAudio) -> Result<(), String> {
         let excerpt = listening::Excerpt::capture(audio)?;
         self.lock().excerpts.insert(track, Arc::new(excerpt));
+        Ok(())
+    }
+    /// Keep a level grid for `view_audio` while the job has room for it. A
+    /// track that does not fit is left out; `view_audio` names those kept.
+    pub fn keep_view(&self, track: Option<u64>, audio: &DecodedAudio) -> Result<(), String> {
+        let grid = view::Grid::measure(audio, &self.cancel)?;
+        let views = &mut self.lock().views;
+        let used: usize = views.values().map(|g| g.bytes()).sum();
+        if used + grid.bytes() <= view::JOB_BYTES {
+            views.insert(track, Arc::new(grid));
+        }
         Ok(())
     }
     pub fn plan(&self, ids: Vec<u64>) {
@@ -216,6 +230,7 @@ fn run(
             state.reused_master = state.master.is_some();
             if exact {
                 state.excerpts.clone_from(&previous.excerpts);
+                state.views.clone_from(&previous.views);
                 state.cached = true;
                 state.planned = previous.planned.clone();
                 return Ok(report.clone());
@@ -436,12 +451,9 @@ fn busy(jobs: &VecDeque<Job>, revision: (u64, u64), p: &Project, path: Option<&P
     busy
 }
 
-/// Use the same project, revision and media checks as a final analysis result.
-pub fn excerpt(
-    host: &mut impl LiveHostBackend,
-    id: &str,
-    track: Option<u64>,
-) -> Result<Arc<listening::Excerpt>, String> {
+/// A finished job, under the same project, revision and media checks as its
+/// final analysis result.
+fn finished<'a>(host: &'a mut impl LiveHostBackend, id: &str) -> Result<&'a Job, String> {
     let status = request(
         host,
         json!({"action":"result","job_id":id}).as_object().unwrap(),
@@ -449,13 +461,36 @@ pub fn excerpt(
     if status["status"] != "complete" {
         return Err(format!("Analysis is {}", status["status"]));
     }
-    let job = host
-        .memory()
+    host.memory()
         .analysis
         .0
         .iter()
         .find(|j| j.id == id)
-        .ok_or("Unknown or expired analysis job")?;
+        .ok_or_else(|| "Unknown or expired analysis job".into())
+}
+
+/// The song as the job rendered it, its tick range and the grids it kept.
+pub(super) fn grids(
+    host: &mut impl LiveHostBackend,
+    id: &str,
+) -> Result<(Project, (u64, u64), Views), String> {
+    let job = finished(host, id)?;
+    let state = job.work.lock();
+    let render = &state.report.as_ref().ok_or("No report")?["render"];
+    let tick = |k: &str| render[k].as_u64().ok_or("The render has no range");
+    Ok((
+        job.snapshot.clone(),
+        (tick("start_tick")?, tick("end_tick")?),
+        state.views.clone(),
+    ))
+}
+
+pub fn excerpt(
+    host: &mut impl LiveHostBackend,
+    id: &str,
+    track: Option<u64>,
+) -> Result<Arc<listening::Excerpt>, String> {
+    let job = finished(host, id)?;
     job.work.lock().excerpts.get(&track).cloned().ok_or_else(|| {
         "Start analysis_job with performance_excerpt:true. For a stem request exactly one stem_track_ids entry.".into()
     })
@@ -511,7 +546,9 @@ pub fn request(
         // an identical render can supply Master statistics and section energy.
         let compatible = |j: &&Job| {
             !fresh
-                && (settings.get("performance_excerpt") != Some(&Value::Bool(true))
+                && (["performance_excerpt", "view"]
+                    .iter()
+                    .all(|k| settings.get(*k) != Some(&Value::Bool(true)))
                     || j.args == settings)
                 && same_song(&j.snapshot, &p)
                 && j.path == path

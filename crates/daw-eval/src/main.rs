@@ -3,6 +3,7 @@
 
 mod cases;
 mod compare;
+mod listen;
 #[cfg(test)]
 mod production;
 mod run;
@@ -24,6 +25,7 @@ overdaw-beat-eval: measure how well models make beats with OverDAW's co-producer
 
 USAGE
   overdaw-beat-eval run [options]        Give each case to a model, then score the result
+  overdaw-beat-eval listen [options]     Test what a model can tell about sound
   overdaw-beat-eval score PROJECT        Score a saved project (.overdaw.json)
   overdaw-beat-eval compare A B          Compare two evals (folders or summary.json files)
   overdaw-beat-eval cases                List the cases
@@ -44,6 +46,16 @@ RUN OPTIONS
   --samples DIR           Sample folder for search_samples (repeatable)
   --no-audio              Skip the bounce and the mix checks
 
+LISTEN OPTIONS
+  --agent, --agent-cmd, --model, --agent-arg, --runs, --timeout (default 600), --label
+                          As for run. Each run is one question per version
+  --pictures both|on|off  With view_audio pictures, without, or both (default)
+  --case ID               Only this question (repeatable): bass-gap,
+                          missing-backbeat, late-bass, bass-note, melody-shape,
+                          pad-brightness, hat-rhythm, pad-width
+  --seed N                Which songs to generate (default 1)
+  --out DIR               Results folder (default listen-eval)
+
 SCORE OPTIONS
   --case ID [--cases FILE]   Use that case's brief
   --brief JSON               Or give one, e.g. '{\"genre\":\"trap\",\"key\":\"F minor\"}'
@@ -57,6 +69,7 @@ SERVE OPTIONS
   --start empty|demo|FILE Starting project for a new --project FILE (default
                           empty). Refused if FILE already holds another song
   --samples DIR           Sample folder for search_samples (repeatable)
+  --share-images          Let view_audio send pictures of the sound
   --log FILE              One JSON line per tool call
   --session FILE          Session summary, rewritten after every call
                           Keep both output files separate from each other,
@@ -142,6 +155,7 @@ fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let result = match argv.first().map(String::as_str) {
         Some("run") => cmd_run(&argv[1..]),
+        Some("listen") => cmd_listen(&argv[1..]),
         Some("score") => cmd_score(&argv[1..]),
         Some("compare") => cmd_compare(&argv[1..]),
         Some("cases") => cmd_cases(&argv[1..]),
@@ -161,6 +175,58 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// The model client named by `--agent` or `--agent-cmd`.
+fn agent_option(a: &Args) -> Result<Agent, String> {
+    let model = a.get("model").map(str::to_owned);
+    Ok(match (a.get("agent"), a.get("agent-cmd")) {
+        (Some(_), Some(_)) => return Err("use --agent or --agent-cmd, not both".into()),
+        (_, Some(template)) => Agent::Command {
+            template: template.to_owned(),
+            model,
+        },
+        (None, None) => {
+            return Err(
+                "Choose a model client explicitly with --agent-cmd TEMPLATE or --agent claude"
+                    .into(),
+            );
+        }
+        (Some("claude"), None) => Agent::Claude {
+            model,
+            extra: a.all("agent-arg").into_iter().map(str::to_owned).collect(),
+        },
+        (Some(other), None) => {
+            return Err(format!(
+                "unknown agent {other:?}: use --agent claude or --agent-cmd TEMPLATE"
+            ));
+        }
+    })
+}
+
+fn label_option(a: &Args) -> Result<String, String> {
+    Ok(match a.get("label") {
+        Some(l)
+            if !l.is_empty()
+                && l.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+                && l != "."
+                && l != ".." =>
+        {
+            l.to_owned()
+        }
+        Some(l) => {
+            return Err(format!(
+                "--label {l:?} must be letters, digits, '-', '_' or '.'"
+            ));
+        }
+        None => format!(
+            "run-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs())
+        ),
+    })
 }
 
 fn cmd_run(argv: &[String]) -> Result<(), String> {
@@ -184,51 +250,8 @@ fn cmd_run(argv: &[String]) -> Result<(), String> {
     if let Some(extra) = a.positional.first() {
         return Err(format!("unexpected argument {extra:?}"));
     }
-    let model = a.get("model").map(str::to_owned);
-    let agent = match (a.get("agent"), a.get("agent-cmd")) {
-        (Some(_), Some(_)) => return Err("use --agent or --agent-cmd, not both".into()),
-        (_, Some(template)) => Agent::Command {
-            template: template.to_owned(),
-            model,
-        },
-        (None, None) => {
-            return Err(
-                "Choose a model client explicitly with --agent-cmd TEMPLATE or --agent claude"
-                    .into(),
-            );
-        }
-        (Some("claude"), None) => Agent::Claude {
-            model,
-            extra: a.all("agent-arg").into_iter().map(str::to_owned).collect(),
-        },
-        (Some(other), None) => {
-            return Err(format!(
-                "unknown agent {other:?}: use --agent claude or --agent-cmd TEMPLATE"
-            ));
-        }
-    };
-    let label = match a.get("label") {
-        Some(l)
-            if !l.is_empty()
-                && l.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "-_.".contains(c))
-                && l != "."
-                && l != ".." =>
-        {
-            l.to_owned()
-        }
-        Some(l) => {
-            return Err(format!(
-                "--label {l:?} must be letters, digits, '-', '_' or '.'"
-            ));
-        }
-        None => format!(
-            "run-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs())
-        ),
-    };
+    let agent = agent_option(&a)?;
+    let label = label_option(&a)?;
     let opts = RunOptions {
         cases: CaseFile::load(a.get("cases").map(Path::new))?,
         only: a.all("case").into_iter().map(str::to_owned).collect(),
@@ -244,6 +267,51 @@ fn cmd_run(argv: &[String]) -> Result<(), String> {
     };
     let summary = run::run(&opts)?;
     print!("{}", run::markdown(&summary));
+    eprintln!("\nResults: {}", opts.out.join(&opts.label).display());
+    Ok(())
+}
+
+/// Ask a model about generated songs, with and without pictures.
+fn cmd_listen(argv: &[String]) -> Result<(), String> {
+    let a = Args::parse(
+        argv,
+        &[
+            "agent",
+            "agent-cmd",
+            "model",
+            "agent-arg",
+            "case",
+            "runs",
+            "seed",
+            "pictures",
+            "timeout",
+            "out",
+            "label",
+        ],
+        &[],
+    )?;
+    if let Some(extra) = a.positional.first() {
+        return Err(format!("unexpected argument {extra:?}"));
+    }
+    let opts = listen::Options {
+        only: a.all("case").into_iter().map(str::to_owned).collect(),
+        runs: a.number("runs", 1, 1..=100)? as u32,
+        seed: a.number("seed", 1, 0..=1_000_000)?,
+        pictures: match a.get("pictures").unwrap_or("both") {
+            "both" => vec![true, false],
+            "on" => vec![true],
+            "off" => vec![false],
+            other => return Err(format!("--pictures takes both, on or off, not {other:?}")),
+        },
+        agent: agent_option(&a)?,
+        timeout: Duration::from_secs(a.number("timeout", 600, 1..=86_400)?),
+        out: PathBuf::from(a.get("out").unwrap_or("listen-eval")),
+        label: label_option(&a)?,
+        server_exe: std::env::current_exe()
+            .map_err(|e| format!("could not find this program: {e}"))?,
+    };
+    let summary = listen::run(&opts)?;
+    print!("{}", listen::markdown(&summary));
     eprintln!("\nResults: {}", opts.out.join(&opts.label).display());
     Ok(())
 }
@@ -344,7 +412,7 @@ fn cmd_serve(argv: &[String]) -> Result<(), String> {
     let a = Args::parse(
         argv,
         &["project", "start", "samples", "log", "session"],
-        &[],
+        &["share-images"],
     )?;
     let path = PathBuf::from(a.get("project").ok_or("serve needs --project FILE")?);
     let log_path = a.get("log").map(PathBuf::from);
@@ -411,7 +479,9 @@ fn cmd_serve(argv: &[String]) -> Result<(), String> {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
     };
-    let mut host = HeadlessHost::new(project, Some(canonical), samples).with_bounce_dir(bounce_dir);
+    let mut host = HeadlessHost::new(project, Some(canonical), samples)
+        .with_bounce_dir(bounce_dir)
+        .with_image_sharing(a.has("share-images"));
     drop(initial_write_guard);
     let outputs = serve::Outputs {
         log: log_path,

@@ -7,6 +7,7 @@ pub mod jobs;
 pub mod listening;
 mod review;
 mod stems;
+pub mod view;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
@@ -445,6 +446,11 @@ fn bounce_with_stem_renderers(
         {
             j.capture(None, &decoded)?;
         }
+        if let Some(j) = job
+            && args.get("view") == Some(&Value::Bool(true))
+        {
+            j.keep_view(None, &decoded)?;
+        }
         drop(decoded);
         if let Some(j) = job {
             j.save_master(summary.clone(), mix.clone(), sections.clone());
@@ -678,6 +684,11 @@ fn bounce_with_stem_renderers(
                     .is_some_and(|ids| ids.len() == 1 && ids[0] == track.id)
             {
                 j.capture(Some(track.id), &stem_audio)?;
+            }
+            if let Some(j) = job
+                && args.get("view") == Some(&Value::Bool(true))
+            {
+                j.keep_view(Some(track.id), &stem_audio)?;
             }
             let has =
                 |t: &daw_core::Track| !t.clips.is_empty() || !t.playback_audio_clips().is_empty();

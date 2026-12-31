@@ -191,6 +191,41 @@ Every brief field is optional: `genre`, `bpm` (`[low, high]`), `key`,
 `bass_slides` is the only feature so far: the bass needs pitch bends. Use your own file with
 `--cases`. `overdaw-beat-eval cases` lists them.
 
+## Listening test
+
+`listen` asks how well a model understands sound it cannot hear. It generates
+eight-bar songs made only of audio clips, so there are no notes to read. Each
+song has one planted fact and a multiple-choice question about it. Every song
+goes to the model twice: with `view_audio` pictures, and with only the other
+tools. The difference shows what the pictures add.
+
+```sh
+overdaw-beat-eval listen --agent claude --model claude-opus-5-6 --runs 3 --label opus
+```
+
+| Question | What is planted |
+| --- | --- |
+| `bass-gap` | The bass is silent for one bar |
+| `missing-backbeat` | One snare is missing |
+| `late-bass` | The bass plays a sixteenth late for one bar |
+| `bass-note` | Which note the bass plays in the second half |
+| `melody-shape` | A four-note phrase rises, falls or turns |
+| `pad-brightness` | A held chord opens, closes, does both or stays |
+| `hat-rhythm` | The hi-hat plays triplets for one bar |
+| `pad-width` | A wide chord turns mono for two bars |
+
+About one song in five of the fault questions has no fault, so a model that
+always finds one loses points. "Unsure" is counted apart from wrong answers.
+`summary.md` gives the count expected from random picks beside the results.
+`--seed` picks the songs, and run 2 uses the next seed. `--pictures on` or
+`off` runs one version only. All eight questions in both versions are 16 model
+sessions per run, which draw on your account.
+
+The sounds are plain synthesis and each question has one clear answer. A good
+score means the model can find such facts in a render. It does not measure
+taste, or how it copes with a dense mix. With few runs, compare question by
+question and expect some luck.
+
 ## Other commands
 
 - `score PROJECT --case ID` or `--brief JSON` scores any saved project,
@@ -204,4 +239,4 @@ Every brief field is optional: `genre`, `bpm` (`[low, high]`), `key`,
   they are refused, so a song is never replaced by a different start.
   `--samples DIR` gives `search_samples` a library to search. Only built-in
   instruments and effects are available: there is no audio device, recorder
-  or plug-in scan.
+  or plug-in scan. `--share-images` lets `view_audio` answer.

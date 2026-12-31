@@ -38,7 +38,7 @@ pub enum Agent {
 }
 
 impl Agent {
-    fn describe(&self) -> Value {
+    pub fn describe(&self) -> Value {
         match self {
             Self::Claude { model, extra } => {
                 json!({"kind":"claude","model":model,"extra_args":extra})
@@ -154,32 +154,50 @@ pub fn run(opts: &RunOptions) -> Result<Value, String> {
     Ok(summary)
 }
 
-fn run_one(opts: &RunOptions, prompt: &str, brief: &Brief, dir: &Path) -> Result<Value, String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
-    let project = dir.join(PROJECT_FILE);
+/// What one agent session left behind.
+pub struct Session {
+    pub timed_out: bool,
+    pub exit_code: Option<i32>,
+    pub seconds: f64,
+    /// The agent's closing message.
+    pub message: Option<String>,
+    pub agent_error: Option<String>,
+    /// Cost and turns, when the agent reports them.
+    pub agent: Value,
+    /// The server's `session.json`, or null if it never started.
+    pub stats: Value,
+}
+
+/// Start the agent on a server for the project in `dir`, and wait for it.
+/// `extra` goes to `serve` after the standard arguments.
+pub fn session(
+    agent: &Agent,
+    server_exe: &Path,
+    extra: &[&str],
+    prompt: &str,
+    dir: &Path,
+    timeout: Duration,
+) -> Result<Session, String> {
     let prompt_file = dir.join("prompt.txt");
     std::fs::write(&prompt_file, prompt).map_err(|e| e.to_string())?;
     let mut server = vec![
-        opts.server_exe.display().to_string(),
+        server_exe.display().to_string(),
         "serve".into(),
         "--project".into(),
-        project.display().to_string(),
+        dir.join(PROJECT_FILE).display().to_string(),
         "--log".into(),
         dir.join(LOG_FILE).display().to_string(),
         "--session".into(),
         dir.join(SESSION_FILE).display().to_string(),
     ];
-    for s in &opts.samples {
-        server.push("--samples".into());
-        server.push(s.display().to_string());
-    }
+    server.extend(extra.iter().map(|s| (*s).to_owned()));
     let mcp_config = dir.join("mcp.json");
     write_json(
         &mcp_config,
         &json!({"mcpServers":{"overdaw":{"command":server[0],"args":server[1..]}}}),
     )?;
 
-    let mut cmd = match &opts.agent {
+    let mut cmd = match agent {
         Agent::Claude { model, extra } => {
             let mut c = Command::new("claude");
             c.args(["-p", prompt, "--mcp-config"])
@@ -247,7 +265,7 @@ fn run_one(opts: &RunOptions, prompt: &str, brief: &Brief, dir: &Path) -> Result
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
             break Some(status);
         }
-        if started.elapsed() >= opts.timeout {
+        if started.elapsed() >= timeout {
             timed_out = true;
             stop(&mut child);
             break child.wait().ok();
@@ -256,19 +274,45 @@ fn run_one(opts: &RunOptions, prompt: &str, brief: &Brief, dir: &Path) -> Result
     };
     let seconds = started.elapsed().as_secs_f64();
 
-    let session = dir.join(SESSION_FILE);
     let agent_log = std::fs::read_to_string(dir.join("agent.log")).unwrap_or_default();
-    let summary = closing_message(&agent_log);
-    let agent_error = agent_error(&agent_log);
-    if let Some(text) = &summary {
+    let message = closing_message(&agent_log);
+    if let Some(text) = &message {
         std::fs::write(dir.join(SUMMARY_FILE), text).map_err(|e| e.to_string())?;
     }
+    Ok(Session {
+        timed_out,
+        exit_code: status.and_then(|s| s.code()),
+        seconds: round1(seconds),
+        message,
+        agent_error: agent_error(&agent_log),
+        agent: agent_stats(&agent_log),
+        stats: read_json(&dir.join(SESSION_FILE)).unwrap_or(Value::Null),
+    })
+}
+
+fn run_one(opts: &RunOptions, prompt: &str, brief: &Brief, dir: &Path) -> Result<Value, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    let samples: Vec<String> = opts
+        .samples
+        .iter()
+        .flat_map(|s| ["--samples".to_owned(), s.display().to_string()])
+        .collect();
+    let samples: Vec<&str> = samples.iter().map(String::as_str).collect();
+    let s = session(
+        &opts.agent,
+        &opts.server_exe,
+        &samples,
+        prompt,
+        dir,
+        opts.timeout,
+    )?;
+    let session = dir.join(SESSION_FILE);
     let card = score_files(
-        &project,
+        &dir.join(PROJECT_FILE),
         brief,
         session.exists().then_some(session.as_path()),
         opts.audio.then(|| dir.join(BOUNCE_FILE)).as_deref(),
-        summary.as_deref(),
+        s.message.as_deref(),
     );
     write_json(&dir.join("score.json"), &card)?;
     Ok(json!({
@@ -276,12 +320,12 @@ fn run_one(opts: &RunOptions, prompt: &str, brief: &Brief, dir: &Path) -> Result
         "categories": percent_by_category(&card),
         "warnings": card["warnings"],
         "facts": card["facts"],
-        "timed_out": timed_out,
-        "agent_error": agent_error,
-        "exit_code": status.and_then(|s| s.code()),
-        "seconds": (seconds * 10.).round() / 10.,
-        "agent": agent_stats(&agent_log),
-        "tool_calls": read_json(&session).ok().map(|s| s["tool_calls"].clone()),
+        "timed_out": s.timed_out,
+        "agent_error": s.agent_error,
+        "exit_code": s.exit_code,
+        "seconds": s.seconds,
+        "agent": s.agent,
+        "tool_calls": (!s.stats.is_null()).then(|| s.stats["tool_calls"].clone()),
     }))
 }
 
@@ -396,7 +440,7 @@ fn agent_error(log: &str) -> Option<String> {
 }
 
 /// Errors that every later run would hit too.
-fn stops_the_eval(err: &str) -> bool {
+pub fn stops_the_eval(err: &str) -> bool {
     matches!(
         err,
         "usage_limit_reached" | "authentication_error" | "billing_error" | "permission_error"
@@ -423,8 +467,11 @@ fn stop(child: &mut std::process::Child) {
 fn shell(line: &str) -> Command {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        // `cmd` does not read the `\"` that `args` would write for a quote.
+        // With /S it drops only the outer pair and runs the rest as typed.
         let mut c = Command::new("cmd");
-        c.args(["/C", line]);
+        c.raw_arg(format!("/S /C \"{line}\""));
         c
     }
     #[cfg(not(windows))]
@@ -685,7 +732,7 @@ fn read_json(path: &Path) -> Result<Value, String> {
     serde_json::from_str(&text).map_err(|e| format!("bad JSON in {}: {e}", path.display()))
 }
 
-fn write_json(path: &Path, v: &Value) -> Result<(), String> {
+pub fn write_json(path: &Path, v: &Value) -> Result<(), String> {
     let text = serde_json::to_string_pretty(v).map_err(|e| e.to_string())?;
     std::fs::write(path, text).map_err(|e| format!("could not write {}: {e}", path.display()))
 }
@@ -727,6 +774,17 @@ mod tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8(out.stdout).unwrap(), word);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quoted_paths_with_spaces_run_from_cmd() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("my agent.cmd");
+        std::fs::write(&script, "@echo got %~1\r\n").unwrap();
+        let line = format!("{} {}", quote(&script.display().to_string()), quote("a b"));
+        let out = shell(&line).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "got a b");
     }
 
     #[test]
