@@ -272,6 +272,9 @@ impl DawApp {
         }
         let id = match tool? {
             "listen_to_preview"
+            | "critique_performance"
+            | "compare_alternatives"
+            | "refine_performance"
             | "analyze_performance"
             | "apply_preview"
             | "get_preview_status" => args["preview_id"].as_str()?,

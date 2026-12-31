@@ -261,6 +261,9 @@ impl SessionMemory {
             return Err(STALE.into());
         }
         let label = p.label.clone();
+        // The parent batch no longer describes this performance. Only the
+        // fresh preview ID identifies the exact revision heard by the user.
+        p.actions.clear();
         p.id = r.id.clone();
         p.roles = r.roles;
         // A later Compare all may render the exact same project against
@@ -282,5 +285,132 @@ impl SessionMemory {
         classify(&mut p.result, &p.policy);
         self.record(r.parent, label, "replaced");
         Ok(r.id)
+    }
+}
+
+impl BatchPreview {
+    /// Vary only notes that the staged proposal actually changed. A pre-existing
+    /// backing part in the same clip keeps its original gates and accents.
+    pub fn performance_trials(
+        &self,
+        track: u64,
+        clip: u64,
+        range: [u64; 2],
+        goal: &str,
+        iterations: u64,
+    ) -> Result<Vec<Refinement>, String> {
+        let t = self.after.track(track).ok_or(STALE)?;
+        let c = self.after.clip(track, clip).ok_or(STALE)?;
+        if !self.sync.contains(EditSync::SEQUENCE)
+            || self.outdated_parts
+            || self.combined_range.is_some()
+            || self.locked_parent.is_some()
+            || t.is_frozen()
+            || t.muted
+            || c.muted
+            || c.pattern.is_some()
+            || c.looped
+            || c.offset_ticks != 0
+            || !c.takes.is_empty()
+            || !c.trimmed_takes.is_empty()
+            || !c.trimmed_notes.is_empty()
+            || c.notes.len() > 4096
+            || range[0] >= range[1]
+            || !(1..=3).contains(&iterations)
+        {
+            return Err("Choose a first-pass direction with a plain MIDI clip of at most 4096 notes and 1–3 trials.".into());
+        }
+        let old: HashMap<_, _> = self
+            .before
+            .clip(track, clip)
+            .into_iter()
+            .flat_map(|c| &c.notes)
+            .map(|n| (n.id, n))
+            .collect();
+        let meter = self.after.signature_map();
+        let mut trials = vec![];
+        for step in 1..=iterations {
+            let mut project = self.after.clone();
+            let mut edits = vec![];
+            for n in &c.notes {
+                let at = c.start_tick.saturating_add(n.start_tick);
+                if old.get(&n.id) == Some(&n)
+                    || at < range[0]
+                    || at.saturating_add(n.duration_ticks)
+                        > range[1].min(c.start_tick.saturating_add(c.length_ticks))
+                {
+                    continue;
+                }
+                let mut next = *n;
+                let amount = (step * 6) as i16;
+                let delta = match goal {
+                    "space" => {
+                        next.duration_ticks =
+                            (n.duration_ticks.saturating_mul(100 - step * 18) / 100).max(1);
+                        0
+                    }
+                    "lift" => {
+                        let fraction = (at - range[0]) as f64 / (range[1] - range[0]) as f64;
+                        (f64::from(amount) * (2. * fraction - 1.)).round() as i16
+                    }
+                    "punch" => {
+                        let beat = meter.beat_index(at);
+                        let near = (at - meter.beat_tick(beat)).min(meter.beat_tick(beat + 1) - at);
+                        if near <= u64::from(daw_core::PPQ) / 16 {
+                            amount
+                        } else {
+                            -amount
+                        }
+                    }
+                    _ => return Err("Unknown performance goal.".into()),
+                };
+                next.velocity = (i16::from(n.velocity) + delta).clamp(1, 127) as u8;
+                if next != *n {
+                    edits.push(next);
+                }
+            }
+            if edits.is_empty() {
+                continue;
+            }
+            project.update_notes(track, clip, &edits);
+            project.normalize_derived_state();
+            if project
+                .clip(track, clip)
+                .is_none_or(|new| new.control_events != c.control_events)
+            {
+                return Err(
+                    "This trial would alter expression events. Choose another passage.".into(),
+                );
+            }
+            if !daw_core::edit::undoable_change(&self.before, &project)
+                || trials
+                    .last()
+                    .is_some_and(|r: &Refinement| r.project == project)
+            {
+                continue;
+            }
+            project.edit_budget_error(&self.before)?;
+            let description = format!(
+                "Compare {goal} on {} · trial {step} · {} changed notes, pitches and attacks retained.",
+                t.name,
+                edits.len()
+            );
+            trials.push(Refinement {
+                parent: self.id.clone(),
+                range,
+                id: crate::generate_session_token().map_err(|e| e.to_string())?,
+                project,
+                roles: self.roles.clone(),
+                description,
+                report: json!({
+                    "parent_id":self.id, "track":track, "clip_id":clip, "goal":goal,
+                    "step":step, "range":range, "edited_notes":edits.len()
+                }),
+            });
+        }
+        if trials.is_empty() {
+            return Err("No changed notes eligible for this goal in the compared range.".into());
+        }
+        Ok(trials)
     }
 }

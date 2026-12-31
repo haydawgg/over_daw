@@ -3,6 +3,8 @@
 use super::*;
 use daw_core::{SignatureMap, SongSection};
 
+pub(super) mod song;
+
 const TRACKS: usize = 8;
 const BARS: i64 = 32;
 const WORK_PER_TRACK: u64 = 75_000;
@@ -14,6 +16,9 @@ struct Attack {
     pitch: u8,
     channel: u8,
     pitched: bool,
+    velocity: u8,
+    until: u64,
+    recorded_channel: Option<u8>,
 }
 
 #[derive(Default)]
@@ -22,6 +27,7 @@ struct Window {
     before: Option<u64>,
     held: usize,
     release: Option<u64>,
+    spans: Vec<[u64; 2]>,
     audio: usize,
     audio_across: usize,
     audio_end: Option<u64>,
@@ -45,6 +51,17 @@ fn inspect(
     let boundary = s.start_tick;
     let start = meter.shift_bars(boundary, -1);
     let end = s.end_tick.min(meter.shift_bars(boundary, BARS));
+    inspect_range(t, start, boundary, end, drums, request_budget)
+}
+
+fn inspect_range(
+    t: &Track,
+    start: u64,
+    boundary: u64,
+    end: u64,
+    drums: bool,
+    request_budget: &mut u64,
+) -> Window {
     let mut w = Window::default();
     let allowance = (*request_budget).min(WORK_PER_TRACK);
     let mut budget = allowance;
@@ -82,6 +99,7 @@ fn inspect(
                 let at = c.start_tick.saturating_add(a);
                 let stop = c.start_tick.saturating_add(b);
                 if stop > boundary {
+                    w.spans.push([at, stop]);
                     w.release = Some(w.release.unwrap_or_default().max(stop));
                 }
                 if at < boundary {
@@ -94,6 +112,9 @@ fn inspect(
                 } else {
                     w.attacks.push(Attack {
                         tick: at,
+                        velocity: n.velocity,
+                        until: stop,
+                        recorded_channel: n.channel,
                         pitch: n.pitch,
                         channel: n.channel.unwrap_or(t.midi_output_channel),
                         pitched: !drums && c.pattern.is_none() && !crate::plugins::is_drum_note(n),
@@ -110,6 +131,7 @@ fn inspect(
         budget -= 1;
         if !c.muted && c.start_tick < end && c.end_tick() > boundary {
             w.audio_end = Some(w.audio_end.unwrap_or_default().max(c.end_tick()));
+            w.spans.push([c.start_tick, c.end_tick()]);
             w.audio += 1;
             w.audio_across += usize::from(c.start_tick < boundary);
         }

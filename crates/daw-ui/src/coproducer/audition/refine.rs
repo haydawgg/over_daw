@@ -3,10 +3,14 @@
 use super::*;
 use daw_mcp::tools::{MidiVoice, Refinement};
 
+struct Outcome {
+    winner: Option<(Comparison, Refinement)>,
+    attempts: Vec<Value>,
+}
+
 pub(super) struct Pending {
     index: usize,
-    revision: Option<Refinement>,
-    rx: mpsc::Receiver<Result<Comparison, String>>,
+    rx: mpsc::Receiver<Result<Outcome, String>>,
     cancel: Arc<AtomicBool>,
 }
 impl Drop for Pending {
@@ -52,64 +56,73 @@ impl DawApp {
             return Err("Compare all directions again.".into());
         }
         let parent = choices[index - 1];
-        if parent.combined_range() != Some(a.range) {
-            return Err("Choose a verified combination to refine.".into());
-        }
-        let meter = self.project.signature_map();
-        let start = args
-            .get("start")
-            .map(|v| daw_mcp::music::parse_position(v, &meter))
-            .transpose()?
-            .unwrap_or(a.range[0]);
-        let end = if let Some(bars) = args.get("bars") {
-            // Count the first partial bar once, just as in the inclusive bar picker.
-            meter.shift_bars(
-                meter.bar_tick(meter.bar_index(start)),
-                bars.as_i64()
-                    .filter(|v| (1..=8).contains(v))
-                    .ok_or("Choose 1–8 bars.")?,
-            )
-        } else {
-            a.range[1]
-        };
-        let track = args["track"].as_u64().ok_or("Choose a MIDI track.")?;
-        let voice: MidiVoice = serde_json::from_value(args["voice"].clone())
-            .map_err(|_| "Choose one part to refine.")?;
-        let method = args["method"]
-            .as_str()
-            .ok_or("Choose a refinement method.")?;
-        let revision = parent.refine(track, voice, [start, end], method, args.get("notes"))?;
         let range = a.range;
+        let search = args.get("goal").and_then(Value::as_str);
+        let audio = a
+            .result
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .ok_or("Wait for verification.")?;
+        let source_media = audio.media.clone();
+        let accepted: Vec<_> = audio.versions.iter().map(|v| v.blocked.is_none()).collect();
+        let (trials, edit, baseline) = if let Some(goal) = search {
+            let baseline = audio.versions[index].mix["performance"][goal]
+                .as_f64()
+                .ok_or("Insufficient audio for this goal.")?;
+            let trials = parent.performance_trials(
+                args["track"].as_u64().ok_or("Choose track.")?,
+                args["clip_id"].as_u64().ok_or("Choose clip.")?,
+                range,
+                goal,
+                args["max_iterations"].as_u64().unwrap_or(2),
+            )?;
+            (trials, range, baseline)
+        } else {
+            if parent.combined_range() != Some(a.range) {
+                return Err("Choose a verified combination to refine.".into());
+            }
+            let meter = self.project.signature_map();
+            let start = args
+                .get("start")
+                .map(|v| daw_mcp::music::parse_position(v, &meter))
+                .transpose()?
+                .unwrap_or(a.range[0]);
+            let end = if let Some(bars) = args.get("bars") {
+                // Count the first partial bar once, just as in the inclusive bar picker.
+                meter.shift_bars(
+                    meter.bar_tick(meter.bar_index(start)),
+                    bars.as_i64()
+                        .filter(|v| (1..=8).contains(v))
+                        .ok_or("Choose 1–8 bars.")?,
+                )
+            } else {
+                a.range[1]
+            };
+            let track = args["track"].as_u64().ok_or("Choose a MIDI track.")?;
+            let voice: MidiVoice = serde_json::from_value(args["voice"].clone())
+                .map_err(|_| "Choose one part to refine.")?;
+            let method = args["method"]
+                .as_str()
+                .ok_or("Choose a refinement method.")?;
+            let revision = parent.refine(track, voice, [start, end], method, args.get("notes"))?;
+            (vec![revision], [start, end], 0.)
+        };
+        let mut report = trials[0].report().clone();
+        let goal = search.map(str::to_owned);
         let mut projects = vec![parent.projects().0.clone()];
         let mut briefs = Vec::new();
         for p in choices {
             let target = p.id() == id;
-            projects.push(
-                if target {
-                    revision.project()
-                } else {
-                    p.projects().1
-                }
-                .clone(),
-            );
+            projects.push(p.projects().1.clone());
             briefs.push(critique::Brief {
-                focus: if target {
-                    revision.report().get("feedback").cloned()
-                } else {
-                    p.part_feedback().cloned()
-                },
+                focus: p.part_feedback().cloned(),
                 combination: p.combined_range().is_some(),
                 letter: p.direction(),
                 exact: true,
                 goals: p.intent().to_vec(),
-                proposal: if target {
-                    revision.project()
-                } else {
-                    p.original_proposal()
-                }
-                .clone(),
+                proposal: p.original_proposal().clone(),
                 locked_parent: if target {
-                    Some((parent.projects().1.clone(), [start, end]))
+                    Some((parent.projects().1.clone(), edit))
                 } else {
                     p.locked_parent().cloned()
                 },
@@ -121,25 +134,74 @@ impl DawApp {
         let flag = cancel.clone();
         let cache = self.coproducer.render_cache.for_worker(render);
         let wake = ctx.clone();
+        let run = move || -> Result<Outcome, String> {
+            let mut attempts = Vec::new();
+            for trial in trials {
+                if flag.load(Ordering::Relaxed) {
+                    return Err("Revision cancelled.".into());
+                }
+                projects[index] = trial.project().clone();
+                briefs[index - 1].proposal = trial.project().clone();
+                briefs[index - 1].focus = trial.report().get("feedback").cloned();
+                let audio = render_comparison(
+                    projects.clone(),
+                    Some(briefs.clone()),
+                    origin.clone(),
+                    range,
+                    &flag,
+                    cache.clone(),
+                    render,
+                )?;
+                if let Some(goal) = &goal {
+                    if source_media.stale()
+                        || audio.media.changed_since(&source_media).next().is_some()
+                    {
+                        return Err(media::STALE.into());
+                    }
+                    let candidate = &audio.versions[index];
+                    let value = candidate.mix["performance"][goal].as_f64();
+                    let mut reason = performance::blocker(candidate, goal);
+                    if accepted
+                        .iter()
+                        .zip(&audio.versions)
+                        .enumerate()
+                        .any(|(i, (&ok, v))| i != index && ok && v.blocked.is_some())
+                    {
+                        reason = Some("Would invalidate another verified choice.".into());
+                    }
+                    attempts.push(json!({
+                        "step":trial.report()["step"], "value":value,
+                        "baseline":baseline, "blocker":reason
+                    }));
+                    // Prefer the smallest verified change that meets the goal.
+                    if reason.is_some()
+                        || value.is_none_or(|v| v - baseline < performance::threshold(goal))
+                    {
+                        continue;
+                    }
+                }
+                return Ok(Outcome {
+                    winner: Some((audio, trial)),
+                    attempts,
+                });
+            }
+            Ok(Outcome {
+                winner: None,
+                attempts,
+            })
+        };
         std::thread::Builder::new()
             .name("coproducer-refine".into())
             .spawn(move || {
-                let result =
-                    render_comparison(projects, Some(briefs), origin, range, &flag, cache, render);
-                let _ = tx.send(result);
+                let _ = tx.send(run());
                 wake.request_repaint();
             })
             .map_err(|e| e.to_string())?;
         let state = &mut self.coproducer.audition.as_mut().unwrap().refine;
-        state.report = revision.report().clone();
-        state.report["status"] = json!("rendering");
+        report["status"] = json!("rendering");
+        state.report = report;
         state.report["preview_id"] = json!(id);
-        state.pending = Some(Pending {
-            index,
-            revision: Some(revision),
-            rx,
-            cancel,
-        });
+        state.pending = Some(Pending { index, rx, cancel });
         Ok(state.report.clone())
     }
 }
@@ -158,19 +220,33 @@ impl Audition {
             Err(_) => Err("Revision worker stopped.".into()),
             Ok(r) => r,
         };
-        let mut job = self.refine.pending.take().unwrap();
-        let installed = result.and_then(|audio| {
+        let job = self.refine.pending.take().unwrap();
+        let installed = result.and_then(|outcome| {
+            let Some((audio, revision)) = outcome.winner else {
+                self.refine.report["attempts"] = json!(outcome.attempts);
+                return Ok(None);
+            };
+            self.refine.report = revision.report().clone();
+            if !outcome.attempts.is_empty() {
+                self.refine.report["attempts"] = json!(outcome.attempts);
+            }
             if let Some(reason) = &audio.versions[job.index].blocked {
                 return Err(reason.clone());
             }
-            let new = memory.install_refinement(active, job.revision.take().unwrap())?;
+            let new = memory.install_refinement(active, revision)?;
             self.ids[job.index - 1] = new.clone();
             self.parts = None;
             self.result = Some(Ok(audio));
-            Ok(new)
+            Ok(Some(new))
         });
         match installed {
-            Ok(id) => {
+            Ok(None) => {
+                self.refine.report["status"] = json!("unchanged");
+                self.refine.report["reason"] =
+                    json!("No verified improvement. The parent is still available.");
+                false
+            }
+            Ok(Some(id)) => {
                 self.refine.report["status"] = json!("ready");
                 self.refine.report["preview_id"] = json!(id);
                 true

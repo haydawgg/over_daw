@@ -469,13 +469,25 @@ impl DawApp {
             let _ = env.reply_tx.send(Some(response));
         } else if matches!(
             tool,
-            Some("audition_preview" | "combine_directions" | "compare_reference")
+            Some(
+                "audition_preview"
+                    | "combine_directions"
+                    | "compare_reference"
+                    | "critique_performance"
+                    | "compare_alternatives"
+                    | "refine_performance"
+            )
         ) {
             let args = &env.request.params["arguments"];
             let result = if tool == Some("compare_reference") {
                 self.compare_reference(ctx, args)
             } else if tool == Some("combine_directions") {
                 self.combine_directions(ctx, args)
+            } else if matches!(
+                tool,
+                Some("critique_performance" | "compare_alternatives" | "refine_performance")
+            ) {
+                self.performance_review(ctx, tool.unwrap(), args, audition::offline)
             } else {
                 self.audition(ctx, args)
             };
@@ -496,7 +508,8 @@ impl DawApp {
         let reviewing = matches!(
             env.request.params["name"].as_str(),
             Some(
-                "stage_performance"
+                "develop_motif"
+                    | "stage_performance"
                     | "stage_ensemble"
                     | "stage_mix"
                     | "import_midi_clip"

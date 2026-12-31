@@ -4,6 +4,7 @@ use super::*;
 use daw_mcp::tools::{MusicalGoal, MusicalIntent, PhraseNote as Hit, phrase_feedback};
 use std::collections::{BTreeMap, BTreeSet};
 
+#[derive(Clone)]
 pub(super) struct Brief {
     pub combination: bool,
     pub focus: Option<Value>,

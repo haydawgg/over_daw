@@ -13,7 +13,13 @@ pub(super) fn request_label(req: &JsonRpcRequest) -> Option<&'static str> {
         "resources/read" => Some("Read project resource"),
         "tools/call" => Some(match req.params.get("name")?.as_str()? {
             "get_session_overview" | "get_overdaw_context" => "Read project overview",
-            "get_musical_context" | "list_sections" => "Inspect arrangement",
+            "get_musical_context"
+            | "list_sections"
+            | "analyze_motifs"
+            | "get_musical_memory"
+            | "analyze_song_structure"
+            | "analyze_energy_curve"
+            | "plan_arrangement" => "Inspect arrangement",
             "get_clip_detail"
             | "get_audio_clip_detail"
             | "get_clip_edit_scope"
@@ -26,8 +32,12 @@ pub(super) fn request_label(req: &JsonRpcRequest) -> Option<&'static str> {
             "export_midi_clip" => "Request MIDI export",
             "analyze_harmony" | "beat_report" => "Analyze music",
             "analysis_job" => "Review production and track coverage",
-            "stage_performance" | "stage_ensemble" => "Propose a performance",
-            "analyze_performance" => "Measure performance",
+            "stage_performance" | "stage_ensemble" | "develop_motif" | "refine_performance" => {
+                "Propose a performance"
+            }
+            "analyze_performance" | "critique_performance" | "compare_alternatives" => {
+                "Measure performance"
+            }
             "listen_to_preview" | "listen_to_project" | "listen_to_track" => {
                 "Request audio excerpt"
             }

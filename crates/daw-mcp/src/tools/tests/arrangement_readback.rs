@@ -598,3 +598,138 @@ fn straight_sketches_start_every_note_on_a_sixteenth() {
         }
     }
 }
+
+#[test]
+fn musical_memory_and_development_follow_real_returns_and_keep_backing() {
+    let (mut h, t, _, b) = setup();
+    let c = h.project.add_clip(t, "Hook", 0, 11520).unwrap();
+    for (at, shift, scale) in [(0, 0, 1), (3840, 5, 2)] {
+        for (tick, pitch) in [(0, 60), (240, 65), (720, 64), (960, 62)] {
+            h.project
+                .add_note(t, c, pitch + shift, 92, at + tick * scale, 120)
+                .unwrap();
+        }
+    }
+    let before = h.project.clone();
+    let memory = call_tool(&mut h, "get_musical_memory", &json!({})).unwrap();
+    assert_eq!(memory["journal"]["available"], false);
+    let hook = &memory["motifs"][0];
+    assert_eq!(hook["kind"], "melody");
+    assert_eq!(hook["occurrences"], 2);
+    assert_eq!(hook["variations"], 1);
+    assert_eq!(hook["examples"][1]["marker_id"], b);
+    assert_eq!(hook["examples"][1]["transpose"], 5);
+    assert_eq!(hook["examples"][1]["gaps_ticks"], json!([480, 960, 480]));
+    let args = json!({"track":t,"target_clip_id":c,"source_tick":hook["source_tick"],"target_tick":7680,
+        "transpose":-2,"final_pitch":60,"double_time_span":true});
+    let first = call_tool(&mut h, "develop_motif", &args).unwrap();
+    assert_eq!(first["answer_range"], json!([7680, 9840]));
+    let p = h.preview.as_ref().unwrap();
+    let proposed = &p.projects().1.clip(t, c).unwrap().notes;
+    assert_eq!(proposed.len(), 12);
+    assert_eq!((proposed[8].pitch, proposed[11].pitch), (58, 60));
+    assert_eq!(proposed[10].start_tick, 9120);
+    assert!(
+        p.performance_trials(t, c, [7680, 11520], "space", 4)
+            .is_err()
+    );
+    let trials = p
+        .performance_trials(t, c, [7680, 11520], "space", 3)
+        .unwrap();
+    assert_eq!(trials.len(), 3);
+    for trial in trials {
+        let edited = &trial.project().clip(t, c).unwrap().notes;
+        assert_eq!(edited[..8], proposed[..8]);
+        for (x, y) in edited[8..].iter().zip(&proposed[8..]) {
+            assert_eq!((x.pitch, x.id, x.start_tick), (y.pitch, y.id, y.start_tick));
+            assert!(x.duration_ticks < y.duration_ticks);
+        }
+    }
+    for at in [0, 3840, 11000, u64::MAX] {
+        let mut bad = args.clone();
+        bad["target_tick"] = json!(at);
+        assert!(call_tool(&mut h, "develop_motif", &bad).is_err());
+    }
+    assert_eq!(h.preview.as_ref().unwrap().id(), first["preview_id"]);
+    assert_eq!(before, h.project);
+}
+
+#[test]
+fn activity_tracks_holds_and_drums_and_plans_a_two_beat_break() {
+    let (mut h, t, _, b) = setup();
+    let clip = h.project.add_clip(t, "Kit", 0, 7680).unwrap();
+    h.project.track_mut(t).unwrap().midi_output_channel = 9;
+    for at in (0..7680).step_by(480) {
+        h.project.add_note(t, clip, 36, 90, at, 120).unwrap();
+    }
+    let lead = h.project.add_track("Pickup").unwrap();
+    let c = h.project.add_clip(lead, "Across", 0, 7680).unwrap();
+    h.project.add_note(lead, c, 56, 60, 3500, 500).unwrap();
+    let muted = h.project.add_track("Muted").unwrap();
+    let m = h.project.add_clip(muted, "Hidden", 0, 7680).unwrap();
+    h.project.add_note(muted, m, 80, 88, 3800, 800).unwrap();
+    h.project.track_mut(muted).unwrap().muted = true;
+    let before = h.project.clone();
+    let read = |h: &mut TestHost, name| call_tool(h, name, &json!({})).unwrap();
+    let motifs = read(&mut h, "analyze_motifs");
+    assert_eq!(motifs["motifs"][0]["kind"], "rhythm");
+    assert_eq!(motifs["motifs"][0]["occurrences"], 4);
+    assert_eq!(motifs["motifs"][0]["listen_for_repetition"], true);
+    let energy = read(&mut h, "analyze_energy_curve");
+    assert_eq!(energy["curve"][1]["layers"], 2);
+    assert_eq!(energy["curve"][1]["attacks"], 8);
+    let structure = read(&mut h, "analyze_song_structure");
+    assert_eq!(structure["sections"][1]["marker_id"], b);
+    assert_eq!(structure["sections"][1]["enter"], json!([]));
+    let plan = call_tool(
+        &mut h,
+        "plan_arrangement",
+        &json!({"goal":"LIFT","marker_id":b}),
+    )
+    .unwrap();
+    assert_eq!(plan["plan"]["candidate_tracks"], json!([t]));
+    assert_eq!(plan["plan"]["lead_in"], json!([1920, 3840]));
+    assert!(call_tool(&mut h, "analyze_energy_curve", &json!({"bars":257})).is_err());
+    assert!(
+        call_tool(
+            &mut h,
+            "plan_arrangement",
+            &json!({"marker_id":b,"goal":"callback","bars":1})
+        )
+        .is_err()
+    );
+    assert_eq!(before, h.project);
+    assert!(h.preview.is_none());
+}
+
+#[test]
+fn memory_excludes_unapproved_and_foreign_journal_text() {
+    use crate::journal::{Change, read, update};
+    let (mut h, _, _, _) = setup();
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("memory.overdaw.json");
+    let id = "1".repeat(32);
+    h.project.journal_id = Some(id.clone());
+    h.project.save_to_file(&path).unwrap();
+    h.project_path = Some(path.clone());
+    let empty = read(&path, &id).unwrap();
+    let j = update(
+        &path,
+        &empty,
+        Change::Add("locked_part", "Keep the entrance"),
+        false,
+    )
+    .unwrap();
+    let j = update(&path, &j, Change::Approve(1), true).unwrap();
+    update(&path, &j, Change::Add("style", "Try swing"), false).unwrap();
+    let memory = call_tool(&mut h, "get_musical_memory", &json!({})).unwrap();
+    assert_eq!(memory["journal"]["approved"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        memory["journal"]["approved"][0]["text"],
+        "Keep the entrance"
+    );
+    h.project.journal_id = Some("2".repeat(32));
+    let other = call_tool(&mut h, "get_musical_memory", &json!({})).unwrap();
+    assert_eq!(other["journal"]["available"], false);
+    assert!(!other.to_string().contains("Keep the entrance"));
+}
