@@ -152,6 +152,45 @@ impl Smoothed {
     }
 }
 
+/// Time constant of the fade that rounds off a cut (see [`Declick`]).
+const DECLICK_SECS: f32 = 0.001;
+/// By now a rounded-off cut has faded below -100 dB and is dropped.
+pub(crate) const DECLICK_TAIL_SECS: f32 = 0.012;
+
+/// Rounds off cuts. Where a voice stops dead (the sample ends, or another
+/// note takes the voice) its last level fades out instead of dropping to
+/// zero in one frame. The samples themselves play unchanged.
+#[derive(Default)]
+pub(crate) struct Declick {
+    level: [f32; 2],
+    frames_left: u32,
+}
+
+impl Declick {
+    pub(crate) fn cut(&mut self, from: [f32; 2], sample_rate: f32) {
+        self.level[0] += from[0];
+        self.level[1] += from[1];
+        self.frames_left = (DECLICK_TAIL_SECS * sample_rate) as u32;
+    }
+
+    /// The per-frame `decay` for [`Self::next`] at this sample rate.
+    pub(crate) fn decay(sample_rate: f32) -> f32 {
+        (-1.0 / (sample_rate.max(1.0) * DECLICK_SECS)).exp()
+    }
+
+    pub(crate) fn next(&mut self, decay: f32) -> [f32; 2] {
+        if self.frames_left == 0 {
+            return [0.0; 2];
+        }
+        self.frames_left -= 1;
+        if self.frames_left == 0 {
+            self.level = [0.0; 2];
+        }
+        self.level = self.level.map(|level| level * decay);
+        self.level
+    }
+}
+
 /// Stereo Direct-Form-II-transposed biquad with f64 state (low-frequency
 /// numerical precision, no limit-cycle noise). One coefficient set serves
 /// both channels; each channel keeps its own delay state.

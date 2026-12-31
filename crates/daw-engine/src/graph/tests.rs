@@ -2130,6 +2130,87 @@ fn sequence_edit_releases_only_removed_hardware_notes_without_allocating() {
 }
 
 #[test]
+fn sequence_edit_keeps_a_hardware_note_another_source_still_holds() {
+    let mut buffer = [0.0_f32; 512 * 2];
+    let off = (3, [0x82, 48, 0], 3);
+    // The other owner is a second track's note, or a key held on either track.
+    for (live_on, together) in [
+        (None, false),
+        (None, true),
+        (Some(0), false),
+        (Some(1), false),
+    ] {
+        let mut project = Project::demo_4bar();
+        project.tracks[0].clips.clear();
+        let tracks = [project.tracks[0].id, project.add_track("Second").unwrap()];
+        let mut notes = Vec::new();
+        for (index, &track) in tracks.iter().enumerate() {
+            let clip = project.add_clip(track, "Drone", 0, 15_360).unwrap();
+            if index == 0 || live_on.is_none() {
+                let note = project.add_note(track, clip, 48, 110, 0, 15_360).unwrap();
+                notes.push((track, clip, note));
+            }
+        }
+        let (mut engine, mut channels) = AudioEngine::from_project_live(48_000, &project);
+        for track_id in tracks {
+            channels
+                .cmd_tx
+                .push(Command::SetTrackMidiOutput {
+                    track_id,
+                    port_index: Some(3),
+                    channel: 2,
+                })
+                .unwrap();
+        }
+        channels.cmd_tx.push(Command::SetPlaying(true)).unwrap();
+        if let Some(index) = live_on {
+            channels
+                .cmd_tx
+                .push(Command::NoteOn {
+                    track_id: tracks[index],
+                    pitch: 48,
+                    velocity: 100,
+                })
+                .unwrap();
+        }
+        engine.render_interleaved_f32(&mut buffer, 2);
+        let started = drain_midi_out_packets(&mut channels);
+        assert_eq!(started.iter().filter(|p| p.1[0] == 0x92).count(), 2);
+
+        let mut remove = |notes: &[(u64, u64, u64)]| {
+            for &(track, clip, note) in notes {
+                assert_eq!(project.delete_notes(track, clip, &[note]), 1);
+            }
+            let sequence = daw_core::PreparedSequence::new(project.compile_sequence());
+            channels
+                .cmd_tx
+                .push(Command::SwapPreparedSequence(Box::new(sequence)))
+                .unwrap();
+            assert_no_alloc(|| engine.render_interleaved_f32(&mut buffer, 2));
+            drain_midi_out_packets(&mut channels)
+        };
+        if together {
+            assert_eq!(remove(&notes), [off], "released once, by the last owner");
+            continue;
+        }
+        assert_eq!(remove(&notes[..1]), [], "live key on {live_on:?}");
+        if let Some(index) = live_on {
+            channels
+                .cmd_tx
+                .push(Command::NoteOff {
+                    track_id: tracks[index],
+                    pitch: 48,
+                })
+                .unwrap();
+            engine.render_interleaved_f32(&mut buffer, 2);
+            assert_eq!(drain_midi_out_packets(&mut channels), [off]);
+        } else {
+            assert_eq!(remove(&notes[1..]), [off]);
+        }
+    }
+}
+
+#[test]
 fn seeking_releases_sequenced_hardware_notes_but_not_held_live_keys() {
     let mut project = Project::demo_4bar();
     let track = project.tracks[0].id;

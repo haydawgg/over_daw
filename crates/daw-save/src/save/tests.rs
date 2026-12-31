@@ -143,6 +143,18 @@ fn a_new_file_time_alone_is_not_a_change() {
 }
 
 #[test]
+fn a_file_that_cannot_be_checked_is_not_taken_for_a_deleted_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Song.json");
+    std::fs::write(&path, b"same").unwrap();
+    let stamp = FileStamp::read(&path).unwrap();
+    // No system can look this name up, so nothing is known about the file.
+    let unreadable = dir.path().join("Song\0.json");
+    assert!(std::fs::metadata(&unreadable).is_err());
+    assert!(!stamp.still_matches(&unreadable));
+}
+
+#[test]
 fn known_save_rechecks_contents_when_size_and_timestamp_match() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("Song.overdaw.json");
