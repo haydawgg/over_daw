@@ -143,6 +143,11 @@ impl Smoothed {
         self.value.max(target)
     }
 
+    /// Both endpoints of a monotonic transition (a reset starts at the target).
+    pub(crate) fn bounds(&self, target: f32) -> (f32, f32) {
+        (self.value.min(target), self.value.max(target))
+    }
+
     /// Whether [`Self::next`] with `target` would return the current value
     /// unchanged (the smoother sits at its fixed point), so a whole block
     /// can use that value without stepping per sample.

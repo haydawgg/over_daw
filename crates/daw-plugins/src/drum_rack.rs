@@ -745,7 +745,7 @@ fn hermite(pcm: &[f32], frame: f64, channel: usize, start: usize, end: usize) ->
 }
 
 /// Shared selection for playback and the score's Drum Rack analysis.
-/// The caller checks the trigger's mute/solo state before selecting.
+/// Select by loaded content first; the caller then gates the selected pad by its mute/solo state.
 #[derive(Clone, Copy)]
 pub struct RackVariations {
     base: usize,
@@ -976,17 +976,16 @@ impl Kernel for DrumRack {
         if pad_index >= PAD_COUNT {
             return;
         }
-        let any_solo = self.any_solo();
-        if !self.pad_audible(&self.pads[pad_index], any_solo) {
-            return;
-        }
+        // A muted or un-soloed loaded variation is a rest, not a missing pad.
+        // Advance the round-robin for every trigger, including silent ones.
         let chosen = self
             .variations
-            .select(pad_index, velocity, &mut self.cycle, |candidate| {
-                let pad = &self.pads[candidate];
-                pad.frames() > 0 && !pad.muted && (!any_solo || pad.solo)
+            .select(pad_index, velocity, &mut self.cycle, |i| {
+                self.pads[i].frames() > 0
             });
-        self.start_voice(pad_index, chosen, velocity, note_id);
+        if self.pad_audible(&self.pads[chosen], self.any_solo()) {
+            self.start_voice(pad_index, chosen, velocity, note_id);
+        }
     }
 
     fn note_off(&mut self, key: u8) {
@@ -1342,6 +1341,61 @@ mod tests {
             assert_eq!([rack.voices[0].pad, rack.voices[1].pad], [1, 0]);
         });
     }
+    #[test]
+    fn variation_mute_and_solo_follow_the_sounding_pad_and_preserve_cycle_position() {
+        // Low key drives both a soft and a hard take; key + 1 plays the hard take directly.
+        let state = update_pad_in_state(
+            &state_with_pad(100),
+            1,
+            &pad_meta(100, 48000),
+            Some((48000, &[0.1; 100], &[0.1; 100])),
+        );
+        let mut rack = DrumRack::new(48_000., 128);
+        rack.load_extra(&state);
+        let mut p = [0.; 24];
+        p[20] = 1.;
+        p[21] = 2.;
+        rack.before_attack(&p);
+        rack.pads[1].solo = true;
+        assert_no_alloc(|| {
+            for _ in 0..4 {
+                rack.note_on(RACK_BASE_KEY, 0.75);
+            }
+        });
+        let mut voices = rack.voices.iter().filter(|voice| voice.active);
+        assert_eq!(voices.next().map(|v| v.pad), Some(1));
+        assert_eq!(voices.next().map(|v| v.pad), Some(1));
+        assert!(voices.next().is_none());
+        rack.pads[1].solo = false;
+        rack.pads[1].muted = true;
+        rack.reset();
+        for _ in 0..3 {
+            rack.note_on(RACK_BASE_KEY, 0.75);
+        }
+        assert_eq!(rack.voices.iter().filter(|voice| voice.active).count(), 2);
+        assert!(rack.voices.iter().filter(|v| v.active).all(|v| v.pad == 0));
+        // An unmute on the fourth hit must play the second take, not restart the cycle.
+        rack.pads[1].muted = false;
+        rack.note_on(RACK_BASE_KEY, 0.75);
+        assert_eq!(rack.voices[2].pad, 1);
+        // Velocity selection and direct pad triggers obey the same pad mixer.
+        rack.reset();
+        p[22] = 1.;
+        rack.before_attack(&p);
+        rack.pads[1].solo = true;
+        rack.note_on(RACK_BASE_KEY, 0.25);
+        rack.note_on(RACK_BASE_KEY, 0.9);
+        rack.note_on(RACK_BASE_KEY + 1, 0.25);
+        assert_eq!(
+            rack.voices
+                .iter()
+                .filter(|v| v.active && v.pad == 1)
+                .count(),
+            2
+        );
+        assert_eq!(rack.voices.iter().filter(|v| v.active).count(), 2);
+    }
+
     #[test]
     fn drum_rack_render_is_allocation_free_and_audible() {
         let state = state_with_pad(4_800);

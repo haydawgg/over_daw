@@ -527,6 +527,31 @@ fn rack_reports_follow_velocity_and_round_robin_across_the_review_boundary() {
         );
         assert_eq!(details["groove"]["instruments"][0]["instrument"], "snare");
         assert_eq!(details["groove"]["instruments"][0]["attacks"], 1);
+
+        // A soloed variation is audible even when its trigger pad is not.
+        let cfg = h
+            .project
+            .track_mut(t)
+            .unwrap()
+            .clap_instrument
+            .as_mut()
+            .unwrap();
+        let mut snare = daw_plugins::parse_pad_metas(&cfg.state_blob)[1].clone();
+        snare.solo = true;
+        cfg.state_blob = daw_plugins::update_pad_in_state(&cfg.state_blob, 1, &snare, None).into();
+        let mut solo = Value::Null;
+        crate::tools::beat_report::review::review_events(
+            &h.project,
+            960,
+            1920,
+            &Value::Null,
+            None,
+            &mut solo,
+        );
+        assert_eq!(
+            solo["groove"]["instruments"],
+            details["groove"]["instruments"]
+        );
     }
 }
 
