@@ -307,8 +307,8 @@ the comparison even if a previous render finishes later.
 
 `stem_coverage` counts eligible source tracks, measured tracks, failed attempts
 and skipped tracks. Each synchronous page measures at most 16 selected
-taps until its budget expires. Auto scope can choose top-level buses in large
-grouped sessions. Use `stem_scope:"tracks"` for sources or `"buses"` for
+taps until its budget expires. Auto scope chooses top-level buses in large
+sessions where every unmuted track plays through a group. Use `stem_scope:"tracks"` for sources or `"buses"` for
 groups and returns. VCA faders have no audio tap. With `analyze_tracks` disabled,
 all eligible tracks count as skipped. Only measured stems appear in `tracks`.
 Check `stem_failures` for render or decode errors. A track silence warning

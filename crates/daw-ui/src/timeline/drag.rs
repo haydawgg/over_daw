@@ -51,7 +51,7 @@ pub(super) enum TimelineDrag {
 
 /// One clip a slip drag moves, as it was when the drag started.
 #[derive(Clone, Debug)]
-pub(super) struct SlipMember {
+pub(crate) struct SlipMember {
     pub(super) track_id: u64,
     pub(super) clip_id: u64,
     pub(super) start_offset_secs: f64,
@@ -484,37 +484,8 @@ impl TimelineView {
                     } else {
                         tick.saturating_sub(begin)
                     };
-                    let amount = ids
-                        .iter()
-                        .filter_map(|&(t, id)| project.audio_clip(t, id))
-                        .fold(requested, |n, c| {
-                            let opposite = if fade_out {
-                                c.fade_in_ticks.saturating_sub(c.fade_in_offset_ticks)
-                            } else {
-                                c.fade_out_ticks.saturating_sub(c.fade_out_offset_ticks)
-                            };
-                            n.min(c.length_ticks.saturating_sub(opposite))
-                        });
-                    for (t, id) in ids {
-                        let c = project.audio_clip_mut(t, id).unwrap();
-                        let (value, off, sliced) = if fade_out {
-                            (
-                                &mut c.fade_out_ticks,
-                                &mut c.fade_out_offset_ticks,
-                                &mut c.fade_out_sliced,
-                            )
-                        } else {
-                            (
-                                &mut c.fade_in_ticks,
-                                &mut c.fade_in_offset_ticks,
-                                &mut c.fade_in_sliced,
-                            )
-                        };
-                        out.audio_clips_dirty |= *value != amount || *off != 0 || *sliced;
-                        *value = amount;
-                        *off = 0;
-                        *sliced = false;
-                    }
+                    let (amount, changed) = fade_linked(project, &ids, fade_out, requested);
+                    out.audio_clips_dirty |= changed;
                     let (from, to) = if fade_out {
                         (end.saturating_sub(amount), end)
                     } else {

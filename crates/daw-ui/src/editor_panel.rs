@@ -836,6 +836,9 @@ impl DawApp {
                                 self.transport
                                     .issue_seek_tick(tick, &mut self.project.transport, cmd_tx);
                             }
+                            if let Some(status) = editor_out.status {
+                                self.set_status(status, true, ui_time);
+                            }
                             edits.gesture |= editor_out.gesture_active;
                             edits.discrete |= editor_out.discrete_edited;
                             audio_clips_dirty |= editor_out.audio_clips_dirty;

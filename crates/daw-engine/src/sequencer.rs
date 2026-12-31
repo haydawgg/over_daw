@@ -404,6 +404,20 @@ impl Sequencer {
                 })
         });
 
+        // Playback goes on without a chase, so a pedal, wheel or bend that was
+        // edited before the playhead has to be put right here. Deleting a held
+        // pedal would otherwise leave its notes ringing.
+        if self.playing && !self.chase_pending && self.notes_indexed {
+            new_sequence.controls.visit_changes(
+                (&new_sequence.sequence.control_events, next_control_idx),
+                &mut self.controls,
+                (&self.sequence.control_events, self.next_control_idx),
+                sink,
+                |sink, track_id| sink.default_midi_channel(track_id),
+                |sink, event| fire_control_event(event, sink),
+            );
+        }
+
         self.next_event_idx = next_idx;
         self.next_control_idx = next_control_idx;
         self.notes_indexed = true;
@@ -2124,6 +2138,98 @@ mod tests {
                 .any(|(_, kind, value)| *kind == MidiControlKind::ControlChange(1) && *value == 77),
             "track 25 latest CC1 must chase: {:?}",
             sink.controls
+        );
+    }
+
+    /// One held note over `controls`, all on track 1 without a channel.
+    fn note_with(controls: &[(u64, MidiControlKind, i16)]) -> PreparedSequence {
+        let mut sequence = single_note(0, 9_600);
+        sequence.control_events = controls
+            .iter()
+            .map(|&(tick, kind, value)| ControlEvent {
+                channel: None,
+                tick,
+                track_id: 1,
+                kind,
+                value,
+            })
+            .collect();
+        PreparedSequence::new(sequence)
+    }
+
+    /// Plays past tick 960 with `before`, swaps in `after` and returns what
+    /// the instrument is sent by the swap and the next block.
+    fn sent_by_edit(
+        before: &[(u64, MidiControlKind, i16)],
+        after: &[(u64, MidiControlKind, i16)],
+    ) -> Vec<(MidiControlKind, i16)> {
+        let region = LoopRegion {
+            enabled: false,
+            start_tick: 0,
+            end_tick: 100_000,
+        };
+        let mut sequencer = Sequencer::new(9_600, SequenceData::default(), region);
+        let mut sink = RecordingSink::default();
+        sequencer.swap_prepared_sequence(&mut note_with(before), &mut sink);
+        sequencer.set_playing(true, &mut sink);
+        let (mut left, mut right) = (vec![0.0_f32; 6_000], vec![0.0_f32; 6_000]);
+        sequencer.process_block(&mut sink, &mut left, &mut right, 6_000);
+        sink.controls.clear();
+        // The sink's own lists must not count as allocations of the swap.
+        sink.controls.reserve(16);
+        sink.control_channels.reserve(16);
+        sink.order.reserve(16);
+        let mut edited = note_with(after);
+        assert_no_alloc::assert_no_alloc(|| {
+            sequencer.swap_prepared_sequence(&mut edited, &mut sink);
+        });
+        sequencer.process_block(&mut sink, &mut left, &mut right, 64);
+        sink.controls.iter().map(|c| (c.1, c.2)).collect()
+    }
+
+    #[test]
+    fn deleting_a_held_controller_while_playing_releases_it() {
+        const PEDAL: MidiControlKind = MidiControlKind::ControlChange(64);
+        const WHEEL: MidiControlKind = MidiControlKind::ControlChange(1);
+        const BEND: MidiControlKind = MidiControlKind::PitchBend;
+        let release = 5_000;
+        assert_eq!(
+            sent_by_edit(&[(0, PEDAL, 127), (release, PEDAL, 0)], &[]),
+            [(PEDAL, 0)]
+        );
+        assert_eq!(
+            sent_by_edit(&[(0, WHEEL, 90), (0, BEND, 4_096)], &[]),
+            [(WHEEL, 0), (BEND, 0)]
+        );
+        assert_eq!(
+            sent_by_edit(&[(0, BEND, 4_096)], &[(0, BEND, -2_048)]),
+            [(BEND, -2_048)],
+            "a changed value is heard at once"
+        );
+        assert_eq!(
+            sent_by_edit(&[], &[(480, PEDAL, 127)]),
+            [(PEDAL, 127)],
+            "a pedal drawn before the playhead holds from now on"
+        );
+    }
+
+    #[test]
+    fn edits_that_leave_the_heard_controllers_alone_send_nothing() {
+        const PEDAL: MidiControlKind = MidiControlKind::ControlChange(64);
+        const VOLUME: MidiControlKind = MidiControlKind::ControlChange(7);
+        let held = [(0, PEDAL, 127), (5_000, PEDAL, 0)];
+        assert!(sent_by_edit(&held, &held).is_empty());
+        assert!(
+            sent_by_edit(&held, &[(240, PEDAL, 127), (6_000, PEDAL, 0)]).is_empty(),
+            "the pedal is still down"
+        );
+        assert!(
+            sent_by_edit(&[(0, PEDAL, 127), (480, PEDAL, 0)], &[]).is_empty(),
+            "it was already up"
+        );
+        assert!(
+            sent_by_edit(&[(0, VOLUME, 80)], &[]).is_empty(),
+            "a deleted volume has no neutral value to return to"
         );
     }
 }

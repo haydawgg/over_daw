@@ -4905,3 +4905,74 @@ fn midi_recorded_from_before_the_loop_makes_a_pickup_and_takes() {
     app.perform_undo(2.0);
     assert!(app.project.track(id).unwrap().clips.is_empty());
 }
+
+/// A MIDI take in progress on a saved song, with one finished and one held note.
+fn midi_take_with_recovery(dir: &std::path::Path) -> (DawApp, u64, PathBuf) {
+    let snapshot = dir.join("session.json");
+    let (mut app, track) = midi_test_app();
+    app.files.recovery = Some(daw_save::RecoveryStore::unlocked(snapshot.clone(), None));
+    app.edits.mark_saved(app.project.clone(), &app.project);
+    app.update_dirty_state();
+    for (event, tick) in [
+        (
+            LiveMidiEvent::NoteOn {
+                pitch: 60,
+                velocity: 90,
+            },
+            0,
+        ),
+        (LiveMidiEvent::NoteOff { pitch: 60 }, 480),
+        (
+            LiveMidiEvent::NoteOn {
+                pitch: 64,
+                velocity: 90,
+            },
+            960,
+        ),
+    ] {
+        app.record_midi_event(MidiSource::Local, event, tick);
+    }
+    app.transport.playhead_tick = 1_440;
+    (app, track, snapshot)
+}
+
+#[test]
+fn a_crash_during_a_midi_take_leaves_the_notes_in_the_recovery_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, track, snapshot) = midi_take_with_recovery(dir.path());
+    let before = app.project.clone();
+    let selected = (app.selected_track_id, app.selected_clip);
+    app.poll_recovery(100.);
+    app.reap_recovery_writer(true, 100.);
+    // The song on screen is untouched, and the take goes on.
+    assert!(app.recording.session.is_some());
+    assert!(!daw_core::unsaved_change(&before, &app.project));
+    assert_eq!(selected, (app.selected_track_id, app.selected_clip));
+
+    let saved = daw_save::read_snapshot(&snapshot).expect("a snapshot of the take");
+    let clips = |p: &Project| p.track(track).unwrap().clips.clone();
+    let recovered = clips(&saved.project)
+        .into_iter()
+        .find(|c| clips(&before).iter().all(|b| b.id != c.id))
+        .expect("the take is a clip in the recovered song");
+    let mut pitches: Vec<u8> = recovered.notes.iter().map(|n| n.pitch).collect();
+    pitches.sort_unstable();
+    assert_eq!(pitches, [60, 64], "the held note is kept too");
+
+    // Stopping lands the same take for real.
+    assert!(app.finish_recording(101., true));
+    assert_eq!(clips(&app.project).len(), clips(&before).len() + 1);
+}
+
+#[test]
+fn a_cancelled_midi_take_is_not_offered_for_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut app, _, snapshot) = midi_take_with_recovery(dir.path());
+    app.poll_recovery(100.);
+    app.reap_recovery_writer(true, 100.);
+    assert!(snapshot.is_file());
+    app.finish_recording(101., false);
+    app.poll_recovery(102.);
+    app.reap_recovery_writer(true, 102.);
+    assert!(!snapshot.exists(), "the song has nothing unsaved");
+}

@@ -32,6 +32,8 @@ pub struct AudioClipEditorOutput {
     /// "Slice to New Sampler Track" was clicked.
     pub slice_to_sampler: bool,
     pub transcribe: Option<crate::CommandId>,
+    /// Why an edit did not apply, for the status line.
+    pub status: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -43,7 +45,6 @@ enum AudioEditorDrag {
     FadeOut,
     Slip {
         start_x: f32,
-        start_offset: f64,
     },
     /// Dragging warp marker by index into `clip.warp_markers`.
     Warp(usize),
@@ -59,10 +60,9 @@ pub struct AudioClipEditor {
     /// Draw the real level instead of a quiet take made tall enough to read.
     true_height: bool,
     drag: AudioEditorDrag,
-    /// Warp markers snapshot at slip-drag start; each frame's markers are
-    /// recomputed from it (see `daw_core::shifted_warp_markers`), so drag
-    /// reversals stay lossless.
-    slip_start_warp_markers: Vec<daw_core::WarpMarker>,
+    /// The clips a slip drag moves, as they were when it started: each frame
+    /// is worked out from them, so drag reversals stay lossless.
+    slip_members: Vec<crate::timeline::SlipMember>,
     active_clip: Option<(u64, u64)>,
     /// Show detected transient markers on the waveform (UX 3.1).
     show_transients: bool,
@@ -1140,17 +1140,20 @@ impl AudioClipEditor {
             } else if let Some(fade) = grip_at(origin) {
                 fade
             } else if alt && origin.y >= wave_rect.top() + 16.0 {
-                AudioEditorDrag::Slip {
-                    start_x: origin.x,
-                    start_offset: clip.offset_secs,
-                }
+                AudioEditorDrag::Slip { start_x: origin.x }
             } else if origin.y < wave_rect.top() + 16.0 {
                 AudioEditorDrag::Seek
             } else {
                 AudioEditorDrag::None
             };
             if let AudioEditorDrag::Slip { .. } = self.drag {
-                self.slip_start_warp_markers = clip.warp_markers.clone();
+                // As in the arrangement: linked takes slip together, and a
+                // group that no longer lines up slips only this clip.
+                let (members, aligned) = crate::timeline::slip_members(project, track_id, clip_id);
+                if !aligned {
+                    out.status = Some(crate::timeline::LINK_WARNING.into());
+                }
+                self.slip_members = members;
             }
             if self.drag == AudioEditorDrag::Seek {
                 out.seek_tick = Some(tick_at_x(pos.x));
@@ -1173,38 +1176,21 @@ impl AudioClipEditor {
                     // Fade lengths are timeline ticks; read the pointer
                     // on the tick axis directly.
                     let at_tick = tick_at_x(pos.x).saturating_sub(clip.start_tick).min(length);
-                    if let Some(ac) = project.audio_clip_mut(track_id, clip_id) {
-                        let before = (
-                            ac.fade_in_ticks,
-                            ac.fade_out_ticks,
-                            ac.fade_in_offset_ticks,
-                            ac.fade_out_offset_ticks,
-                        );
-                        if self.drag == AudioEditorDrag::FadeIn {
-                            ac.fade_in_ticks = at_tick;
-                            ac.fade_in_offset_ticks = 0;
-                            ac.fade_in_sliced = false;
-                        } else {
-                            ac.fade_out_ticks = length.saturating_sub(at_tick.min(length));
-                            ac.fade_out_offset_ticks = 0;
-                            ac.fade_out_sliced = false;
+                    let fade_out = self.drag == AudioEditorDrag::FadeOut;
+                    let wanted = if fade_out {
+                        length.saturating_sub(at_tick)
+                    } else {
+                        at_tick
+                    };
+                    match crate::timeline::linked_audio_members(project, track_id, clip_id) {
+                        Some(ids) => {
+                            out.audio_clips_dirty |=
+                                crate::timeline::fade_linked(project, &ids, fade_out, wanted).1;
                         }
-                        ac.clamp_fades();
-                        if (
-                            ac.fade_in_ticks,
-                            ac.fade_out_ticks,
-                            ac.fade_in_offset_ticks,
-                            ac.fade_out_offset_ticks,
-                        ) != before
-                        {
-                            out.audio_clips_dirty = true;
-                        }
+                        None => out.status = Some(crate::timeline::LINK_WARNING.into()),
                     }
                 }
-                AudioEditorDrag::Slip {
-                    start_x,
-                    start_offset,
-                } => {
+                AudioEditorDrag::Slip { start_x } => {
                     // Slip in source seconds, measured through the warp
                     // curve between the drag-start and current ticks.
                     // The tick delta is unclamped so dragging past the
@@ -1240,18 +1226,14 @@ impl AudioClipEditor {
                         source_at_window_tick(raw_target as u64)
                             - source_at_window_tick(start_tick_at)
                     };
-                    let max_offset = (full_secs - window_secs).max(0.0);
-                    let new_offset = (start_offset - dx_secs).clamp(0.0, max_offset);
-                    if let Some(ac) = project.audio_clip_mut(track_id, clip_id)
-                        && ac.offset_secs != new_offset
-                    {
-                        ac.offset_secs = new_offset;
-                        ac.warp_markers = daw_core::shifted_warp_markers(
-                            &self.slip_start_warp_markers,
-                            new_offset - start_offset,
-                        );
-                        out.audio_clips_dirty = true;
-                    }
+                    out.audio_clips_dirty |= crate::timeline::slip_linked(
+                        project,
+                        &self.slip_members,
+                        dx_secs,
+                        &tempo,
+                        audio_cache,
+                    )
+                    .unwrap_or(false);
                 }
                 AudioEditorDrag::Warp(idx) => {
                     let alt = ui.input(|i| i.modifiers.alt);
@@ -2351,5 +2333,138 @@ mod tests {
             assert!((450..=520).contains(&moved), "{fade_in}: {moved}");
             assert_eq!(still, 0);
         }
+    }
+
+    /// The harness clip linked to an aligned one on a second microphone.
+    fn linked_pair() -> (Harness, (u64, u64)) {
+        let mut harness = Harness::new();
+        for file in ["take.wav", "room.wav"] {
+            harness.cache.insert(
+                std::path::PathBuf::from(file),
+                std::sync::Arc::new(daw_core::DecodedAudio::from_channels(
+                    48_000,
+                    vec![0.0; 144_000],
+                    vec![0.0; 144_000],
+                    vec![(0.0, 0.5); 200],
+                )),
+            );
+        }
+        let clip = harness
+            .project
+            .audio_clip_mut(harness.track, harness.clip)
+            .unwrap();
+        clip.offset_secs = 1.0;
+        clip.source_window_secs = Some(1.0);
+        clip.fade_in_ticks = 0;
+        clip.fade_out_ticks = 0;
+        let (start, length) = (clip.start_tick, clip.length_ticks);
+        let room = harness.project.add_track("Room").unwrap();
+        let other = harness
+            .project
+            .add_audio_clip(room, "Room", "room.wav", start, length)
+            .unwrap();
+        let clip = harness.project.audio_clip_mut(room, other).unwrap();
+        clip.offset_secs = 1.25;
+        clip.source_window_secs = Some(1.0);
+        for track in [harness.track, room] {
+            harness.project.track_mut(track).unwrap().edit_group = 1;
+        }
+        (harness, (room, other))
+    }
+
+    fn drag(
+        harness: &mut Harness,
+        from: egui::Pos2,
+        to: egui::Pos2,
+        modifiers: egui::Modifiers,
+    ) -> AudioClipEditorOutput {
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers,
+        };
+        harness.frame(vec![
+            egui::Event::ModifiersChanged(modifiers),
+            egui::Event::PointerMoved(from),
+            button(from, true),
+        ]);
+        let held = harness.frame(vec![egui::Event::PointerMoved(from.lerp(to, 0.5))]);
+        harness.frame(vec![button(to, false)]);
+        held
+    }
+
+    #[test]
+    fn fades_and_slips_reach_every_linked_clip() {
+        let alt = egui::Modifiers {
+            alt: true,
+            ..Default::default()
+        };
+        let (mut harness, (room, other)) = linked_pair();
+        harness.frame(vec![]);
+        let canvas = harness.editor.canvas_rect.unwrap();
+        let clips = |h: &Harness| {
+            [(h.track, h.clip), (room, other)]
+                .map(|(t, c)| h.project.audio_clip(t, c).unwrap().clone())
+        };
+        for fade_in in [true, false] {
+            let x = if fade_in {
+                canvas.left()
+            } else {
+                canvas.right()
+            };
+            let from = fade_grip(canvas, x, fade_in).center();
+            let toward = if fade_in { 0.25 } else { -0.25 };
+            let to = from + egui::vec2(canvas.width() * toward, 0.);
+            drag(&mut harness, from, to, egui::Modifiers::NONE);
+            let fades = clips(&harness).map(|c| {
+                if fade_in {
+                    c.fade_in_ticks
+                } else {
+                    c.fade_out_ticks
+                }
+            });
+            assert!((450..=520).contains(&fades[0]), "{fades:?}");
+            assert_eq!(fades[0], fades[1], "fade in: {fade_in}");
+        }
+        let center = canvas.center();
+        let to = center + egui::vec2(canvas.width() * 0.4, 0.);
+        drag(&mut harness, center, to, alt);
+        let [near, far] = clips(&harness).map(|c| c.offset_secs);
+        assert!((near - 0.6).abs() < 0.002, "{near}");
+        assert!((far - 0.85).abs() < 0.002, "{far}");
+        // Both stop where the first of them runs out of audio.
+        drag(
+            &mut harness,
+            center - egui::vec2(canvas.width() * 0.4, 0.),
+            center + egui::vec2(canvas.width() * 0.5, 0.),
+            alt,
+        );
+        let [near, far] = clips(&harness).map(|c| c.offset_secs);
+        assert!(
+            near.abs() < 1e-6 && (far - 0.25).abs() < 1e-6,
+            "{near} {far}"
+        );
+    }
+
+    #[test]
+    fn a_link_that_no_longer_lines_up_warns_instead_of_fading_one_clip() {
+        let (mut harness, (room, other)) = linked_pair();
+        harness
+            .project
+            .audio_clip_mut(room, other)
+            .unwrap()
+            .start_tick += 480;
+        harness.frame(vec![]);
+        let canvas = harness.editor.canvas_rect.unwrap();
+        let from = fade_grip(canvas, canvas.left(), true).center();
+        let to = from + egui::vec2(canvas.width() * 0.25, 0.);
+        let held = drag(&mut harness, from, to, egui::Modifiers::NONE);
+        assert!(held.status.is_some());
+        let clip = harness
+            .project
+            .audio_clip(harness.track, harness.clip)
+            .unwrap();
+        assert_eq!(clip.fade_in_ticks, 0);
     }
 }
