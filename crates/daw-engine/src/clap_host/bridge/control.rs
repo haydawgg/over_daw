@@ -145,7 +145,7 @@ impl Control {
                 match chain.resync_realtime() {
                     // The node's delay compensation was fixed at load.
                     // A resync that moved the latency needs a reload.
-                    Ok(latency) => self.reload |= latency != self.latency,
+                    Ok(latency) => self.reload |= latency != self.endpoint_latency,
                     Err(_) => {
                         self.shared.failed.store(true, Ordering::Release);
                         return;

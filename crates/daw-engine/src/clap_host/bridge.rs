@@ -121,8 +121,9 @@ pub(super) struct Control {
     /// The helper reported a timing change (new latency, restart request)
     /// that only a reload applies: the node's delay compensation is fixed.
     reload: bool,
-    /// Latency the node was built with (plug-in plus realtime transport).
-    latency: u32,
+    /// Latency the realtime endpoint reported when it started: the plug-in's
+    /// plus the helper's quantum. The node adds a quantum of its own.
+    endpoint_latency: u32,
     /// Most recently reported native tail, in frames.
     tail: u32,
     last_poll: Instant,
@@ -259,16 +260,15 @@ pub(super) fn load(
         _ => CLAP_INFINITE_TAIL,
     };
     let mut latency = chain.latency();
+    let mut endpoint_latency = latency;
     let rt = if live_buffer.is_some() {
         let mut settings = ph::RealtimeConfig::new(block);
         if main == channels && side == 0 {
             settings.fallback = ph::Fallback::Dry;
         }
         let rt = chain.realtime_endpoint(&settings).map_err(load_error)?;
-        latency = chain
-            .start_realtime()
-            .map_err(load_error)?
-            .saturating_add(block as u32);
+        endpoint_latency = chain.start_realtime().map_err(load_error)?;
+        latency = endpoint_latency.saturating_add(block as u32);
         Some(rt)
     } else {
         None
@@ -322,7 +322,7 @@ pub(super) fn load(
         offline: live_buffer.is_none(),
         rescan: false,
         reload: false,
-        latency,
+        endpoint_latency,
         tail,
         last_poll: Instant::now(),
     };

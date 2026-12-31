@@ -434,6 +434,9 @@ impl Project {
     }
 
     /// Toggles pattern looping on an audio clip (see [`Self::set_clip_looped`]).
+    /// Turning it off leaves one pass at the speed it played: the source window
+    /// covers a single cycle, so a longer clip would stretch that cycle over
+    /// its whole length or play on into the rest of the file.
     pub fn set_audio_clip_looped(&mut self, track_id: u64, clip_id: u64, looped: bool) -> bool {
         let tempo = self.tempo_map();
         if self.track(track_id).is_some_and(|track| track.is_frozen()) {
@@ -445,25 +448,33 @@ impl Project {
         if clip.looped == looped {
             return false;
         }
-        let cap = if looped {
-            self.audio_loop_length_cap(track_id, clip_id, clip.loop_cycle_ticks())
-        } else {
-            0
-        };
+        if !looped {
+            let end = clip
+                .end_tick()
+                .min(clip.start_tick.saturating_add(clip.loop_cycle_ticks()));
+            let Some(pass) =
+                Self::audio_unlooped_slice(clip, clip.start_tick, end, &tempo, clip_id)
+            else {
+                return false;
+            };
+            let Some(clip) = self.audio_clip_mut(track_id, clip_id) else {
+                return false;
+            };
+            *clip = pass;
+            return true;
+        }
+        let cap = self.audio_loop_length_cap(track_id, clip_id, clip.loop_cycle_ticks());
         let Some(clip) = self.audio_clip_mut(track_id, clip_id) else {
             return false;
         };
-        if clip.looped == looped {
-            return false;
-        }
-        clip.looped = looped;
-        if looped && clip.loop_length_ticks.is_none() {
+        clip.looped = true;
+        if clip.loop_length_ticks.is_none() {
             clip.loop_length_ticks = Some(clip.length_ticks.max(1));
         }
-        if looped && clip.length_ticks > cap {
+        if clip.length_ticks > cap {
             clip.set_length_ticks(cap.max(1));
         }
-        if looped && clip.source_window_secs.is_none() {
+        if clip.source_window_secs.is_none() {
             // Canonical invariant: a looped clip's `duration_secs` is the
             // source window of one cycle (now the full length).
             clip.source_window_secs = Some(clip.source_duration_secs(&tempo));

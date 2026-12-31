@@ -332,3 +332,55 @@ fn mixer_loudness_slider_arrows_do_not_navigate_the_mixer() {
     w.step(key_stroke(Key::ArrowDown));
     assert_eq!(before, (w.app.selected_track_id, w.app.selected_clip));
 }
+
+/// A window with one audio clip, selected in the arrangement.
+fn window_with_audio_clip() -> (Window, u64, u64) {
+    let mut w = Window::new(1280., 800.);
+    w.app.project = crate::empty_project();
+    let track = w.app.project.add_track("Vocal").unwrap();
+    let clip = w
+        .app
+        .project
+        .add_audio_clip(track, "Take", "vocal.wav", 0, 3840)
+        .unwrap();
+    w.app.selected_track_id = Some(track);
+    w.app.selected_clip = Some(crate::SelectedClip::Audio(clip));
+    w.app.focus.editor = EditorFocus::Timeline;
+    w.view(false);
+    w.app.selected_clip = Some(crate::SelectedClip::Audio(clip));
+    w.settle();
+    (w, track, clip)
+}
+
+#[test]
+fn clip_shortcuts_keep_working_on_an_opened_audio_clip() {
+    let (mut w, track, clip) = window_with_audio_clip();
+    let clips = |w: &Window| w.app.project.track(track).unwrap().audio_clips.len();
+    w.step(key_stroke(Key::Enter));
+    w.settle();
+    assert_eq!(w.app.bottom_tab, BottomTab::PianoRoll);
+    assert_eq!(
+        w.app.selected_clip,
+        Some(crate::SelectedClip::Audio(clip)),
+        "the audio editor is open on the clip"
+    );
+    w.step(modified_key(Key::D, Modifiers::COMMAND));
+    w.settle();
+    assert_eq!(clips(&w), 2, "Duplicate");
+    w.step(key_stroke(Key::Delete));
+    w.settle();
+    assert_eq!(clips(&w), 1, "Delete");
+    assert!(w.app.project.audio_clip(track, clip).is_some());
+}
+
+#[test]
+fn a_song_that_opens_on_an_audio_clip_takes_clip_shortcuts_at_once() {
+    let (mut w, track, _) = window_with_audio_clip();
+    // What loading a project with a selected clip leaves behind.
+    w.app.focus.editor = EditorFocus::PianoRoll;
+    w.settle();
+    assert!(w.app.command_enabled(crate::CommandId::Delete, &w.ctx));
+    w.step(key_stroke(Key::Delete));
+    w.settle();
+    assert!(w.app.project.track(track).unwrap().audio_clips.is_empty());
+}

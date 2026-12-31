@@ -67,6 +67,18 @@ jobs:
         run: python3 scripts/show-mac-crashes.py
       - name: Check chase and routing time budgets serially
         run: cargo test --workspace -- chase_index_cost_is_bounded_by_one_checkpoint_span path_latency_computation_is_cheap_at_the_track_limit --test-threads=1
+      # Installed VST3s load through a separate helper on Windows, which the
+      # Linux VST3 tests above never reach. Both need a real plug-in file.
+      - name: Load, reopen and resynchronize a VST3 through the Windows bridge
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/overdaw-vst3"
+          cargo build -p daw-engine --example vst3_test_gain
+          cp target/debug/examples/vst3_test_gain.dll "$RUNNER_TEMP/overdaw-vst3/Gain.vst3"
+          export OVERDAW_TEST_BUNDLES="$(cygpath -w "$RUNNER_TEMP/overdaw-vst3")"
+          export CLAP_PATH="$OVERDAW_TEST_BUNDLES"
+          cargo test -p daw-engine --lib clap_host::bridge::tests::gain_bridge -- --ignored --test-threads=1
       - name: Check the CLAP bundle crate
         run: cargo check -p overdaw-clap
       - name: Keep Linux native editor edits on their own insert across reorder and reopen

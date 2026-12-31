@@ -45,16 +45,14 @@ If a helper stops responding, open the plug-in and select **Reload last captured
 
 ## Windows bridge tests
 
-Build the helper and two test bundles from the repository root. The gain example comes from the VST3 bindings already downloaded by Cargo. The variables below apply only to the current shell.
+Build the helper and two test bundles from the repository root. The gain plug-in is the one the Linux VST3 tests use; it refuses a saved state until its processing is set up, as some plug-ins do. The variables below apply only to the current shell.
 
 ```powershell
 cargo build -p daw-engine --bin overdaw-plugin-host
 cargo build -p overdaw-clap
+cargo build -p daw-engine --example vst3_test_gain
 $fixtures = New-Item -ItemType Directory -Force target/plugin-tests
-$gain = (cargo metadata --format-version 1 | ConvertFrom-Json).packages |
-    Where-Object { $_.name -eq 'vst3' -and $_.version -eq '0.3.0' }
-cargo build --manifest-path $gain.manifest_path --example gain --target-dir target/plugin-tests/build
-Copy-Item target/plugin-tests/build/debug/examples/gain.dll target/plugin-tests/Gain.vst3
+Copy-Item target/debug/examples/vst3_test_gain.dll target/plugin-tests/Gain.vst3
 Copy-Item target/debug/overdaw_clap.dll target/plugin-tests/OverDAW.clap
 $env:OVERDAW_TEST_BUNDLES = $fixtures.FullName
 $env:CLAP_PATH = $fixtures.FullName
