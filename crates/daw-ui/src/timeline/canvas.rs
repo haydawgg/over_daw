@@ -367,6 +367,7 @@ impl TimelineView {
                 && !frozen
             {
                 let group = self.selection.clone();
+                let version = self.versions.playing(project, track_id);
                 lane_resp.context_menu(|ui| {
                     if let Some(action) = clip_menu(
                         ui,
@@ -379,6 +380,7 @@ impl TimelineView {
                         self.range_paste_destination(project),
                         &group,
                         frame.section_time_locked,
+                        version,
                     ) {
                         actions.push(action);
                     }
@@ -977,6 +979,18 @@ impl TimelineView {
                 // that take into the clip over the range.
                 if self.expanded_takes.contains(&track_id) {
                     let track = &project.tracks[track_idx];
+                    if versions::has_row(track) {
+                        let (row, action) = self.version_canvas_row(
+                            ui,
+                            project,
+                            track,
+                            canvas_width,
+                            audio_cache,
+                            frame.section_time_locked,
+                        );
+                        lanes_bottom = row.bottom();
+                        actions.extend(action.map(|a| ClipAction::Version(track_id, a)));
+                    }
                     let take_count = track
                         .clips
                         .iter()

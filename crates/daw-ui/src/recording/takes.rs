@@ -23,7 +23,7 @@ impl DawApp {
     /// already applied, i.e. `offset_ms == 0`), the finished journal WAV is
     /// adopted by moving it instead of re-encoding the take.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn commit_audio_take(
+    pub(crate) fn commit_audio_take(
         &mut self,
         track_id: u64,
         start_tick: u64,
@@ -187,6 +187,12 @@ impl DawApp {
                 clip.offset_secs = *take_offsets.last().unwrap_or(&0.0);
             }
         }
+        let versions = |project: &Project| {
+            project
+                .track(track_id)
+                .map_or(0, |t| t.take_versions.saved.len())
+        };
+        let kept = versions(&self.project);
         let mut replaced = self.project.replace_audio_under(track_id, clip_id);
         if let Some(pickup) = pickup {
             if let Some(clip) = self.project.audio_clip_mut(track_id, pickup) {
@@ -200,7 +206,15 @@ impl DawApp {
             replaced.stacked_takes += under.stacked_takes;
             replaced.muted += under.muted;
         }
-        let replaced = replaced_text(replaced);
+        let mut replaced = replaced_text(replaced);
+        if versions(&self.project) > kept
+            && let Some(version) = self
+                .project
+                .track(track_id)
+                .and_then(|t| t.take_versions.saved.last())
+        {
+            replaced += &format!("; what you had is kept as version “{}”", version.name);
+        }
         self.audio_cache.insert(path, decoded);
         self.selected_track_id = Some(track_id);
         self.selected_clip = Some(SelectedClip::Audio(clip_id));

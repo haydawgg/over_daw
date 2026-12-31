@@ -232,6 +232,7 @@ pub(super) fn clip_menu(
     range_paste: Option<(u64, u64)>,
     group: &[ClipRef],
     recording: bool,
+    version: Option<(u64, bool)>,
 ) -> Option<ClipAction> {
     let group_len = group.len();
     let ctx = ui.ctx().clone();
@@ -387,6 +388,18 @@ pub(super) fn clip_menu(
         {
             action = Some(ClipAction::FlattenTake);
         }
+    }
+    if matches!(clip, SelectedClip::Audio(_))
+        && let Some(row) = project.track(track)
+        && (versions::has_row(row) || !row.take_versions.saved.is_empty())
+    {
+        ui.menu_button("Take Versions", |ui| {
+            if let Some(chosen) =
+                versions::version_menu(ui, project, row, version, cache, recording)
+            {
+                action = Some(ClipAction::Version(track, chosen));
+            }
+        });
     }
     {
         let currently_muted = match clip {

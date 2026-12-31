@@ -39,6 +39,7 @@ impl TimelineView {
         &mut self,
         ui: &mut egui::Ui,
         frame: &mut TimelineFrame<'_>,
+        audio_cache: &AudioBufferCache,
         gutter_width: f32,
         lane_height: f32,
     ) {
@@ -412,6 +413,13 @@ impl TimelineView {
                              change it in the Inspector)"
                         ));
                     }
+                    let version_tag = (!compact_rows)
+                        .then(|| self.version_tag(ui, project, &project.tracks[idx]))
+                        .flatten();
+                    if let Some(tag) = &version_tag {
+                        let name = ui.available_width() - tag.width(ui) - 5.0;
+                        ui.set_max_width(ui.min_rect().width() + name.max(24.0));
+                    }
                     ui.add(
                         egui::Label::new(egui::RichText::new(&track_name).strong().color(
                             if muted || solo_silenced {
@@ -432,6 +440,20 @@ impl TimelineView {
                         },
                         Id::RenameTrack.hint(ui.ctx(), "Double-click to rename")
                     ));
+                    if let Some(tag) = version_tag {
+                        let (_, chosen) = theme::menu_button(ui, tag, |ui| {
+                            self.version_tag_menu(
+                                ui,
+                                project,
+                                &project.tracks[idx],
+                                audio_cache,
+                                frame.section_time_locked,
+                            )
+                        });
+                        if let Some(action) = chosen.flatten() {
+                            frame.actions.push(ClipAction::Version(track_id, action));
+                        }
+                    }
                     // No hover-only delete ×: track deletion
                     // lives in the header context menu, keeping
                     // headers stable under pointer movement.
@@ -720,6 +742,9 @@ impl TimelineView {
                     )
                     .max()
                     .unwrap_or(0);
+                if versions::has_row(&project.tracks[idx]) {
+                    self.version_gutter_row(ui, project, &project.tracks[idx], gutter_width);
+                }
                 if take_count > 1 {
                     for take_idx in 0..take_count {
                         let (rect, _) = ui.allocate_exact_size(
@@ -730,9 +755,10 @@ impl TimelineView {
                             .rect_filled(rect, 2.0, theme::palette::lane_header());
                         let mut lane_ui = ui.new_child(
                             egui::UiBuilder::new()
-                                .max_rect(rect)
+                                .max_rect(rect.shrink2(egui::vec2(8.0, 0.0)))
                                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
                         );
+                        lane_ui.spacing_mut().item_spacing.x = 6.0;
                         lane_ui.label(
                             egui::RichText::new(format!("Take {}", take_idx + 1))
                                 .small()
@@ -764,14 +790,9 @@ impl TimelineView {
                         let extra = if t.is_frozen() {
                             0.0
                         } else {
-                            let takes_extra = if self.expanded_takes.contains(&t.id) {
-                                TAKE_LANE_HEIGHT * take_rows(t) as f32
-                            } else {
-                                0.0
-                            };
                             AUTO_LANE_HEIGHT
                                 * self.automation_lanes.get(&t.id).map_or(0, Vec::len) as f32
-                                + takes_extra
+                                + self.take_lanes_height(t)
                         };
                         acc += self.track_height(t) + extra;
                     }

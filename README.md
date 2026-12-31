@@ -116,7 +116,8 @@ computer, choose **File → Collect All Media & Save…** so its folder holds ev
    and metronome.
 
 Recording over a clip keeps the old one as an earlier take. Click the **Take** label on the clip to
-switch between them.
+see them all, and drag across one to use it there. **Save as A** keeps that choice, so you can try
+[another version](docs/using-overdaw.md#versions-of-a-vocal) and come back.
 
 No keyboard? Click the piano icon at the top and play with your mouse, or switch on **Computer Keys**
 to play with your letters. If you play something good without recording, **Transport → Capture Recent
