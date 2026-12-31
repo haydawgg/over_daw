@@ -35,6 +35,8 @@ struct Window {
     time: f64,
     focused_label: Option<String>,
     nodes: Vec<(String, Role, egui::Rect)>,
+    /// What the last frame asked of the real window, e.g. full screen.
+    window_commands: Vec<egui::ViewportCommand>,
 }
 
 impl Window {
@@ -53,6 +55,7 @@ impl Window {
             time: 0.0,
             focused_label: None,
             nodes: Vec::new(),
+            window_commands: Vec::new(),
         };
         for _ in 0..4 {
             window.step(vec![]);
@@ -75,6 +78,11 @@ impl Window {
             |ui| eframe::App::ui(app, ui, frame),
         );
         output.textures_delta.clear();
+        self.window_commands = output
+            .viewport_output
+            .remove(&egui::ViewportId::ROOT)
+            .map(|viewport| viewport.commands)
+            .unwrap_or_default();
         self.focused_label = output
             .platform_output
             .accesskit_update

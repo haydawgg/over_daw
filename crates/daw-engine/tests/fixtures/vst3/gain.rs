@@ -4,9 +4,11 @@
 // OverDAW addition: on Linux the controller keeps its component handler and
 // offers a test editor view (`mod view` at the end), the gain shows in
 // decibels, and an auxiliary input bus ("Sidechain", off by default, as wide
-// as the main bus) is added to the output. Built by `cargo test` as
-// the `vst3_test_gain` example; the Linux VST3 tests bundle it as a .vst3 and
-// load it in overdaw-plugin-host.
+// as the main bus) is added to the output, and a block that starts at
+// SLOW_BLOCK or above takes SLOW_BLOCK_TIME, so a test can make a host's
+// helper fall behind. Built by `cargo test` as the `vst3_test_gain` example;
+// the Linux VST3 tests bundle it as a .vst3 and load it in
+// overdaw-plugin-host.
 #![allow(unsafe_op_in_unsafe_fn, clippy::all, clippy::unwrap_used)]
 #![allow(non_upper_case_globals)]
 #![allow(non_camel_case_types)]
@@ -19,6 +21,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::{ptr, slice};
 
 use vst3::{Class, ComRef, ComWrapper, Steinberg::Vst::*, Steinberg::*, uid};
+
+/// Louder than any test signal that is not asking for a slow block.
+const SLOW_BLOCK: f32 = 64.0;
+const SLOW_BLOCK_TIME: std::time::Duration = std::time::Duration::from_millis(20);
 
 fn copy_cstring(src: &str, dst: &mut [c_char]) {
     let c_string = CString::new(src).unwrap_or_else(|_| CString::default());
@@ -405,6 +411,9 @@ impl IAudioProcessorTrait for GainProcessor {
         for (index, (&input, &output)) in input_channels.iter().zip(output_channels).enumerate() {
             let input = slice::from_raw_parts(input, num_samples);
             let output = slice::from_raw_parts_mut(output, num_samples);
+            if index == 0 && input.first().is_some_and(|&x| x >= SLOW_BLOCK) {
+                std::thread::sleep(SLOW_BLOCK_TIME);
+            }
             let side = side_channels.map(|side| slice::from_raw_parts(side[index], num_samples));
             for i in 0..num_samples {
                 output[i] = gain * input[i] + side.map_or(0.0, |side| side[i]);

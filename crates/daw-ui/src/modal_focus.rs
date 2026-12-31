@@ -303,6 +303,11 @@ impl DawApp {
             ctx.data_mut(|d| d.insert_temp(gate_id(), pass));
             return None;
         }
+        // It changes the window, not the song, so it works over dialogs too:
+        // OverDAW starts full screen, with the audio setup in front.
+        if focused && !editing && CommandId::FullScreen.consume(ctx) {
+            self.run_command(CommandId::FullScreen, ctx, time);
+        }
         if active && stack.foreground.is_none() {
             if !blocked
                 && let Some(id) = [CommandId::FindCommand, CommandId::GoToBar]
