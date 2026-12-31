@@ -8657,3 +8657,82 @@ fn recording_gap_projection_uses_direct_repitch_rate_for_partial_cycles() {
     }];
     assert!(probe.recording_gap_projection_approximate(&tempo));
 }
+
+/// An audio clip that follows tempo and repeats a one-bar loop for four bars.
+fn four_bar_audio_loop(follow: bool) -> (Project, u64, u64) {
+    let mut project = Project::default();
+    let track = project.add_track("Audio").unwrap();
+    let clip = project
+        .add_audio_clip(track, "Loop", "loop.wav", 0, 3_840)
+        .unwrap();
+    let tempo = project.tempo_map();
+    let c = project.audio_clip_mut(track, clip).unwrap();
+    c.offset_secs = 0.5;
+    c.set_follow_tempo(follow, &tempo);
+    assert!(project.set_audio_clip_looped(track, clip, true));
+    assert!(project.resize_audio_clip(track, clip, 4 * 3_840));
+    (project, track, clip)
+}
+
+#[test]
+fn turning_an_audio_loop_off_keeps_one_pass_at_its_own_speed() {
+    for follow in [true, false] {
+        let (mut project, track, clip) = four_bar_audio_loop(follow);
+        let tempo = project.tempo_map();
+        let before = project.audio_clip(track, clip).unwrap().clone();
+        assert!(project.set_audio_clip_looped(track, clip, false));
+        let after = project.audio_clip(track, clip).unwrap();
+        assert!(!after.looped);
+        assert_eq!((after.id, after.start_tick), (clip, 0));
+        assert_eq!(after.length_ticks, 3_840, "one pass, follow={follow}");
+        for tick in [0, 960, 1_920, 3_839] {
+            let (a, b) = (
+                before.source_secs_at_tick(tick, &tempo),
+                after.source_secs_at_tick(tick, &tempo),
+            );
+            assert!((a - b).abs() < 1e-9, "tick {tick}: {a} became {b}");
+        }
+        // Looping again repeats the same bar.
+        assert!(project.set_audio_clip_looped(track, clip, true));
+        assert!(project.resize_audio_clip(track, clip, 2 * 3_840));
+        let again = project.audio_clip(track, clip).unwrap();
+        assert_eq!(again.loop_cycle_ticks(), 3_840);
+        assert!((again.source_duration_secs(&tempo) - 2.).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn turning_an_audio_loop_off_inside_its_first_pass_keeps_the_length_and_speed() {
+    let (mut project, track, clip) = four_bar_audio_loop(true);
+    assert!(project.resize_audio_clip(track, clip, 1_920));
+    let tempo = project.tempo_map();
+    assert!(project.set_audio_clip_looped(track, clip, false));
+    let after = project.audio_clip(track, clip).unwrap();
+    assert_eq!(after.length_ticks, 1_920);
+    assert!((after.source_duration_secs(&tempo) - 1.).abs() < 1e-9);
+}
+
+#[test]
+fn turning_a_warped_audio_loop_off_keeps_its_pins_and_takes() {
+    let (mut project, track, clip) = four_bar_audio_loop(true);
+    let c = project.audio_clip_mut(track, clip).unwrap();
+    c.warp_markers = vec![WarpMarker {
+        source_secs: 1.2,
+        offset_ticks: 960,
+    }];
+    c.takes = ["loop.wav", "other.wav"]
+        .map(|file| AudioTake {
+            name: file.into(),
+            file_path: file.into(),
+            offset_secs: 0.5,
+            recording_gaps: vec![],
+            recording_errors: 0,
+        })
+        .into();
+    let pins = c.warp_markers.clone();
+    assert!(project.set_audio_clip_looped(track, clip, false));
+    let after = project.audio_clip(track, clip).unwrap();
+    assert_eq!(after.warp_markers, pins);
+    assert_eq!(after.takes.len(), 2);
+    assert!(after.takes.iter().all(|t| t.offset_secs == 0.5));
+}

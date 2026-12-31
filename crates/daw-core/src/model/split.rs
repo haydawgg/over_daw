@@ -56,7 +56,7 @@ impl Project {
     /// One unlooped slice of `clip` covering `[from, to)`: source offset is
     /// the warp-aware position at `from`. Only passes from the same file
     /// share its pins. An extension must have enough source on every pass.
-    fn audio_unlooped_slice(
+    pub(super) fn audio_unlooped_slice(
         clip: &AudioClip,
         from: u64,
         to: u64,
