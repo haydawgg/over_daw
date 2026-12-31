@@ -68,7 +68,9 @@ impl FileStamp {
         // two successive saves the same timestamp. Compare the bytes'
         // stamp while the cooperating writer lock is held.
         if std::fs::metadata(path).is_err() {
-            return !path.exists();
+            // Only a file known to be gone. One that cannot be looked up
+            // (no permission, a drive that dropped out) may still be there.
+            return matches!(path.try_exists(), Ok(false));
         }
         Self::read(path).is_some_and(|now| (now.len, now.sha256) == (self.len, self.sha256))
     }

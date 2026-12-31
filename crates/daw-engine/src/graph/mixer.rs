@@ -543,11 +543,14 @@ impl TrackMixer {
     /// A sequence edit may remove the only future NoteOff for an already
     /// sounding key. Reconcile only direct sequencer voices: NoteFX handles
     /// its own transformed note IDs, and live keys are not in this mask.
+    /// A key that another track or a held live key also sounds on the same
+    /// port and channel is left to that owner to release.
     pub(super) fn release_edited_hardware_notes(
         &mut self,
         mut keep: impl FnMut(u64, u64, u8) -> bool,
     ) {
-        for slot in &mut self.channels {
+        for slot_index in 0..self.channels.len() {
+            let slot = &self.channels[slot_index];
             let Some(port_index) = slot.midi_out_port else {
                 continue;
             };
@@ -556,14 +559,26 @@ impl TrackMixer {
             }
             for channel in 0..16_u8 {
                 let index = usize::from(channel);
-                let mut keys = slot.hardware_sequenced.direct[index];
+                let mut keys = self.channels[slot_index].hardware_sequenced.direct[index];
                 while keys != 0 {
                     let pitch = keys.trailing_zeros() as u8;
                     keys &= keys - 1;
+                    let slot = &self.channels[slot_index];
                     let id = slot.hardware_note_ids[index][usize::from(pitch)];
-                    if !keep(slot.track_id, id, pitch) {
-                        let bytes = [0x80 | channel, pitch, 0];
-                        if self
+                    if keep(slot.track_id, id, pitch) {
+                        continue;
+                    }
+                    let key = 1_u128 << pitch;
+                    let shared = self.channels.iter().enumerate().any(|(other, peer)| {
+                        peer.in_use
+                            && peer.midi_out_port == Some(port_index)
+                            && (peer.hardware_live.notes[index] & key != 0
+                                || (other != slot_index
+                                    && peer.hardware_sequenced.sent.notes[index] & key != 0))
+                    });
+                    let bytes = [0x80 | channel, pitch, 0];
+                    if shared
+                        || self
                             .midi_out_tx
                             .push(MidiOutPacket {
                                 port_index,
@@ -571,9 +586,8 @@ impl TrackMixer {
                                 len: 3,
                             })
                             .is_ok()
-                        {
-                            slot.hardware_sequenced.record(bytes);
-                        }
+                    {
+                        self.channels[slot_index].hardware_sequenced.record(bytes);
                     }
                 }
             }

@@ -4,7 +4,7 @@ use std::f32::consts::TAU;
 
 use clack_plugin::plugin::features::{INSTRUMENT, STEREO, SYNTHESIZER};
 
-use crate::dsp::{Smoothed, db_to_gain, decay_coefficient, midi_to_hz};
+use crate::dsp::{Declick, Smoothed, db_to_gain, decay_coefficient, midi_to_hz};
 use crate::framework::{Kernel, ParamSpec, PluginInfo, Unit};
 
 const RATIO: usize = 0;
@@ -55,6 +55,8 @@ struct Voice {
     phase_mod: f32,
     phase_l: f32,
     phase_r: f32,
+    /// What the voice last added to the mix, to round it off if it is stolen.
+    last: [f32; 2],
 }
 
 impl Voice {
@@ -70,6 +72,7 @@ impl Voice {
         phase_mod: 0.0,
         phase_l: 0.0,
         phase_r: 0.0,
+        last: [0.0; 2],
     };
 }
 
@@ -80,6 +83,7 @@ pub struct FmKeys {
     bend: f32,
     bend_smooth: Smoothed,
     level_smooth: Smoothed,
+    declick: Declick,
 }
 
 impl FmKeys {
@@ -131,6 +135,7 @@ impl Kernel for FmKeys {
             bend: 0.0,
             bend_smooth: Smoothed::new(0.01, sample_rate),
             level_smooth: Smoothed::new(0.02, sample_rate),
+            declick: Declick::default(),
         }
     }
 
@@ -139,6 +144,7 @@ impl Kernel for FmKeys {
         self.bend = 0.0;
         self.bend_smooth.reset();
         self.level_smooth.reset();
+        self.declick = Declick::default();
     }
 
     fn note_on(&mut self, key: u8, velocity: f32) {
@@ -151,6 +157,9 @@ impl Kernel for FmKeys {
         let previous = self.voices[index];
         let retrigger =
             previous.stage != Stage::Idle && previous.key == key && previous.note_id == note_id;
+        if previous.stage != Stage::Idle && !retrigger {
+            self.declick.cut(previous.last, self.sample_rate);
+        }
         self.voices[index] = Voice {
             key,
             note_id,
@@ -164,6 +173,7 @@ impl Kernel for FmKeys {
             phase_mod: if retrigger { previous.phase_mod } else { 0.0 },
             phase_l: if retrigger { previous.phase_l } else { 0.0 },
             phase_r: if retrigger { previous.phase_r } else { 0.25 },
+            last: if retrigger { previous.last } else { [0.0; 2] },
         };
     }
 
@@ -205,11 +215,12 @@ impl Kernel for FmKeys {
         let sensitivity = params[VELOCITY];
         let detune = 2.0_f32.powf(params[DETUNE] / 2400.0);
         let level_target = db_to_gain(params[LEVEL]) * 0.3;
+        let declick_decay = Declick::decay(sr);
 
         for (l, r) in left.iter_mut().zip(right.iter_mut()) {
             let bend = 2.0_f32.powf(self.bend_smooth.next(self.bend) / 12.0);
             let level = self.level_smooth.next(level_target);
-            let (mut sum_l, mut sum_r) = (0.0, 0.0);
+            let [mut sum_l, mut sum_r] = self.declick.next(declick_decay);
             for voice in self.voices.iter_mut().filter(|v| v.stage != Stage::Idle) {
                 match voice.stage {
                     Stage::Attack => {
@@ -245,8 +256,12 @@ impl Kernel for FmKeys {
                 let gain = voice.env * velocity_gain;
                 // Low notes lean left, high notes right, like sitting at a keyboard.
                 let pan = ((f32::from(voice.key) - 64.0) / 64.0).clamp(-1.0, 1.0) * 0.25;
-                sum_l += (voice.phase_l * TAU + modulation).sin() * gain * (1.0 - pan.max(0.0));
-                sum_r += (voice.phase_r * TAU + modulation).sin() * gain * (1.0 + pan.min(0.0));
+                voice.last = [
+                    (voice.phase_l * TAU + modulation).sin() * gain * (1.0 - pan.max(0.0)),
+                    (voice.phase_r * TAU + modulation).sin() * gain * (1.0 + pan.min(0.0)),
+                ];
+                sum_l += voice.last[0];
+                sum_r += voice.last[1];
             }
             *l = (sum_l * level).tanh();
             *r = (sum_r * level).tanh();
@@ -286,5 +301,38 @@ mod tests {
                 .filter(|voice| voice.note_id == Some(2))
                 .all(|voice| voice.stage == Stage::Release)
         );
+    }
+
+    #[test]
+    fn stealing_a_held_voice_does_not_click() {
+        let mut params: Vec<f32> = PARAMS.iter().map(|s| s.default as f32).collect();
+        params[BRIGHTNESS] = 0.;
+        params[SUSTAIN] = 1.;
+        params[VELOCITY] = 1.;
+        params[LEVEL] = 0.;
+        // Steal at different points of the low note's cycle.
+        for held in (4_800..5_600).step_by(80) {
+            let mut keys = FmKeys::new(48_000., 512);
+            // The oldest note is the only one heard, and the one stolen.
+            keys.note_on_with_id(36, 1., Some(0));
+            for id in 1..VOICES as u32 {
+                keys.note_on_with_id(60, 0., Some(id));
+            }
+            let (mut l, mut r) = (vec![0.; held + 960], vec![0.; held + 960]);
+            assert_no_alloc::assert_no_alloc(|| {
+                keys.render(&params, &mut l[..held], &mut r[..held]);
+                keys.note_on_with_id(72, 0., Some(VOICES as u32));
+                keys.render(&params, &mut l[held..], &mut r[held..]);
+            });
+            assert!(l[..held].iter().any(|s| s.abs() > 0.2), "it was sounding");
+            for out in [&l, &r] {
+                let step = out[held - 1..]
+                    .windows(2)
+                    .map(|w| (w[1] - w[0]).abs())
+                    .fold(0., f32::max);
+                assert!(step < 0.02, "stolen after {held} frames: {step}");
+                assert!(out[held + 720..].iter().all(|&s| s == 0.), "then silent");
+            }
+        }
     }
 }

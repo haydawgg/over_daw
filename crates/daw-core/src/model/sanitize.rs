@@ -1330,9 +1330,21 @@ fn migrate_full_span_loop_window(audio_clip: &mut AudioClip, tempo: &TempoMap) {
 }
 
 fn repair_audio_takes(audio_clip: &mut AudioClip) {
-    audio_clip
+    let has_file = |take: &AudioTake| !take.file_path.trim().is_empty();
+    // The clip knows the active take's file even where the take lost it.
+    if let Some(take) = audio_clip.takes.get_mut(audio_clip.active_take)
+        && !has_file(take)
+    {
+        take.file_path.clone_from(&audio_clip.file_path);
+    }
+    // Follow the active take to its place among those that are left.
+    audio_clip.active_take = audio_clip
         .takes
-        .retain(|take| !take.file_path.trim().is_empty());
+        .iter()
+        .take(audio_clip.active_take)
+        .filter(|take| has_file(take))
+        .count();
+    audio_clip.takes.retain(has_file);
     for take in &mut audio_clip.takes {
         take.offset_secs = sanitize_offset_secs(take.offset_secs);
         take.recording_gaps

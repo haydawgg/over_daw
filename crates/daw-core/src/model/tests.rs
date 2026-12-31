@@ -657,6 +657,48 @@ fn audio_take_switch_mirrors_file_and_offset_and_sanitizes() {
 }
 
 #[test]
+fn dropping_a_file_less_take_keeps_the_active_one_active() {
+    let take = |file: &str, offset_secs| AudioTake {
+        recording_gaps: Vec::new(),
+        recording_errors: 0,
+        name: format!("Take {file}"),
+        file_path: file.to_owned(),
+        offset_secs,
+    };
+    // (takes in the file, active take, takes kept, active take after)
+    for (files, active, kept, now) in [
+        (["", "a.wav", "b.wav"], 1, vec!["a.wav", "b.wav"], 0),
+        (["", "b.wav", "a.wav"], 2, vec!["b.wav", "a.wav"], 1),
+        (["a.wav", "", "b.wav"], 0, vec!["a.wav", "b.wav"], 0),
+        // The clip still knows the file its active take lost.
+        (
+            ["b.wav", " ", "c.wav"],
+            1,
+            vec!["b.wav", "a.wav", "c.wav"],
+            1,
+        ),
+    ] {
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let clip = project
+            .add_audio_clip(track, "Vocal", "a.wav", 0, 3_840)
+            .unwrap();
+        let audio = project.audio_clip_mut(track, clip).unwrap();
+        audio.offset_secs = 0.5;
+        audio.takes = files.map(|file| take(file, 2.)).to_vec();
+        audio.active_take = active;
+        let clean = project.sanitized();
+        let audio = clean.audio_clip(track, clip).unwrap();
+        let paths: Vec<&str> = audio.takes.iter().map(|t| t.file_path.as_str()).collect();
+        assert_eq!((paths, audio.active_take), (kept, now), "{files:?}");
+        for (index, take) in audio.takes.iter().enumerate() {
+            let expected = if index == now { 0.5 } else { 2. };
+            assert_eq!(take.offset_secs, expected, "{files:?} take {index}");
+        }
+    }
+}
+
+#[test]
 fn legacy_project_round_trip_keeps_long_audio_and_midi_take_stacks() {
     let mut project = Project::demo_4bar();
     let track = project.tracks[0].id;

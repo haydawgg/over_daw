@@ -7,7 +7,7 @@
 
 use clack_plugin::plugin::features::{INSTRUMENT, SAMPLER, STEREO};
 
-use crate::dsp::{Svf, db_to_gain};
+use crate::dsp::{DECLICK_TAIL_SECS, Declick, Svf, db_to_gain};
 use crate::framework::{Kernel, ParamSpec, PluginInfo, Unit};
 
 const ROOT_KEY: usize = 0;
@@ -221,40 +221,6 @@ impl Voice {
             wrapped: false,
             seam: [0.0; 2],
         }
-    }
-}
-
-/// Time constant of the fade that rounds off a cut (see [`Declick`]).
-const DECLICK_SECS: f32 = 0.001;
-/// By now a rounded-off cut has faded below -100 dB and is dropped.
-const DECLICK_TAIL_SECS: f32 = 0.012;
-
-/// Rounds off cuts. Where a voice stops dead (the sample ends, or another
-/// note takes the voice) its last level fades out instead of dropping to
-/// zero in one frame. The samples themselves play unchanged.
-#[derive(Default)]
-struct Declick {
-    level: [f32; 2],
-    frames_left: u32,
-}
-
-impl Declick {
-    fn cut(&mut self, from: [f32; 2], sample_rate: f32) {
-        self.level[0] += from[0];
-        self.level[1] += from[1];
-        self.frames_left = (DECLICK_TAIL_SECS * sample_rate) as u32;
-    }
-
-    fn next(&mut self, decay: f32) -> [f32; 2] {
-        if self.frames_left == 0 {
-            return [0.0; 2];
-        }
-        self.frames_left -= 1;
-        if self.frames_left == 0 {
-            self.level = [0.0; 2];
-        }
-        self.level = self.level.map(|level| level * decay);
-        self.level
     }
 }
 
@@ -576,7 +542,7 @@ impl Kernel for Sampler {
         let level = db_to_gain(params[LEVEL]);
         let dt = 1.0 / self.sample_rate.max(1.0);
         let sustain_slew = (dt / 0.003).min(1.0);
-        let declick_decay = (-dt / DECLICK_SECS).exp();
+        let declick_decay = Declick::decay(self.sample_rate);
         let rate_ratio =
             f64::from(self.pcm_rate.max(1)) / f64::from(self.sample_rate.max(1.0) as u32);
 
@@ -656,7 +622,8 @@ impl Kernel for Sampler {
                         2.0_f64.powf(f64::from(semitones) / 12.0) * rate_ratio,
                     ),
                 };
-                if voice.pos < 0.0 {
+                let starting = voice.pos < 0.0;
+                if starting {
                     voice.pos = v_start as f64;
                 }
                 let frame_index = voice.pos.floor() as usize;
@@ -664,6 +631,12 @@ impl Kernel for Sampler {
                 let read = [0, 1].map(|channel| {
                     Self::hermite(&self.pcm, frame_index, frac, channel, v_start, v_end)
                 });
+                if starting {
+                    // The first frame has nothing before it to have moved
+                    // from. A sample that starts loud would otherwise hide
+                    // the jumps of a short loop.
+                    voice.read = read;
+                }
                 let step = (read[0] - voice.read[0])
                     .abs()
                     .max((read[1] - voice.read[1]).abs());
@@ -1217,6 +1190,21 @@ mod tests {
         // 1.25 cycles of 100 Hz: the loop jumps from the crest back to zero.
         let pcm: Vec<f32> = (0..600)
             .map(|i| 0.5 * (std::f32::consts::TAU * 100. * i as f32 / 48_000.).sin())
+            .collect();
+        let (mut sampler, mut params) = sampler_with(&pcm);
+        params[LOOP] = 1.;
+        sampler.note_on(60, 1.);
+        let out = render(&mut sampler, &params, 9_600);
+        assert!(biggest_step(&out) < 0.03, "{}", biggest_step(&out));
+        assert!(out[9_000..].iter().any(|s| s.abs() > 0.2), "still looping");
+    }
+
+    #[test]
+    fn a_short_loop_that_starts_above_silence_does_not_click() {
+        // A quarter cycle of 100 Hz: the loop jumps from zero back to the
+        // crest. Starting there is not movement the jump can hide behind.
+        let pcm: Vec<f32> = (0..120)
+            .map(|i| 0.5 * (std::f32::consts::TAU * 100. * i as f32 / 48_000.).cos())
             .collect();
         let (mut sampler, mut params) = sampler_with(&pcm);
         params[LOOP] = 1.;

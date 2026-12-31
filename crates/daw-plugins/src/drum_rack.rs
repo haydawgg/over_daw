@@ -7,7 +7,7 @@
 
 use clack_plugin::plugin::features::{DRUM, DRUM_MACHINE, INSTRUMENT, STEREO};
 
-use crate::dsp::{Svf, db_to_gain, decay_coefficient};
+use crate::dsp::{Declick, Svf, db_to_gain, decay_coefficient};
 use crate::framework::{Kernel, LIVE_EXTRA_BYTES, ParamSpec, PluginInfo, Unit};
 
 pub const PAD_COUNT: usize = 16;
@@ -698,6 +698,8 @@ struct RackVoice {
     choke_step: f32,
     fade_in: f32,
     fade_step: f32,
+    /// What the voice last added to the mix, to round it off if it is stolen.
+    last: [f32; 2],
 }
 
 impl RackVoice {
@@ -718,6 +720,7 @@ impl RackVoice {
             choke_step: 0.0,
             fade_in: 1.0,
             fade_step: 0.0,
+            last: [0.0; 2],
         }
     }
 }
@@ -798,6 +801,7 @@ pub struct DrumRack {
     voices: [RackVoice; MAX_VOICES],
     filter_l: Svf,
     filter_r: Svf,
+    declick: Declick,
 }
 
 impl DrumRack {
@@ -869,6 +873,7 @@ impl DrumRack {
         voice.release_coef = decay_coefficient(0.03, self.sample_rate);
         voice.choke_step = choke_step;
         if stolen {
+            self.declick.cut(self.voices[index].last, self.sample_rate);
             voice.fade_in = 0.0;
             voice.fade_step = 1.0 / (0.003 * self.sample_rate.max(1.0));
         }
@@ -900,6 +905,7 @@ impl Kernel for DrumRack {
             voices: [RackVoice::idle(); MAX_VOICES],
             filter_l: Svf::default(),
             filter_r: Svf::default(),
+            declick: Declick::default(),
         }
     }
 
@@ -910,6 +916,7 @@ impl Kernel for DrumRack {
         }
         self.filter_l.reset();
         self.filter_r.reset();
+        self.declick = Declick::default();
     }
 
     fn load_extra(&mut self, data: &[u8]) {
@@ -1061,6 +1068,13 @@ impl Kernel for DrumRack {
             self.filter_l.reset();
             self.filter_r.reset();
         }
+        // Before the filter and drive, like the hits these were cut from.
+        let declick_decay = Declick::decay(self.sample_rate);
+        for (l, r) in left[..frames].iter_mut().zip(&mut right[..frames]) {
+            let [cut_l, cut_r] = self.declick.next(declick_decay);
+            *l += cut_l;
+            *r += cut_r;
+        }
         let any_solo = self.any_solo();
         for voice in &mut self.voices {
             if !voice.active {
@@ -1114,8 +1128,12 @@ impl Kernel for DrumRack {
                 let sample_l = hermite(&pad.pcm, frame, 0, start, end);
                 let sample_r = hermite(&pad.pcm, frame, 1, start, end);
                 let envelope = voice.env * voice.choke_gain * voice.fade_in * voice.vel;
-                left[local] += sample_l * envelope * gain * pan_l;
-                right[local] += sample_r * envelope * gain * pan_r;
+                voice.last = [
+                    sample_l * envelope * gain * pan_l,
+                    sample_r * envelope * gain * pan_r,
+                ];
+                left[local] += voice.last[0];
+                right[local] += voice.last[1];
                 voice.pos += step;
                 if voice.decay_coef < 1.0 {
                     voice.env *= voice.decay_coef;
@@ -1433,5 +1451,33 @@ mod tests {
                 .filter(|voice| voice.note_id == Some(22))
                 .all(|voice| voice.release)
         );
+    }
+
+    #[test]
+    fn stealing_a_ringing_hit_does_not_click() {
+        let mut rack = DrumRack::new(48_000., 512);
+        rack.load_extra(&state_with_pad(48_000));
+        let params: Vec<f32> = PARAMS.iter().map(|s| s.default as f32).collect();
+        // Every hit is as far along as the others, so the first one is
+        // stolen. It is also the only one heard.
+        rack.note_on_with_id(RACK_BASE_KEY, 1., Some(0));
+        for id in 1..MAX_VOICES as u32 {
+            rack.note_on_with_id(RACK_BASE_KEY, 0., Some(id));
+        }
+        let (mut l, mut r) = (vec![0.; 1_920], vec![0.; 1_920]);
+        assert_no_alloc(|| {
+            rack.render(&params, &mut l[..960], &mut r[..960]);
+            rack.note_on_with_id(RACK_BASE_KEY, 0., Some(MAX_VOICES as u32));
+            rack.render(&params, &mut l[960..], &mut r[960..]);
+        });
+        assert!(l[959] > 0.2, "it was ringing");
+        for out in [&l, &r] {
+            let step = out[959..]
+                .windows(2)
+                .map(|w| (w[1] - w[0]).abs())
+                .fold(0., f32::max);
+            assert!(step < 0.02, "{step}");
+            assert!(out[1_680..].iter().all(|&s| s == 0.), "then silent");
+        }
     }
 }
