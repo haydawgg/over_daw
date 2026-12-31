@@ -10,9 +10,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [full-a, full-b, audition, scribble, asan]
+        mode: [guard-device, guard-coproducer, asan-device, plain-device]
     runs-on: macos-latest
-    timeout-minutes: 60
+    timeout-minutes: 50
     env:
       MODE: ${{ matrix.mode }}
       RUST_BACKTRACE: full
@@ -24,10 +24,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           save-if: false
-          shared-key: hunt-${{ matrix.mode == 'asan' && 'asan' || 'plain' }}
+          shared-key: hunt-${{ matrix.mode == 'asan-device' && 'asan' || 'plain' }}
       - name: Build
         run: |
-          if [ "$MODE" = asan ]; then
+          system_profiler SPAudioDataType || true
+          if [ "$MODE" = asan-device ]; then
             export RUSTC_BOOTSTRAP=1 RUSTFLAGS="-Zsanitizer=address"
             cargo test -p daw-ui --lib --no-run --target aarch64-apple-darwin
           else
@@ -37,21 +38,26 @@ jobs:
       - name: Repeat until it crashes
         run: |
           set +e
-          dir=$([ "$MODE" = asan ] && echo target/aarch64-apple-darwin/debug || echo target/debug)
+          dir=$([ "$MODE" = asan-device ] && echo target/aarch64-apple-darwin/debug || echo target/debug)
           bin=$(find $dir -type f -perm +111 -name 'daw_ui-*' | head -1); echo "$bin"
-          sysctl hw.ncpu; ulimit -c unlimited
-          reports=~/Library/Logs/DiagnosticReports; ls $reports 2>/dev/null
+          reports=~/Library/Logs/DiagnosticReports
           cd crates/daw-ui; bin=../../$bin
-          filter=""; [ "$MODE" = audition ] && filter="coproducer::audition"
-          if [ "$MODE" = scribble ]; then export MallocScribble=1 MallocPreScribble=1 MallocGuardEdges=1 MallocCheckHeapStart=1000 MallocCheckHeapEach=5000; fi
-          crashes=0; end=$((SECONDS+2100)); n=0
+          case $MODE in
+            *-device) args="hunt_open_and_close_real_devices --ignored --nocapture"; for i in 1 2 3; do yes > /dev/null & done;;
+            guard-coproducer) args="coproducer::";;
+          esac
+          crashes=0; end=$((SECONDS+1500)); n=0
           while [ $SECONDS -lt $end ] && [ $crashes -lt 2 ]; do
-            n=$((n+1)); "$bin" $filter > out.txt 2>&1; code=$?
+            n=$((n+1))
+            case $MODE in
+              guard-*) DYLD_INSERT_LIBRARIES=/usr/lib/libgmalloc.dylib "$bin" $args > out.txt 2>&1; code=$?;;
+              *) "$bin" $args > out.txt 2>&1; code=$?;;
+            esac
             echo "run $n exit $code: $(grep -E '^test result' out.txt)"
-            grep FAILED out.txt | head -5
-            if [ $code -gt 101 ] || grep -q AddressSanitizer out.txt; then
-              crashes=$((crashes+1)); tail -25 out.txt; grep -A80 AddressSanitizer out.txt | head -200
-              sleep 25; for f in $(ls -t $reports/*.ips $reports/*.crash 2>/dev/null | head -1); do echo "== $f"; cat "$f"; done
+            grep -aE 'FAILED|^devices|^opened' out.txt | cut -c1-600 | head -8
+            if [ $code -gt 101 ] || grep -aq AddressSanitizer out.txt; then
+              crashes=$((crashes+1)); tail -25 out.txt; grep -aA80 AddressSanitizer out.txt | head -200
+              sleep 25; for f in $(ls -t $reports/*.ips 2>/dev/null | head -1); do echo "== $f"; cat "$f"; done
             fi
           done
           echo "runs $n crashes $crashes"

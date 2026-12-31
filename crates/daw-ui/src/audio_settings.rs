@@ -1728,6 +1728,30 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "temporary crash hunt"]
+    fn hunt_open_and_close_real_devices() {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(240);
+        let mut n = 0;
+        while std::time::Instant::now() < end {
+            let mut app = DawApp::desktop();
+            if n == 0 {
+                eprintln!(
+                    "devices {:?} running {} error {:?}",
+                    app.audio.available_devices,
+                    app.audio.host.is_some(),
+                    app.audio.error
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(n % 40));
+            let mut d = Draft::new(&app);
+            let _ = app.apply_audio_choices(&mut d, false);
+            drop(app);
+            n += 1;
+        }
+        eprintln!("opened {n} times");
+    }
+
+    #[test]
     fn unavailable_devices_do_not_change_preferences_or_restart_audio() {
         let mut app = DawApp::desktop();
         let old = app.current_settings();
