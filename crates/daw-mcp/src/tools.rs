@@ -476,7 +476,7 @@ pub fn read_resource(host: &mut impl LiveHostBackend, uri: &str) -> Result<Value
         let track = project
             .track(track_id)
             .ok_or_else(|| format!("track {track_id} not found"))?;
-        return Ok(summarize_track(track, &meter));
+        return Ok(summarize_track(host.project(), track, &meter));
     }
     Err(format!("unknown resource URI: {uri:?}"))
 }
@@ -968,7 +968,7 @@ fn build_session_overview(host: &impl LiveHostBackend) -> Value {
     let tracks: Vec<Value> = project
         .tracks
         .iter()
-        .map(|t| summarize_track(t, &meter))
+        .map(|t| summarize_track(project, t, &meter))
         .collect();
     let markers: Vec<Value> = project
         .markers
@@ -1082,12 +1082,33 @@ fn output_destination(track: &Track) -> String {
     "Master".into()
 }
 
-fn summarize_track(track: &Track, meter: &daw_core::SignatureMap) -> Value {
+/// The other clips that share this clip's notes, for a client that is about to
+/// edit several of them.
+fn add_linked_with(clip: u64, project: &Project, value: &mut Value) {
+    let copies = project.linked_copies(clip);
+    if !copies.is_empty() {
+        value["linked_with"] = copies.iter().copied().filter(|&id| id != clip).collect();
+    }
+}
+
+/// Adds what an edit did to other copies of a linked phrase to a tool result.
+pub fn add_phrase_news(value: &mut Value, news: &daw_core::PhraseNews) {
+    if !value.is_object() || (news.followed.is_empty() && news.unlinked.is_empty()) {
+        return;
+    }
+    value["linked_phrases"] = json!({
+        "also_changed": news.followed,
+        "now_independent": news.unlinked.iter().map(|(id, ..)| id).collect::<Vec<_>>(),
+        "message": news.message(),
+    });
+}
+
+fn summarize_track(project: &Project, track: &Track, meter: &daw_core::SignatureMap) -> Value {
     let clips: Vec<Value> = track
         .clips
         .iter()
         .map(|c| {
-            json!({
+            let mut clip = json!({
                 "id": c.id,
                 "name": c.name,
                 "start_tick": c.start_tick,
@@ -1100,7 +1121,9 @@ fn summarize_track(track: &Track, meter: &daw_core::SignatureMap) -> Value {
                 "looped": c.looped,
                 "loop_length_ticks": c.loop_length_ticks,
                 "muted": c.muted,
-            })
+            });
+            add_linked_with(c.id, project, &mut clip);
+            clip
         })
         .collect();
     let audio_clips: Vec<Value> = track
@@ -1300,7 +1323,7 @@ fn get_clip_detail(project: &Project, args: &Map<String, Value>) -> Result<Value
         })
         .collect();
 
-    Ok(json!({
+    let mut result = json!({
         "track_id": track.id,
         "track_name": track.name,
         "clip_id": clip.id,
@@ -1312,7 +1335,9 @@ fn get_clip_detail(project: &Project, args: &Map<String, Value>) -> Result<Value
         "muted": clip.muted,
         "pattern": pattern_json,"note_count":total,"next_offset":(offset.saturating_add(notes.len())<total&&!notes.is_empty()).then_some(offset.saturating_add(notes.len())),"takes":clip.takes.len(),"controllers":clip.control_events.len(),
         "notes": notes,
-    }))
+    });
+    add_linked_with(clip.id, project, &mut result);
+    Ok(result)
 }
 
 fn list_plugins(host: &mut impl LiveHostBackend, args: &Map<String, Value>) -> Value {
@@ -1747,7 +1772,7 @@ fn action_create_track(
     project.normalize_derived_state();
     *focus = Some((track_id, None));
     let t = project.track(track_id).unwrap();
-    let mut result = summarize_track(t, &project.signature_map());
+    let mut result = summarize_track(project, t, &project.signature_map());
     result["track_id"] = json!(track_id);
     Ok(result)
 }
@@ -1960,7 +1985,7 @@ fn action_set_track_mix(
     }
     *focus = Some((track_id, None));
     let t = project.track(track_id).unwrap();
-    let mut result = summarize_track(t, &project.signature_map());
+    let mut result = summarize_track(project, t, &project.signature_map());
     result["track_id"] = json!(track_id);
     Ok(result)
 }

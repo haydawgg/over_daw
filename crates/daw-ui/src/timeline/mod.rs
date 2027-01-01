@@ -43,6 +43,7 @@ pub(crate) use sections::SECTIONS_HEIGHT;
 pub(crate) use sections::{bar_span, section_color, sections_lane_height};
 #[cfg(test)]
 mod tests;
+mod versions;
 mod view;
 
 use actions::*;
@@ -202,6 +203,7 @@ pub struct TimelineView {
     take_pill_rects_next: Vec<(u64, SelectedClip, egui::Rect)>,
     /// Open take-switcher menu for this clip, if any.
     take_menu: Option<(u64, SelectedClip)>,
+    versions: versions::Versions,
     /// Tracks showing an automation lane over their clips, and which parameter.
     pub(crate) automation_lanes: HashMap<u64, Vec<AutoParam>>,
     /// Master automation sub-lane section under the tracks.
@@ -240,6 +242,8 @@ pub struct TimelineView {
     /// The Range tool's selection.
     pub(crate) range: Option<TimeRange>,
     range_drag: Option<range::RangeDrag>,
+    /// The track whose take lane is being swiped, and the tick it was pressed at.
+    take_swipe: Option<(u64, u64)>,
     /// Track whose bottom edge is being dragged to resize its row:
     /// `(track id, row height when the drag began)`.
     height_drag: Option<(u64, f32)>,
@@ -336,6 +340,7 @@ impl Default for TimelineView {
             take_pill_rects: Vec::new(),
             take_pill_rects_next: Vec::new(),
             take_menu: None,
+            versions: Default::default(),
             automation_lanes: HashMap::new(),
             show_master_automation: false,
             master_auto_lanes: vec![AutoParam::Volume],
@@ -358,6 +363,7 @@ impl Default for TimelineView {
             edit_mode: EditMode::Clips,
             range: None,
             range_drag: None,
+            take_swipe: None,
             marker_renaming: None,
             selected_section: None,
             section_drag: None,
@@ -462,6 +468,7 @@ impl TimelineView {
         self.collapsed_groups.clear();
         self.folded_folders.clear();
         self.expanded_takes.clear();
+        self.versions.reset();
         self.auto_drag = None;
         self.auto_menu = None;
         self.renaming = None;
@@ -474,6 +481,7 @@ impl TimelineView {
         self.height_drag = None;
         self.range = None;
         self.range_drag = None;
+        self.take_swipe = None;
         self.tempo_lane = TempoLane::default();
     }
 
@@ -517,9 +525,7 @@ impl TimelineView {
             }
             fixed +=
                 self.automation_lanes.get(&track.id).map_or(0, Vec::len) as f32 * AUTO_LANE_HEIGHT;
-            if self.expanded_takes.contains(&track.id) {
-                fixed += take_rows(track) as f32 * TAKE_LANE_HEIGHT;
-            }
+            fixed += self.take_lanes_height(track);
         }
         if self.show_master_automation {
             rows += 1;
@@ -528,6 +534,15 @@ impl TimelineView {
         self.fit_row_height = ((room - fixed) / rows.max(1) as f32)
             .floor()
             .clamp(MIN_FIT_ROW_HEIGHT, TRACK_ROW_HEIGHT);
+    }
+
+    /// Height of `track`'s take lanes and versions row while they are open.
+    pub(crate) fn take_lanes_height(&self, track: &daw_core::Track) -> f32 {
+        if self.expanded_takes.contains(&track.id) {
+            versions::lanes_height(track)
+        } else {
+            0.0
+        }
     }
 
     /// Height of `track`'s row: its own size if resized, else the default.

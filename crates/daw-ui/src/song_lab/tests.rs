@@ -1,5 +1,5 @@
 use super::*;
-use daw_core::{AudioTake, DecodedAudio, PPQ, steps::Hit};
+use daw_core::{DecodedAudio, PPQ, steps::Hit};
 
 fn reopen(p: &Project) -> Project {
     let dir = tempfile::tempdir().unwrap();
@@ -20,7 +20,7 @@ fn linked_notes_reopen_follow_widget_edits_and_detach() {
     assert_eq!(a.project, before);
     a.lab_action(Action::Place((t, id), 1)).unwrap();
     a.project = reopen(&a.project);
-    let other = a.project.phrase_group(t, id).unwrap().clips[1];
+    let other = a.project.linked_copies(id)[1];
     let local = a.project.clip(t, id).unwrap().notes[0].id;
     assert_ne!(a.project.clip(t, other).unwrap().notes[0].id, local);
     a.edits.begin_frame(Some(a.project.clone()));
@@ -35,7 +35,7 @@ fn linked_notes_reopen_follow_widget_edits_and_detach() {
     assert_eq!(a.project.clip(t, other).unwrap().notes[0].pitch, 64);
     a.perform_undo(1.);
     a.perform_undo(2.);
-    assert!(a.project.phrase_group(t, id).is_some());
+    assert_eq!(a.project.linked_copies(id), [id, other]);
 }
 
 #[test]
@@ -44,7 +44,7 @@ fn step_edits_propagate_and_a_split_breaks_the_link() {
     let t = a.project.add_track("Beat").unwrap();
     let id = a.project.add_pattern(t, 0).unwrap();
     a.lab_action(Action::Place((t, id), 2)).unwrap();
-    let other = a.project.phrase_group(t, id).unwrap().clips[1];
+    let other = a.project.linked_copies(id)[1];
     let mut pattern = *a.project.clip(t, id).unwrap().pattern.clone().unwrap();
     pattern.set(0, 0, 2, Some(Hit::default()));
     a.edit(Sync::SEQUENCE, |a| {
@@ -55,9 +55,42 @@ fn step_edits_propagate_and_a_split_breaks_the_link() {
     assert_eq!(b.notes.len(), 1);
     assert_ne!(b.notes[0].id, a.project.clip(t, id).unwrap().notes[0].id);
     a.edit(Sync::SEQUENCE, |a| {
-        a.project.clip_mut(t, id).unwrap().length_ticks /= 2
+        a.project.split_midi_clip(t, id, 960).unwrap()
     });
-    assert!(a.project.phrase_group(t, other).is_none());
+    assert!(a.project.linked_copies(other).is_empty());
+}
+
+/// The first prototype kept links inside `song_lab`.
+#[test]
+fn links_saved_by_the_first_prototype_still_follow() {
+    let mut a = DawApp::new();
+    let t = a.project.add_track("Phrase").unwrap();
+    let id = a.project.add_clip(t, "Idea", 0, 3840).unwrap();
+    let note = a.project.add_note(t, id, 60, 90, 0, 480).unwrap();
+    a.lab_action(Action::Place((t, id), 1)).unwrap();
+    let other = a.project.linked_copies(id)[1];
+    let mut json = serde_json::to_value(&a.project).unwrap();
+    let song = json.as_object_mut().unwrap();
+    song.remove("phrase_links");
+    song.insert(
+        "song_lab".into(),
+        serde_json::json!({ "links": [{ "track": t, "clips": [id, other] }] }),
+    );
+    let (opened, notes) = Project::from_json_with_report(&json.to_string()).unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+    a.project = opened;
+    assert_eq!(a.project.linked_copies(id), [id, other]);
+    assert!(
+        !serde_json::to_string(&a.project)
+            .unwrap()
+            .contains("song_lab")
+    );
+    a.edit(Sync::SEQUENCE, |a| {
+        a.project.clip_mut(t, id).unwrap().notes[0].pitch = 64
+    });
+    let copy = a.project.clip(t, other).unwrap().notes[0];
+    assert_eq!(copy.pitch, 64);
+    assert_ne!(copy.id, note);
 }
 
 #[test]
@@ -151,41 +184,6 @@ fn input(p: &Project, (track, c): Pair, samples: Vec<f32>) -> Input {
 }
 
 #[test]
-fn named_comp_recalls_the_original_across_a_later_swipe() {
-    let (mut p, (t, c)) = recording(2);
-    p.audio_clip_mut(t, c).unwrap().takes = ["a.wav", "b.wav"]
-        .into_iter()
-        .map(|path| AudioTake {
-            recording_gaps: vec![],
-            recording_errors: 0,
-            name: path.to_string(),
-            file_path: path.to_string(),
-            offset_secs: 0.,
-        })
-        .collect();
-    record::save_comp(&mut p, t, "First").unwrap();
-    assert!(p.comp_audio_take_range(t, c, 1, 960, 1920));
-    record::save_comp(&mut p, t, "Second").unwrap();
-    let mut p = reopen(&p);
-    record::recall(&mut p, 0, t).unwrap();
-    assert!(
-        p.track(t)
-            .unwrap()
-            .audio_clips
-            .iter()
-            .all(|c| c.active_take == 0)
-    );
-    record::recall(&mut p, 1, t).unwrap();
-    assert!(
-        p.track(t)
-            .unwrap()
-            .audio_clips
-            .iter()
-            .any(|c| c.active_take == 1)
-    );
-}
-
-#[test]
 fn the_tempo_tab_opens_the_beats_of_the_selected_take() {
     let mut a = DawApp::new();
     let (p, (t, c)) = recording(8);
@@ -217,7 +215,7 @@ fn a_new_tempo_keeps_saved_takes_linked_phrases_and_chord_parts() {
     let t = p.add_track("Voice").unwrap();
     let c = p.add_audio_clip(t, "Take", "a.wav", 0, 48_000).unwrap();
     p.audio_clip_mut(t, c).unwrap().takes = ["a.wav", "b.wav"]
-        .map(|path| AudioTake {
+        .map(|path| daw_core::AudioTake {
             recording_gaps: vec![],
             recording_errors: 0,
             name: path.to_owned(),
@@ -225,7 +223,7 @@ fn a_new_tempo_keeps_saved_takes_linked_phrases_and_chord_parts() {
             offset_secs: 0.,
         })
         .to_vec();
-    record::save_comp(p, t, "First").unwrap();
+    let saved = p.save_take_version(t, "First").unwrap();
     let phrase = p.add_track("Phrase").unwrap();
     let first = p.add_clip(phrase, "Idea", 0, 3840).unwrap();
     p.add_note(phrase, first, 60, 90, 7, 480).unwrap();
@@ -266,7 +264,7 @@ fn a_new_tempo_keeps_saved_takes_linked_phrases_and_chord_parts() {
     assert!(copies.iter().all(|c| c.notes[0].pitch == 67));
     let mut p = a.project.clone();
     p.set_audio_clip_take(t, c, 1);
-    record::recall(&mut p, 0, t).unwrap();
+    p.switch_take_version(t, saved, |_| false).unwrap();
     assert_eq!(p.audio_clip(t, c).unwrap().active_take, 0);
 }
 

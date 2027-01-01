@@ -25,7 +25,9 @@ mod note_edit;
 mod performance;
 pub use performance::*;
 mod persistence;
+mod phrase_links;
 mod pitch_inversion;
+pub use phrase_links::{PhraseLink, PhraseNews, Unlinked};
 mod placement;
 pub use placement::{ClipPlacement, TimelineClip};
 mod production;
@@ -41,6 +43,8 @@ pub use song_lab::*;
 pub use split::RangePiece;
 mod take_stack;
 pub use take_stack::ReplacedClips;
+mod take_versions;
+pub use take_versions::*;
 mod time_edit;
 mod track;
 mod tracks;
@@ -198,6 +202,10 @@ pub struct Project {
     /// Optional stable identity for a user-enabled creative journal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal_id: Option<String>,
+    /// MIDI clips that share a phrase. They stay ordinary clips, so a version
+    /// that ignores this still plays all their notes.
+    #[serde(default, skip_serializing_if = "Project::no_phrase_links")]
+    pub phrase_links: Shared<Vec<PhraseLink>>,
     pub name: String,
     /// On-disk schema version (see [`CURRENT_FORMAT_VERSION`]).
     #[serde(default)]
@@ -328,11 +336,17 @@ impl Project {
             return;
         }
         for track in &mut self.tracks {
-            if track.audio_clips.is_empty() && track.frozen.is_none() {
+            if track.audio_clips.is_empty()
+                && track.frozen.is_none()
+                && track.take_versions.saved.is_empty()
+            {
                 continue;
             }
             let track = &mut **track;
             for clip in track.audio_clips.iter_mut().chain(&mut track.frozen) {
+                clip.retime(before, &after, clip.start_tick);
+            }
+            for clip in track.version_clips_mut() {
                 clip.retime(before, &after, clip.start_tick);
             }
         }
@@ -368,6 +382,7 @@ impl Project {
             for audio_clip in track.media_clips() {
                 max_id = max_id.max(audio_clip.id);
             }
+            max_id = max_id.max(track.max_version_id());
             // Plug-in uids come from the same counter: a fresh id must
             // never collide with an existing plug-in's identity.
             for cfg in track.clap_instrument.iter().chain(&track.clap_effects) {
@@ -561,6 +576,7 @@ impl Project {
             patch: SynthPatch::default(),
             filter: FilterParams::default(),
             clips: vec![clip],
+            take_versions: Default::default(),
             audio_clips: Vec::new(),
             frozen: None,
             clap_instrument: None,
@@ -595,6 +611,7 @@ impl Project {
         Self {
             journal_id: None,
             song_lab: Default::default(),
+            phrase_links: Shared::default(),
             name: "OverDAW Starter".to_owned(),
             format_version: CURRENT_FORMAT_VERSION,
             transport: TransportState {

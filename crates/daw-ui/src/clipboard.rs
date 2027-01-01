@@ -35,6 +35,9 @@ pub(crate) struct CopiedClip {
     // Optional so a v2 clipboard from an earlier OverDAW still pastes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     automation: Vec<CopiedLane>,
+    /// The linked phrase the clip was copied from; a paste goes back into it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    phrase: Option<u64>,
 }
 
 /// Use the plug-in identity, not just its slot: a different insert can use
@@ -113,6 +116,11 @@ impl CopiedClip {
             });
         }
         Some(())
+    }
+
+    /// Whether the clip was linked when it was copied.
+    pub(crate) fn was_linked(&self) -> bool {
+        self.phrase.is_some()
     }
 
     pub(crate) fn has_automation(&self) -> bool {
@@ -263,18 +271,23 @@ impl ClipboardItem {
                     (c.start_tick, CopiedClipData::Audio(c))
                 }
             };
-            entries.push((index, start, data));
+            let phrase = match clip {
+                SelectedClip::Midi(id) => project.phrase_of(id),
+                SelectedClip::Audio(_) => None,
+            };
+            entries.push((index, start, data, phrase));
         }
         let top = entries.iter().map(|e| e.0).min()?;
         let first = entries.iter().map(|e| e.1).min()?;
         Some(Self::Clips(
             entries
                 .into_iter()
-                .map(|(index, start, data)| CopiedClip {
+                .map(|(index, start, data, phrase)| CopiedClip {
                     track_offset: index - top,
                     start_offset: start - first,
                     data,
                     automation: Vec::new(),
+                    phrase,
                 })
                 .collect(),
         ))
@@ -677,6 +690,9 @@ fn place_clips(
                 clip.reassign_note_ids(|| project.allocate_id());
                 let selected = SelectedClip::Midi(clip.id);
                 project.tracks[index].clips.push(clip);
+                if let (Some(phrase), SelectedClip::Midi(id)) = (entry.phrase, selected) {
+                    project.rejoin_phrase(phrase, id);
+                }
                 selected
             }
             CopiedClipData::Audio(mut clip) => {
@@ -859,6 +875,80 @@ pub(crate) fn clips_label(project: &Project, clips: &[ClipRef]) -> String {
         }
         _ => count_label(clips.len(), "clip"),
     }
+}
+
+/// How many of `clips` play a linked phrase.
+pub(crate) fn linked_count(project: &Project, clips: &[ClipRef]) -> usize {
+    clips
+        .iter()
+        .filter(|(_, clip)| {
+            matches!(clip, SelectedClip::Midi(id) if !project.linked_copies(*id).is_empty())
+        })
+        .count()
+}
+
+/// [`clips_label`] for copies just made, saying which ones follow a phrase.
+pub(crate) fn copies_label(project: &Project, copies: &[ClipRef]) -> String {
+    let label = clips_label(project, copies);
+    match linked_count(project, copies) {
+        0 => label,
+        n if n == copies.len() => format!("{label} · linked, so edits reach every copy"),
+        n => format!("{label} · {n} linked, so edits reach every copy"),
+    }
+}
+
+/// Sorts the selected MIDI clips into sets that play the same notes: per
+/// track, or across tracks when that is all the selection holds. Only sets
+/// that are not one phrase already are worth linking.
+pub(crate) fn linkable_sets(
+    project: &Project,
+    clips: &[ClipRef],
+) -> Result<Vec<Vec<u64>>, &'static str> {
+    let midi: Vec<(u64, &Clip)> = clips
+        .iter()
+        .filter_map(|&(track, clip)| match clip {
+            SelectedClip::Midi(id) => project.clip(track, id).map(|c| (track, c)),
+            SelectedClip::Audio(_) => None,
+        })
+        .collect();
+    if midi.len() < 2 {
+        return Err("Select two or more MIDI clips to link");
+    }
+    let sets = |same_track: bool| {
+        let mut sets: Vec<Vec<(u64, &Clip)>> = Vec::new();
+        for &(track, clip) in &midi {
+            match sets
+                .iter_mut()
+                .find(|set| (!same_track || set[0].0 == track) && set[0].1.same_phrase(clip))
+            {
+                Some(set) => set.push((track, clip)),
+                None => sets.push(vec![(track, clip)]),
+            }
+        }
+        sets.retain(|set| set.len() > 1);
+        sets
+    };
+    let mut found = sets(true);
+    if found.is_empty() {
+        found = sets(false);
+    }
+    if found.is_empty() {
+        return Err(
+            "These clips play different notes. Use Duplicate Linked to make a copy that follows",
+        );
+    }
+    let found: Vec<Vec<u64>> = found
+        .into_iter()
+        .map(|set| set.into_iter().map(|(_, c)| c.id).collect::<Vec<_>>())
+        .filter(|set| {
+            let linked = project.linked_copies(set[0]);
+            !set.iter().all(|id| linked.contains(id))
+        })
+        .collect();
+    if found.is_empty() {
+        return Err("These clips are linked already");
+    }
+    Ok(found)
 }
 
 /// Result of [`paste_notes`].

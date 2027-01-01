@@ -100,6 +100,7 @@ pub fn unsaved_change(a: &Project, b: &Project) -> bool {
     let Project {
         song_lab,
         journal_id,
+        phrase_links,
         name,
         format_version: _,
         transport,
@@ -131,6 +132,7 @@ pub fn unsaved_change(a: &Project, b: &Project) -> bool {
     } = transport;
     *song_lab != b.song_lab
         || *journal_id != b.journal_id
+        || *phrase_links != b.phrase_links
         || *name != b.name
         || *tracks != b.tracks
         || *next_id != b.next_id

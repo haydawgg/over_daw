@@ -394,6 +394,8 @@ impl TimelineView {
                 if performing {
                     return;
                 }
+                let version =
+                    selected_track_id.and_then(|track| self.versions.playing(project, track));
                 theme::menu_button(ui, Button::new(label).small(), |ui| {
                     ui.set_min_width(230.0);
                     let action =
@@ -419,6 +421,7 @@ impl TimelineView {
                                 None,
                                 &group,
                                 section_time_locked,
+                                version,
                             )
                         } else {
                             ui.weak("Select a clip to edit it.");
@@ -790,7 +793,7 @@ Right-click: set a punch locator or add a marker",
                     ui.spacing_mut().item_spacing.x = 0.0;
                     // Left Track Gutter.
                     ui.vertical(|ui| {
-                        self.draw_gutter(ui, &mut frame, gutter_width, lane_height);
+                        self.draw_gutter(ui, &mut frame, audio_cache, gutter_width, lane_height);
                     });
 
                     // Right Horizontally Scrollable Track Lanes.
@@ -950,6 +953,18 @@ Right-click: set a punch locator or add a marker",
                 actions.push(ClipAction::Split);
             } else if self.selection.len() > 1 && Id::Join.consume(ui.ctx()) {
                 actions.push(ClipAction::Join);
+            } else if let Some(id) = [Id::DuplicateLinked, Id::LinkClips, Id::MakeIndependent]
+                .into_iter()
+                .find(|id| !self.selection.is_empty() && id.pressed(ui))
+            {
+                actions.extend(self.command_action(
+                    id,
+                    ui.ctx(),
+                    project,
+                    *selected_track_id,
+                    *selected_clip,
+                    playhead_tick,
+                ));
             } else if has_selection && Id::MuteClip.pressed(ui) {
                 actions.push(ClipAction::ToggleMute);
             } else if Id::Rename.pressed(ui) {
@@ -1044,6 +1059,7 @@ Right-click: set a punch locator or add a marker",
             self.take_menu = None;
         }
         self.show_take_menu(ui, project, &mut out);
+        self.finish_version_rename(ui, project, &mut out);
         self.show_clip_rename(ui, project, rename_rect, &mut out);
         theme::pane_focus_frame(ui, pane_top, *editor_focus == EditorFocus::Timeline);
         out

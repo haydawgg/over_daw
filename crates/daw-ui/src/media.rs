@@ -810,19 +810,7 @@ pub(crate) fn relink_pcm_paths(
 ) -> usize {
     let new_path = path.to_string_lossy().into_owned();
 
-    for clip in project
-        .tracks
-        .iter_mut()
-        .filter(|track| {
-            track
-                .all_media_paths()
-                .any(|media| Path::new(media) == previous)
-        })
-        .flat_map(|track| {
-            let track = &mut **track;
-            track.audio_clips.iter_mut().chain(&mut track.frozen)
-        })
-    {
+    let relink = |clip: &mut daw_core::AudioClip| {
         if Path::new(&clip.file_path) == previous {
             clip.file_path = new_path.clone();
             // Refresh a stale/absent duration against
@@ -840,6 +828,19 @@ pub(crate) fn relink_pcm_paths(
                 take.file_path = new_path.clone();
             }
         }
+    };
+    for track in project.tracks.iter_mut().filter(|track| {
+        track
+            .all_media_paths()
+            .any(|media| Path::new(media) == previous)
+    }) {
+        let track = &mut **track;
+        track
+            .audio_clips
+            .iter_mut()
+            .chain(&mut track.frozen)
+            .for_each(relink);
+        track.version_clips_mut().for_each(relink);
     }
     // Sampler / drum rack references point at the same missing file: relink
     // them too.

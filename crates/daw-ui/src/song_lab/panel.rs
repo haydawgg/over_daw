@@ -65,13 +65,9 @@ impl Lab {
                     .and_then(|t| p.track(t))
                     .map_or("No selected track", |t| t.name.as_str()),
             );
-            if let Some((t, c)) = midi
-                && let Some(group) = p.phrase_group(t, c)
-            {
-                ui.colored_label(
-                    theme::role::accent(),
-                    format!("Linked × {}", group.clips.len()),
-                );
+            let copies = midi.map_or(0, |(_, c)| p.linked_copies(c).len());
+            if copies > 0 {
+                ui.colored_label(theme::role::accent(), format!("Linked × {copies}"));
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -80,7 +76,6 @@ impl Lab {
                 (Tab::Links, "Phrases"),
                 (Tab::Sounds, "Sounds"),
                 (Tab::Follow, "Rhythm"),
-                (Tab::Comps, "Comps"),
                 (Tab::Tempo, "Tempo"),
                 (Tab::Pitch, "Pitch"),
             ] {
@@ -95,7 +90,6 @@ impl Lab {
             Tab::Links => self.links(ui, p, midi),
             Tab::Sounds => self.sounds(ui, track),
             Tab::Follow => self.follow(ui, p, midi),
-            Tab::Comps => self.comps(ui, p, track),
             Tab::Tempo => Self::tempo(ui, audio),
             Tab::Pitch => self.pitch(ui, audio),
         };
@@ -177,7 +171,7 @@ impl Lab {
         title(
             ui,
             "Linked phrases",
-            "Select a MIDI clip or step pattern. Note edits follow every linked placement. Trims, conflicting edits and shape changes break the link.",
+            "Select a MIDI clip or step pattern. Note edits follow every linked copy. The arrangement's clip menu links clips too, and Make Independent there or here frees one.",
         );
         let (t, c) = pair?;
         let clip = p.clip(t, c)?;
@@ -186,16 +180,16 @@ impl Lab {
         if primary(ui, "Place linked") {
             return Some(Action::Place((t, c), self.destination));
         }
-        if let Some(group) = p.phrase_group(t, c) {
+        let copies = p.linked_copies(c);
+        if !copies.is_empty() {
             let meter = p.signature_map();
-            let bars: Vec<_> = group
-                .clips
-                .iter()
-                .filter_map(|&id| p.clip(t, id))
+            let clips = p.tracks.iter().flat_map(|t| &t.clips);
+            let bars: Vec<_> = clips
+                .filter(|clip| copies.contains(&clip.id))
                 .map(|c| (meter.bar_index(c.start_tick) + 1).to_string())
                 .collect();
             ui.label(format!("Linked bars  ·  {}", bars.join(", ")));
-            if ui.button("Make unique").clicked() {
+            if ui.button("Make Independent").clicked() {
                 return Some(Action::Unique((t, c)));
             }
         }
@@ -291,42 +285,6 @@ impl Lab {
             }
         }
         None
-    }
-
-    fn comps(&mut self, ui: &mut Ui, p: &Project, track: Option<u64>) -> Option<Action> {
-        title(
-            ui,
-            "Named vocal comps",
-            "Save all active audio take choices on the selected track. Swipe a different take in the timeline, then recall a version here.",
-        );
-        let track = track?;
-        ui.add(
-            egui::TextEdit::singleline(&mut self.name)
-                .char_limit(40)
-                .hint_text("Name this comp"),
-        );
-        if primary(ui, "Save comp") {
-            return Some(Action::Save(track, self.name.clone()));
-        }
-        let mut action = None;
-        for (i, c) in p
-            .song_lab
-            .comps
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.track == track)
-        {
-            ui.horizontal(|ui| {
-                if ui.button("Recall").clicked() {
-                    action = Some(Action::Recall(i, track));
-                }
-                ui.label(format!("{}  ·  {} stacks", c.name, c.choices.len()));
-                if ui.small_button("Forget").clicked() {
-                    action = Some(Action::Forget(i));
-                }
-            });
-        }
-        action
     }
 
     fn tempo(ui: &mut Ui, audio: Option<Pair>) -> Option<Action> {

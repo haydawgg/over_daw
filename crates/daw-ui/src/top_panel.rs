@@ -179,6 +179,14 @@ impl DawApp {
                             self.command_item(ui, id, ui_time);
                         }
                         ui.separator();
+                        for id in [
+                            Id::DuplicateLinked,
+                            Id::LinkClips,
+                            Id::MakeIndependent,
+                        ] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        ui.separator();
                         for id in [Id::Split, Id::Join, Id::Rename] {
                             self.command_item(ui, id, ui_time);
                         }

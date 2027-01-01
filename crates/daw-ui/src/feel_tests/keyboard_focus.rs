@@ -423,3 +423,23 @@ fn audio_editor_delete_removes_linked_microphones_in_one_edit() {
     assert!(w.app.project.audio_clip(track, clip).is_some());
     assert!(w.app.project.audio_clip(room, other).is_some());
 }
+
+#[test]
+fn f11_switches_full_screen_even_over_the_first_audio_setup() {
+    let mut w = Window::new(1280., 800.);
+    let switched = |w: &mut Window| {
+        w.step(key_stroke(Key::F11));
+        w.window_commands
+            .contains(&egui::ViewportCommand::Fullscreen(true))
+    };
+    assert!(switched(&mut w));
+    w.app.layout.show_audio_settings = true;
+    w.settle();
+    assert!(switched(&mut w));
+    // A rebound letter must still be text while someone types.
+    w.app.layout.show_audio_settings = false;
+    w.settle();
+    w.step(modified_key(Key::K, Modifiers::COMMAND));
+    w.settle();
+    assert!(!switched(&mut w));
+}

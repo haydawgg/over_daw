@@ -27,10 +27,7 @@ fn media_sources(project: &Project) -> Vec<PathBuf> {
     project
         .tracks
         .iter()
-        .flat_map(|track| track.media_clips())
-        .flat_map(|clip| {
-            std::iter::once(&clip.file_path).chain(clip.takes.iter().map(|take| &take.file_path))
-        })
+        .flat_map(|track| track.all_media_paths())
         .map(PathBuf::from)
         // Sampler / drum rack sample files are project media too.
         .chain(
@@ -53,13 +50,7 @@ fn remap_media(project: &mut Project, mapping: &[(PathBuf, PathBuf)]) {
         }
     };
     for track in &mut project.tracks {
-        let track = &mut **track;
-        for clip in track.audio_clips.iter_mut().chain(&mut track.frozen) {
-            rewrite(&mut clip.file_path);
-            for take in &mut clip.takes {
-                rewrite(&mut take.file_path);
-            }
-        }
+        track.for_each_media_path(rewrite);
     }
     daw_engine::sample_refs::remap_project_sample_paths(project, |reference| {
         mapping.get(Path::new(reference)).cloned()

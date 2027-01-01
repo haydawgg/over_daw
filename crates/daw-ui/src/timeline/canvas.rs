@@ -367,6 +367,7 @@ impl TimelineView {
                 && !frozen
             {
                 let group = self.selection.clone();
+                let version = self.versions.playing(project, track_id);
                 lane_resp.context_menu(|ui| {
                     if let Some(action) = clip_menu(
                         ui,
@@ -379,6 +380,7 @@ impl TimelineView {
                         self.range_paste_destination(project),
                         &group,
                         frame.section_time_locked,
+                        version,
                     ) {
                         actions.push(action);
                     }
@@ -522,6 +524,7 @@ impl TimelineView {
             }
             // Paint MIDI clips in this track.
             for clip in &project.tracks[track_idx].clips {
+                let copies = project.linked_copies(clip.id);
                 let cr = clip_rect(lane_rect, clip.start_tick, clip.length_ticks, px_per_tick);
                 let selected = self
                     .selection
@@ -531,7 +534,7 @@ impl TimelineView {
                     cr,
                     track_id,
                     SelectedClip::Midi(clip.id),
-                    &clip.name,
+                    &linked_name(&clip.name, copies.len()),
                     selected_track_id,
                     selected_clip,
                     editor_focus,
@@ -621,10 +624,17 @@ impl TimelineView {
                 {
                     frame.rename_rect = Some(header_rect.intersect(lp.clip_rect()));
                 }
+                // The copies of the selected clip's phrase stand out.
+                let title_rect = if copies.is_empty() {
+                    header_rect
+                } else {
+                    let same = matches!(*selected_clip, Some(SelectedClip::Midi(id)) if copies.contains(&id));
+                    paint_link_mark(&lp, header_rect, same)
+                };
                 // The note preview already says "MIDI"; the header is for the name.
                 let title = format!("{}{}", if clip.muted { "[Muted] " } else { "" }, clip.name);
                 if !short_clip(cr) {
-                    paint_clip_title(&lp, header_rect, title.clone(), None);
+                    paint_clip_title(&lp, title_rect, title.clone(), None);
                 }
                 if clip.takes.len() > 1 {
                     let rect = paint_take_pill(&lp, cr, clip.takes.len(), clip.active_take);
@@ -640,7 +650,7 @@ impl TimelineView {
                     lerp_color(track_accent, theme::palette::HIGHLIGHT, 0.72),
                 );
                 if short_clip(cr) {
-                    paint_clip_title(&lp, header_rect, title, Some(fill));
+                    paint_clip_title(&lp, title_rect, title, Some(fill));
                 }
                 if clip.looped {
                     paint_loop_dividers(&lp, cr, clip.length_ticks, clip.loop_cycle_ticks());
@@ -977,6 +987,18 @@ impl TimelineView {
                 // that take into the clip over the range.
                 if self.expanded_takes.contains(&track_id) {
                     let track = &project.tracks[track_idx];
+                    if versions::has_row(track) {
+                        let (row, action) = self.version_canvas_row(
+                            ui,
+                            project,
+                            track,
+                            canvas_width,
+                            audio_cache,
+                            frame.section_time_locked,
+                        );
+                        lanes_bottom = row.bottom();
+                        actions.extend(action.map(|a| ClipAction::Version(track_id, a)));
+                    }
                     let take_count = track
                         .clips
                         .iter()
@@ -1083,28 +1105,47 @@ impl TimelineView {
                                 }
                             }
                             // Swipe-comp on drag release; plain click activates the take.
-                            let drag_range = if sub_resp.dragged() || sub_resp.drag_stopped() {
-                                let origin = ui.input(|i| i.pointer.press_origin());
-                                let current = sub_resp
-                                    .interact_pointer_pos()
-                                    .or_else(|| ui.input(|i| i.pointer.latest_pos()));
-                                match (origin, current) {
-                                    (Some(a), Some(b)) => {
-                                        let t0 = meter.floor(
-                                            pointer_tick(a, sub_rect, px_per_tick),
-                                            self.snap,
-                                        );
-                                        let t1 = meter.floor(
-                                            pointer_tick(b, sub_rect, px_per_tick),
-                                            self.snap,
-                                        );
-                                        Some((t0.min(t1), t0.max(t1)))
-                                    }
-                                    _ => None,
-                                }
-                            } else {
-                                None
-                            };
+                            // The pointer forgets where it was pressed on release, so
+                            // the swipe remembers it.
+                            if sub_resp.drag_started() {
+                                self.take_swipe = ui
+                                    .input(|i| i.pointer.press_origin())
+                                    .map(|at| (track_id, pointer_tick(at, sub_rect, px_per_tick)));
+                            }
+                            let drag_range = self
+                                .take_swipe
+                                .filter(|(track, _)| {
+                                    *track == track_id
+                                        && (sub_resp.dragged() || sub_resp.drag_stopped())
+                                })
+                                .zip(sub_resp.interact_pointer_pos())
+                                .map(|((_, from), at)| {
+                                    let from = meter.snap(from, self.snap);
+                                    let to = meter
+                                        .snap(pointer_tick(at, sub_rect, px_per_tick), self.snap);
+                                    (from.min(to), from.max(to))
+                                });
+                            if let Some((t0, t1)) = drag_range {
+                                let x = |tick: u64| sub_rect.left() + tick as f32 * px_per_tick;
+                                let swiped = egui::Rect::from_x_y_ranges(
+                                    x(t0)..=x(t1).max(x(t0) + 1.0),
+                                    sub_rect.y_range(),
+                                );
+                                lp.rect_filled(
+                                    swiped,
+                                    0.0,
+                                    theme::role::accent().gamma_multiply(0.18),
+                                );
+                                lp.rect_stroke(
+                                    swiped,
+                                    0.0,
+                                    egui::Stroke::new(1.0, theme::role::accent()),
+                                    egui::StrokeKind::Inside,
+                                );
+                            }
+                            if sub_resp.drag_stopped() {
+                                self.take_swipe = None;
+                            }
                             if sub_resp.drag_stopped()
                                 && let Some((t0, t1)) = drag_range
                                 && t1 > t0

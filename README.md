@@ -29,11 +29,13 @@ The installers aren't signed yet, so your computer warns you the first time:
 - **macOS** says it can't check the app. Open **System Settings → Privacy & Security** and choose
   **Open Anyway**.
 
-This release is [OverDAW 1.3.0](docs/releases/1.3.0.md).
+This release is [OverDAW 1.4.0](docs/releases/1.4.0.md).
 
 ## Check your sound
 
-The first time you open OverDAW, it asks you to set up audio.
+OverDAW fills your screen when it opens. Press **F11** to use it in a window instead.
+
+The first time you open it, it asks you to set up audio.
 
 1. Pick your speakers, headphones or audio interface beside **Output**.
 2. Click **Play test sound**. If you hear it, click **Continue**.
@@ -116,7 +118,8 @@ computer, choose **File → Collect All Media & Save…** so its folder holds ev
    and metronome.
 
 Recording over a clip keeps the old one as an earlier take. Click the **Take** label on the clip to
-switch between them.
+see them all, and drag across one to use it there. **Save as A** keeps that choice, so you can try
+[another version](docs/using-overdaw.md#versions-of-a-vocal) and come back.
 
 No keyboard? Click the piano icon at the top and play with your mouse, or switch on **Computer Keys**
 to play with your letters. If you play something good without recording, **Transport → Capture Recent
@@ -157,7 +160,8 @@ uses them, right-click each of those tracks and choose **Bounce in Place** first
 afterwards.
 
 You can also connect an AI app of your own. That's off until you choose **Setup → Allow AI clients**,
-and you decide whether it can look, suggest or edit. See the [Co-Producer guide](docs/mcp/README.md).
+and you decide whether it can look, suggest or edit. Letting it hear short excerpts of your song, or
+see pictures of the sound, takes a separate switch that starts off. See the [Co-Producer guide](docs/mcp/README.md).
 
 ## Play sections live
 
@@ -167,8 +171,8 @@ position. See [Sound Field and Cue Desk](docs/live-views/README.md).
 
 ## Choose a look
 
-**View → Appearance…** has five themes and a choice of accent color. **View → Zoom In** makes
-everything larger.
+**View → Appearance…** has five themes and a choice of accent color. **View → Interface Size →
+Zoom In** makes everything larger.
 
 ![The five themes: Midnight, Graphite, Ember, Pine and Plum](docs/images/themes.webp)
 
@@ -190,6 +194,7 @@ On a Mac, use **⌘** for Ctrl and **⌥** for Alt.
 | **/** | Loop on or off |
 | **Ctrl+K** | Find any command by name |
 | **F1** | See every shortcut, and change them |
+| **F11** | Full screen on or off |
 
 ## If something goes wrong
 
@@ -211,7 +216,7 @@ happened and which computer you use.
 - [Patterns, step by step](docs/pattern-desk/README.md)
 - [A tour of the main screens](docs/studio-workflow/README.md)
 - [Saving and recovery](docs/saving-and-recovery.md)
-- [What's new in 1.3.0](docs/releases/1.3.0.md)
+- [What's new in 1.4.0](docs/releases/1.4.0.md)
 
 Want to build OverDAW or change its code? See [Building and developing OverDAW](docs/development.md).
 

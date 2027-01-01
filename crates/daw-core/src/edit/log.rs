@@ -1,7 +1,7 @@
 //! [`EditLog`]: the rules for turning project edits into undo steps.
 
 use super::{EditSync, UndoHistory, undoable_change, unsaved_change};
-use crate::model::Project;
+use crate::model::{PhraseNews, Project};
 
 /// Names the surface that owns a continuous plug-in parameter gesture (a
 /// plug-in window slider, an inline device knob, a MIDI Learn controller
@@ -129,6 +129,7 @@ struct Batch {
 /// | Undo/Redo during a drag | the drag is recorded first, as if released |
 /// | Knob gesture or tool change during a drag | part of the drag's step |
 /// | Drag and batch overlapping | steps land in the order they started |
+/// | Edit to one copy of a linked phrase | the other copies follow in the same step |
 #[derive(Debug, Clone)]
 pub struct EditLog {
     history: UndoHistory,
@@ -145,6 +146,8 @@ pub struct EditLog {
     drag_since: u64,
     saved: Option<Project>,
     dirty: bool,
+    /// What edits since the last look did to linked phrases.
+    phrase_news: PhraseNews,
 }
 
 impl Default for EditLog {
@@ -185,6 +188,7 @@ impl EditLog {
             drag_since: 0,
             saved: None,
             dirty: false,
+            phrase_news: PhraseNews::default(),
         }
     }
 
@@ -272,8 +276,9 @@ impl EditLog {
         self.last_edit_rejected = false;
         // Chain edits only mutate chains: references re-derive their slots
         // from stable plug-in uids here (and drop when their plug-in left).
-        project.sync_phrase_links(before);
+        let news = project.follow_linked_phrases(before);
         project.normalize_derived_state();
+        project.carry_take_versions(before);
         if !undoable_change(before, project) {
             return CommitOutcome::Unchanged;
         }
@@ -282,6 +287,7 @@ impl EditLog {
         {
             return CommitOutcome::Rejected(err);
         }
+        self.phrase_news.merge(news);
         // A take can finish between two frames of the same fader drag.
         // Split the drag at this real edit: undo walks back the movement
         // after landing, the take, then the movement before landing.
@@ -354,14 +360,28 @@ impl EditLog {
     ) -> Option<String> {
         // Widget edits (device chain, mixer inserts) may have changed a
         // chain or created references this frame.
-        project.sync_phrase_links(before);
+        let news = project.follow_linked_phrases(before);
         project.normalize_derived_state();
+        project.carry_take_versions(before);
         self.last_edit_rejected = false;
-        if unsaved_change(before, project) {
-            self.reject_if_over_budget(before, project)
-        } else {
-            None
+        if unsaved_change(before, project)
+            && let Some(err) = self.reject_if_over_budget(before, project)
+        {
+            return Some(err);
         }
+        self.phrase_news.merge(news);
+        None
+    }
+
+    /// Adds news to tell the user, on top of what later edits do.
+    pub fn note_phrase_news(&mut self, news: PhraseNews) {
+        self.phrase_news.merge(news);
+    }
+
+    /// Takes what edits did to linked phrases since the last call, so the
+    /// host can tell the user.
+    pub fn take_phrase_news(&mut self) -> PhraseNews {
+        std::mem::take(&mut self.phrase_news)
     }
 
     /// Starts a UI frame: `before` is the pre-edit project if the frame's

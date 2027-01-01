@@ -136,7 +136,7 @@ impl LiveHostBackend for TestHost {
         let before = self.project.clone();
         let mut focus = None;
         match f(&mut self.project, &mut focus) {
-            Ok(val) => {
+            Ok(mut val) => {
                 // The same commit the live host uses: one labeled step, no
                 // step for a no-op, and the whole edit rolled back when it
                 // would make the project unsaveable.
@@ -150,6 +150,7 @@ impl LiveHostBackend for TestHost {
                     return Err(err);
                 }
                 self.last_sync = sync;
+                super::add_phrase_news(&mut val, &self.edits.take_phrase_news());
                 Ok(val)
             }
             Err(err) => {
@@ -2188,6 +2189,7 @@ fn linked_audio_move_previews_and_moves_both_mics_or_changes_neither() {
 
 mod audit_fixes;
 mod coproducer_fixes;
+mod linked_phrases;
 mod musical_integrity;
 
 mod timeline_audio;

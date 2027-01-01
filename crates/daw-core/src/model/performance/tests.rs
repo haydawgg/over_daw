@@ -532,3 +532,58 @@ fn beats_that_cannot_be_a_tempo_are_refused() {
         .is_err()
     );
 }
+
+#[test]
+fn saved_versions_follow_the_new_tempo() {
+    let mut p = Project::demo_4bar();
+    p.tracks.clear();
+    let t = p.add_track("Lead").unwrap();
+    for file in ["a.wav", "b.wav"] {
+        let id = p.add_audio_clip(t, "Lead", file, 0, 8 * 3840).unwrap();
+        p.replace_audio_under(t, id);
+    }
+    let pick = |p: &mut Project, from: u64, to: u64| {
+        let id = p.tracks[0]
+            .audio_clips
+            .iter()
+            .find(|c| c.start_tick <= from && to <= c.end_tick())
+            .unwrap()
+            .id;
+        assert!(p.comp_audio_take_range(t, id, 0, from, to));
+    };
+    pick(&mut p, 3840, 2 * 3840);
+    let a = p.save_take_version(t, "A").unwrap();
+    pick(&mut p, 4 * 3840, 5 * 3840);
+    let b = p.save_take_version(t, "B").unwrap();
+    let moments = |p: &Project| -> Vec<(i64, String)> {
+        let map = p.tempo_map();
+        p.tracks[0]
+            .audio_clips
+            .iter()
+            .map(|c| {
+                let ms = map.tick_to_seconds(c.start_tick) * 1000.0;
+                (ms.round() as i64, c.file_path.clone())
+            })
+            .collect()
+    };
+    let mut on_a = p.clone();
+    on_a.switch_take_version(t, a, |_| false).unwrap();
+
+    let plan = p.plan_tempo(&follow(&played(0.3, 93.0, 24)), 0.0).unwrap();
+    p.apply_tempo_plan(&plan).unwrap();
+    assert_eq!(p.playing_take_version(t), Some((b, false)));
+    p.switch_take_version(t, a, |_| false).unwrap();
+    let shift = (plan.shift_secs * 1000.0).round() as i64;
+    let near = |x: &[(i64, String)], y: &[(i64, String)]| {
+        x.len() == y.len()
+            && x.iter()
+                .zip(y)
+                .all(|(x, y)| x.1 == y.1 && (x.0 - shift - y.0).abs() <= 2)
+    };
+    assert!(
+        near(&moments(&p), &moments(&on_a)),
+        "{:?} {:?} {shift}",
+        moments(&p),
+        moments(&on_a)
+    );
+}

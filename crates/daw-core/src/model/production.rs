@@ -160,6 +160,34 @@ impl Project {
                     draft.split_audio_clip(track.id, id, cut).ok_or(refused)?;
                 }
             }
+            let mut next_id = draft.next_id.max(1);
+            let mut allocate = || {
+                let id = next_id;
+                next_id = next_id.saturating_add(1);
+                id
+            };
+            let row = draft.track_mut(track.id).expect("draft is a clone of self");
+            row.change_version_clips(|clips| {
+                let cut_up = [a, b, c].into_iter().fold(clips, |clips, cut| {
+                    clips
+                        .into_iter()
+                        .flat_map(|x| {
+                            if x.start_tick < cut && cut < x.end_tick() {
+                                Self::split_audio_at(&mut allocate, &x, cut, &tempo)
+                            } else {
+                                vec![x]
+                            }
+                        })
+                        .collect()
+                });
+                let mut moved: Vec<AudioClip> = cut_up;
+                for x in &mut moved {
+                    x.start_tick = shift(x.start_tick);
+                }
+                moved.sort_by_key(|x| x.start_tick);
+                moved
+            });
+            draft.next_id = next_id;
         }
         let lane = |l: &mut AutomationLane| {
             if l.points.is_empty() {

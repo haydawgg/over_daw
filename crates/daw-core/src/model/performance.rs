@@ -323,15 +323,15 @@ impl Project {
             .collect();
         self.tracks
             .iter()
-            .flat_map(|track| track.clips.iter().map(|clip| (track.id, clip)))
-            .filter(|(track, clip)| {
+            .flat_map(|track| &track.clips)
+            .filter(|clip| {
                 others == OtherParts::OnBars
                     || clip.pattern.is_some()
                     || clip.looped
                     || written.contains(&clip.id)
-                    || self.phrase_group(*track, clip.id).is_some()
+                    || self.phrase_of(clip.id).is_some()
             })
-            .map(|(_, clip)| clip.id)
+            .map(|clip| clip.id)
             .collect()
     }
 
@@ -435,6 +435,9 @@ impl Project {
                 frozen.follow_tempo = false;
             }
             for clip in track.audio_clips.iter_mut().chain(&mut track.frozen) {
+                time.move_audio(clip);
+            }
+            for clip in track.version_clips_mut() {
                 time.move_audio(clip);
             }
             for clip in &mut track.clips {

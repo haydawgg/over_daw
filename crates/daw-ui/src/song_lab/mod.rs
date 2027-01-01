@@ -31,7 +31,6 @@ enum Tab {
     Links,
     Sounds,
     Follow,
-    Comps,
     Tempo,
     Pitch,
 }
@@ -48,7 +47,6 @@ pub(super) struct Lab {
     guide: Option<Pair>,
     kick: bool,
     strength: u8,
-    name: String,
     job: Option<mpsc::Receiver<Result<Scan, &'static str>>>,
     scan: Option<Scan>,
     selected: usize,
@@ -70,7 +68,6 @@ impl Default for Lab {
             guide: None,
             kick: true,
             strength: 85,
-            name: String::new(),
             job: None,
             scan: None,
             selected: 0,
@@ -96,9 +93,6 @@ enum Action {
     Follow(arrange::Groove),
     Print(Harmony),
     Detach,
-    Save(u64, String),
-    Recall(usize, u64),
-    Forget(usize),
     Scan(Pair),
     Tempo,
     Tune,
@@ -238,8 +232,8 @@ impl DawApp {
                 return Ok("Check the beats before you set the tempo.");
             }
             Action::Place(..) | Action::Unique(..) | Action::Follow(_) => Sync::SEQUENCE,
-            Action::Recall(..) | Action::Tune => Sync::AUDIO,
-            Action::Save(..) | Action::Forget(_) | Action::Detach => Sync::NONE,
+            Action::Tune => Sync::AUDIO,
+            Action::Detach => Sync::NONE,
             _ => Sync::TRACKS,
         };
         let result = self.edit(sync, |app| {
@@ -249,8 +243,8 @@ impl DawApp {
                     arrange::link(&mut p, pair, bar)?;
                     "Placed a linked clip. Edit notes in either copy."
                 }
-                Action::Unique((t, c)) => {
-                    p.make_unique(t, c);
+                Action::Unique((_, c)) => {
+                    p.make_independent(c);
                     "This clip now edits independently."
                 }
                 Action::New(role) => {
@@ -276,18 +270,6 @@ impl DawApp {
                 Action::Detach => {
                     p.song_lab.harmony = None;
                     "Kept both parts as ordinary MIDI. The lane is free."
-                }
-                Action::Save(t, name) => {
-                    record::save_comp(&mut p, t, &name)?;
-                    "Saved the active take choices."
-                }
-                Action::Recall(i, t) => {
-                    record::recall(&mut p, i, t)?;
-                    "Restored the take choices."
-                }
-                Action::Forget(i) => {
-                    p.song_lab.comps.remove(i);
-                    "Removed the saved choices. Audio is unchanged."
                 }
                 Action::Tune => {
                     let scan = app.lab.scan.as_ref().ok_or("Scan the recording first.")?;

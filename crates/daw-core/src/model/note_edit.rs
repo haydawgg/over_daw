@@ -937,6 +937,9 @@ impl Project {
         joined.looped = false;
         joined.loop_length_ticks = None;
         self.next_id = self.next_id.max(nid);
+        // The joined clip holds more than its phrase did. The copies of that
+        // phrase stay as they are.
+        self.make_independent(keep);
         Some(keep)
     }
 

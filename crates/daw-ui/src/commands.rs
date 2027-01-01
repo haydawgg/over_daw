@@ -172,6 +172,9 @@ commands! {
     EditClip, Arrangement, "Edit Clip", plain(Key::Enter);
     RepeatToLoopEnd, Arrangement, "Repeat Clips to Loop End";
     MakeVariation, Arrangement, "Make Variation", alt(Key::V);
+    DuplicateLinked, Arrangement, "Duplicate Linked", alt(Key::D);
+    LinkClips, Arrangement, "Link Matching Clips";
+    MakeIndependent, Arrangement, "Make Linked Clips Independent";
     LoopPattern, Arrangement, "Loop Pattern";
     LoopSelection, Arrangement, "Loop Selection", cmd(Key::L);
     Split, Arrangement, "Split at Playhead", cmd(Key::E);
@@ -624,6 +627,9 @@ impl DawApp {
             | LoopSelection
             | Split
             | Join
+            | DuplicateLinked
+            | LinkClips
+            | MakeIndependent
             | MuteClip
             | InsertSilence
             | DeleteTime
@@ -1060,7 +1066,16 @@ impl DawApp {
 fn is_clip_command(id: CommandId) -> bool {
     matches!(
         id,
-        ReverseAudio | NormalizeAudio | LoopClip | MuteClip | RepeatToLoopEnd | Split | Join
+        ReverseAudio
+            | NormalizeAudio
+            | LoopClip
+            | MuteClip
+            | RepeatToLoopEnd
+            | Split
+            | Join
+            | DuplicateLinked
+            | LinkClips
+            | MakeIndependent
     )
 }
 fn is_track_command(id: CommandId) -> bool {
