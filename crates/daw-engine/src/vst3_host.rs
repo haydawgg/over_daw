@@ -144,6 +144,9 @@ pub(crate) struct Vst3Audio {
     /// What an unrouted sidechain hears; never written.
     silence: Vec<f32>,
     midi_channel: u8,
+    /// Whether the plug-in has an event input. Most effects have none, and a
+    /// block that carries an event for a missing input is refused.
+    takes_events: bool,
     sample_rate: f64,
     bypassed: bool,
     failed: bool,
@@ -452,6 +455,11 @@ pub(crate) fn load(spec: &LoadSpec) -> Result<(Vst3Main, Box<Vst3Audio>, LoadRep
         .zip(&scales)
         .map(|(param, &(id, scale))| (id, (scale, param.value, 0.0)))
         .collect();
+    let takes_events = hosted
+        .event_ports()
+        .unwrap_or_default()
+        .iter()
+        .any(|port| port.direction == AudioDirection::Input);
     let audio = Box::new(Vst3Audio {
         processor: hosted.processor(),
         role: spec.role,
@@ -462,6 +470,7 @@ pub(crate) fn load(spec: &LoadSpec) -> Result<(Vst3Main, Box<Vst3Audio>, LoadRep
         mono_side: vec![0.0; crate::MAX_BLOCK_FRAMES],
         silence: vec![0.0; crate::MAX_BLOCK_FRAMES],
         midi_channel: spec.midi_channel,
+        takes_events,
         sample_rate,
         bypassed: false,
         failed: false,
@@ -696,6 +705,9 @@ impl Vst3Audio {
                     }
                 }
             }
+        }
+        if !self.takes_events {
+            self.events.clear();
         }
         self.automation.sort_by_key(|change| change.offset);
         self.events.sort_by_offset();
