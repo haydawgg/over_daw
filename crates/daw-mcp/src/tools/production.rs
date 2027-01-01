@@ -275,6 +275,12 @@ pub(super) fn clips(
                 if let Some(v) = a.get(key) {
                     *dest = if v == 0 {
                         0
+                    } else if key == "fade_out" {
+                        crate::music::parse_duration_ending_at(
+                            v,
+                            &meter,
+                            start.saturating_add(len),
+                        )?
                     } else {
                         parse_duration(v, &meter, start)?
                     };
