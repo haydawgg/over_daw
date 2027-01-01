@@ -64,6 +64,7 @@ impl Project {
         // Older files have no plug-in uids: assign them and bind every lane,
         // modulator target and MIDI mapping to the plug-in at its slot.
         self.normalize_derived_state();
+        notes.extend(self.adopt_named_comps());
         // Format 3: legacy master Delay/Reverb switches become rack plug-ins.
         // Inserted after references are bound (so existing inserts keep
         // their automation), then normalized for uids and slots.
@@ -296,6 +297,7 @@ impl Project {
             for audio_clip in track.media_clips() {
                 max_id = max_id.max(audio_clip.id);
             }
+            max_id = max_id.max(track.max_version_id());
         }
         for marker in &self.markers {
             max_id = max_id.max(marker.id);
@@ -808,6 +810,9 @@ impl Project {
             for clip in &mut track.audio_clips {
                 repaired += sanitize_audio_clip(clip);
             }
+            for clip in track.version_clips_mut() {
+                repaired += sanitize_audio_clip(clip);
+            }
             if let Some(frozen) = &mut track.frozen {
                 repaired += sanitize_audio_clip(frozen);
             }
@@ -940,6 +945,7 @@ fn fallback_instrument_track(id: u64) -> Track {
         filter: FilterParams::default(),
         clips: Vec::new(),
         audio_clips: Vec::new(),
+        take_versions: Default::default(),
         frozen: None,
         clap_instrument: None,
         clap_effects: Vec::new(),
@@ -1007,6 +1013,13 @@ fn repair_track(
     }
     for audio_clip in track.audio_clips.iter_mut().chain(&mut track.frozen) {
         repair_audio_clip(audio_clip, ids, loaded_format, tempo);
+    }
+    if !track.take_versions.saved.is_empty() {
+        // Saved clips share IDs with the clips they were copied from.
+        for clip in track.version_clips_mut() {
+            repair_audio_clip(clip, &mut IdRepairer::default(), loaded_format, tempo);
+        }
+        track.take_versions.tidy();
     }
     counts.orphan_param_lanes += repair_track_plugins(track);
     apply_track_kind_rules(track);
@@ -1523,6 +1536,7 @@ fn apply_track_kind_rules(track: &mut Track) {
         // Returns take their input from sends only.
         track.clips.clear();
         track.audio_clips.clear();
+        track.take_versions = Default::default();
         track.frozen = None;
         track.clap_instrument = None;
         track.armed = false;
@@ -1534,6 +1548,7 @@ fn apply_track_kind_rules(track: &mut Track) {
         // mute and volume (and volume lane) scale its members.
         track.clips.clear();
         track.audio_clips.clear();
+        track.take_versions = Default::default();
         track.frozen = None;
         track.clap_instrument = None;
         track.clap_effects.clear();
@@ -1554,6 +1569,7 @@ fn apply_track_kind_rules(track: &mut Track) {
         // (inserts and sends stay).
         track.clips.clear();
         track.audio_clips.clear();
+        track.take_versions = Default::default();
         track.frozen = None;
         track.clap_instrument = None;
         track.armed = false;

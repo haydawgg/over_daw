@@ -1,108 +1,10 @@
 use super::*;
 use crate::tuner::{TunerReading, detect_pitch};
-use daw_core::{
-    AudioClip, DecodedAudio, TempoMap, TempoPoint,
-    model::{NamedComp, TakeChoice},
-};
+use daw_core::{AudioClip, DecodedAudio, TempoMap, TempoPoint};
 use daw_transcribe::{
     AudioBuffer, extract_tempo_points, ingest::resample, transcribe::estimate_tempo_and_phase,
 };
 use std::sync::Arc;
-
-pub(super) fn save_comp(p: &mut Project, track: u64, name: &str) -> Result<(), &'static str> {
-    let name = name.trim();
-    if name.is_empty() || name.len() > 160 || p.song_lab.comps.len() >= 32 {
-        return Err("Enter a short name. Up to 32 comps per project.");
-    }
-    if p.song_lab
-        .comps
-        .iter()
-        .any(|c| c.track == track && c.name == name)
-    {
-        return Err("Choose another name.");
-    }
-    let t = p
-        .track(track)
-        .filter(|t| t.accepts_clips() && t.edit_group == 0)
-        .ok_or("Choose an ungrouped, unfrozen track.")?;
-    let mut choices = Vec::new();
-    for c in t.audio_clips.iter().filter(|c| c.takes.len() > 1) {
-        let take = c.takes.get(c.active_take).ok_or("Invalid take.")?;
-        if !c.warp_markers.is_empty() || c.looped {
-            return Err("Use unwarped, non-looped takes.");
-        }
-        choices.push(TakeChoice {
-            clip: c.id,
-            start: c.start_tick,
-            end: c.end_tick(),
-            index: c.active_take,
-            take_name: take.name.clone(),
-            count: c.takes.len(),
-        });
-    }
-    if choices.is_empty() || choices.len() > 256 {
-        return Err("Choose a track with 1–256 audio take stacks.");
-    }
-    p.song_lab.comps.push(NamedComp {
-        track,
-        name: name.to_owned(),
-        choices,
-    });
-    Ok(())
-}
-
-pub(super) fn recall(p: &mut Project, index: usize, track: u64) -> Result<(), &'static str> {
-    let comp = p
-        .song_lab
-        .comps
-        .get(index)
-        .filter(|c| c.track == track)
-        .ok_or("Select the original track.")?;
-    let t = p
-        .track(track)
-        .filter(|t| t.accepts_clips() && t.edit_group == 0)
-        .ok_or("Choose the original ungrouped track.")?;
-    let mut switches = Vec::new();
-    for choice in &comp.choices {
-        // A later swipe may have divided the original stack into several
-        // pieces. Only accept exact, contiguous coverage with the same lanes.
-        let mut pieces: Vec<_> = t
-            .audio_clips
-            .iter()
-            .filter(|c| {
-                c.takes.len() > 1 && c.start_tick < choice.end && c.end_tick() > choice.start
-            })
-            .collect();
-        pieces.sort_by_key(|c| c.start_tick);
-        let mut tick = choice.start;
-        for (i, c) in pieces.iter().enumerate() {
-            if (i == 0 && c.id != choice.clip)
-                || tick != c.start_tick
-                || c.takes.len() != choice.count
-                || c.takes
-                    .get(choice.index)
-                    .is_none_or(|take| take.name != choice.take_name)
-                || !c.warp_markers.is_empty()
-                || c.looped
-            {
-                return Err("Take layout changed. Save a new comp.");
-            }
-            tick = c.end_tick();
-            if c.active_take != choice.index {
-                switches.push((c.id, choice.index));
-            }
-        }
-        if tick != choice.end {
-            return Err("A take is missing or trimmed.");
-        }
-    }
-    for (id, take) in switches {
-        if !p.set_audio_clip_take(track, id, take) {
-            return Err("Could not switch takes.");
-        }
-    }
-    Ok(())
-}
 
 pub(super) struct Input {
     pub track: u64,

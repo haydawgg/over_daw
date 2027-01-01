@@ -76,12 +76,7 @@ pub fn resolve_paths(project: &mut Project, project_file: &Path) {
     };
     for track in &mut project.tracks {
         let track = &mut **track;
-        for clip in track.audio_clips.iter_mut().chain(&mut track.frozen) {
-            resolve(&mut clip.file_path);
-            for take in &mut clip.takes {
-                resolve(&mut take.file_path);
-            }
-        }
+        track.for_each_media_path(resolve);
         for plugin in track
             .clap_instrument
             .iter_mut()
@@ -145,14 +140,7 @@ pub fn check_destination(
 /// `Shared<Track>`s are never COW-cloned on save).
 fn track_needs_path_rewrite(track: &daw_core::Track, folder: &Path) -> bool {
     let under_folder = |path: &str| Path::new(path).strip_prefix(folder).is_ok();
-    track
-        .audio_clips
-        .iter()
-        .chain(track.frozen.iter())
-        .any(|clip| {
-            under_folder(&clip.file_path)
-                || clip.takes.iter().any(|take| under_folder(&take.file_path))
-        })
+    track.all_media_paths().any(under_folder)
         || track
             .clap_instrument
             .iter()
@@ -164,12 +152,7 @@ fn track_needs_path_rewrite(track: &daw_core::Track, folder: &Path) -> bool {
 /// ones. Caller must have confirmed a rewrite is needed (see
 /// [`track_needs_path_rewrite`]) so `Shared<Track>` COW clones stay rare.
 fn relativize_track_paths(track: &mut daw_core::Track, folder: &Path) {
-    for clip in track.audio_clips.iter_mut().chain(&mut track.frozen) {
-        relativize(&mut clip.file_path, folder);
-        for take in &mut clip.takes {
-            relativize(&mut take.file_path, folder);
-        }
-    }
+    track.for_each_media_path(|path| relativize(path, folder));
     for plugin in track
         .clap_instrument
         .iter_mut()

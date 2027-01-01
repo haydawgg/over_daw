@@ -448,6 +448,7 @@ impl DawApp {
                         .get(&track.id)
                         .map_or(0, Vec::len) as f32
                         * crate::timeline::AUTO_LANE_HEIGHT
+                        + self.timeline.take_lanes_height(track)
                 })
                 .sum();
             let master_sublane_h = if self.timeline.show_master_automation {

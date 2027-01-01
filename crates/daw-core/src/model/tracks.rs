@@ -55,6 +55,7 @@ impl Project {
             patch: SynthPatch::default(),
             filter: FilterParams::default(),
             clips: Vec::new(),
+            take_versions: Default::default(),
             audio_clips: Vec::new(),
             frozen: None,
             clap_instrument: None,
@@ -304,8 +305,14 @@ impl Project {
             clip_copies.push((original, clip.id));
             clip.reassign_note_ids(|| self.allocate_id());
         }
+        let mut new_ids = std::collections::HashMap::new();
         for clip in copy.audio_clips.iter_mut().chain(&mut copy.frozen) {
-            clip.id = self.allocate_id();
+            let id = self.allocate_id();
+            new_ids.insert(clip.id, id);
+            clip.id = id;
+        }
+        for clip in copy.version_clips_mut() {
+            clip.id = *new_ids.entry(clip.id).or_insert_with(|| self.allocate_id());
         }
         let id = copy.id;
         self.tracks.insert(pos + 1, copy.into());

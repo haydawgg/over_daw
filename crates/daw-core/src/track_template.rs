@@ -78,6 +78,7 @@ fn clear_performance(track: &mut Track) {
     track.muted = false;
     track.clips.clear();
     track.audio_clips.clear();
+    track.take_versions = Default::default();
     track.frozen = None;
     track.automation_mode = None;
     track.hardware_output = None;

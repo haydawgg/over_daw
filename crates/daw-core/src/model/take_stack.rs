@@ -33,6 +33,77 @@ impl AudioClip {
             && self.fade_out_ticks == 0
             && (self.gain - default_audio_clip_gain()).abs() < 1.0e-4
     }
+
+    /// Whether this is a clip with takes whose recordings run at their own
+    /// speed, so another take can join them. Its fades, level and pitch are
+    /// the comp's, not the takes'.
+    fn is_comp_piece(&self) -> bool {
+        self.takes.len() > 1 && !self.looped && !self.follow_tempo && self.warp_markers.is_empty()
+    }
+
+    /// Puts this recording's passes after the `earlier` takes.
+    fn stack_on(&mut self, earlier: Vec<AudioTake>) {
+        let mut passes = self.stored_takes();
+        self.active_take = self.active_take.min(passes.len() - 1) + earlier.len();
+        self.takes = earlier;
+        for mut take in passes.drain(..) {
+            take.name = numbered(self.takes.len());
+            self.takes.push(take);
+        }
+    }
+
+    /// The take list with the active take brought up to date, or this clip's
+    /// recording as its only take. The clip carries slips and relinks made
+    /// since the take was selected.
+    pub(super) fn stored_takes(&self) -> Vec<AudioTake> {
+        let playing = |name: String| AudioTake {
+            recording_gaps: self.recording_gaps.clone(),
+            recording_errors: self.recording_errors,
+            name,
+            file_path: self.file_path.clone(),
+            offset_secs: self.offset_secs,
+        };
+        let mut takes = self.takes.clone();
+        match takes.len() {
+            0 => takes.push(playing(numbered(0))),
+            count => {
+                let active = &mut takes[self.active_take.min(count - 1)];
+                *active = playing(std::mem::take(&mut active.name));
+            }
+        }
+        takes
+    }
+}
+
+/// One take list for a comp made of `pieces`, starting at tick `at`. `None` unless every piece holds the same
+/// takes in the same order at the same place in the song.
+fn joined_takes(pieces: &[AudioClip], at: u64, tempo: &TempoMap) -> Option<Vec<AudioTake>> {
+    let at_start = |piece: &AudioClip| -> Vec<AudioTake> {
+        let back = tempo.tick_to_seconds(piece.start_tick) - tempo.tick_to_seconds(at);
+        let mut takes = piece.stored_takes();
+        for take in &mut takes {
+            take.offset_secs -= back;
+        }
+        takes
+    };
+    let joined = at_start(pieces.first()?);
+    let same = |a: &AudioTake, b: &AudioTake| {
+        a.file_path == b.file_path && (a.offset_secs - b.offset_secs).abs() < 0.25
+    };
+    let agree = joined.iter().all(|take| take.offset_secs > -5.0e-4)
+        && pieces[1..].iter().all(|piece| {
+            let takes = at_start(piece);
+            takes.len() == joined.len() && takes.iter().zip(&joined).all(|(a, b)| same(a, b))
+        });
+    agree.then(|| {
+        joined
+            .into_iter()
+            .map(|take| AudioTake {
+                offset_secs: take.offset_secs.max(0.0),
+                ..take
+            })
+            .collect()
+    })
 }
 
 impl Clip {
@@ -59,8 +130,9 @@ impl Project {
     /// Makes the just-recorded audio clip `clip_id` replace the audible audio
     /// clips it covers. Clips crossing its edges are cut there and keep
     /// playing outside it. An earlier recording that starts with the new one
-    /// joins its take list, with the new pass active; anything else covered is
-    /// muted. Clips the user had already muted are left alone.
+    /// joins its take list, with the new pass active, and so do the pieces of
+    /// a comp; anything else covered is muted. Clips the user had already
+    /// muted are left alone.
     pub fn replace_audio_under(&mut self, track_id: u64, clip_id: u64) -> ReplacedClips {
         let mut result = ReplacedClips::default();
         let Some(new) = self.audio_clip(track_id, clip_id) else {
@@ -78,8 +150,8 @@ impl Project {
                             && c.start_tick < cut
                             && cut < c.end_tick()
                             && !(cut == end
-                                && c.start_tick == start
-                                && c.is_plain_take()
+                                && (c.start_tick == start && c.is_plain_take()
+                                    || c.is_comp_piece())
                                 && c.end_tick() - end < RAGGED_END_TICKS)
                     })
                     .map(|c| c.id)
@@ -105,45 +177,21 @@ impl Project {
                 .position(|c| c.id == only && c.start_tick == start && c.is_plain_take())
         {
             let old = track.audio_clips.remove(index);
-            let mut takes = old.takes;
-            if takes.is_empty() {
-                takes.push(AudioTake {
-                    recording_gaps: old.recording_gaps.clone(),
-                    recording_errors: old.recording_errors,
-                    name: numbered(0),
-                    file_path: old.file_path,
-                    offset_secs: old.offset_secs,
-                });
-            } else {
-                // The clip carries slips made since the take was selected.
-                let active = old.active_take.min(takes.len() - 1);
-                takes[active].file_path = old.file_path;
-                takes[active].offset_secs = old.offset_secs;
-                takes[active].recording_errors = old.recording_errors;
-                takes[active].recording_gaps = old.recording_gaps;
-            }
+            let takes = old.stored_takes();
             result.stacked_takes = takes.len();
             if let Some(new) = track.audio_clips.iter_mut().find(|c| c.id == clip_id) {
-                if new.takes.is_empty() {
-                    new.takes.push(AudioTake {
-                        recording_gaps: new.recording_gaps.clone(),
-                        recording_errors: new.recording_errors,
-                        name: String::new(),
-                        file_path: new.file_path.clone(),
-                        offset_secs: new.offset_secs,
-                    });
-                    new.active_take = 0;
-                }
-                new.active_take += takes.len();
-                for mut take in std::mem::take(&mut new.takes) {
-                    take.name = numbered(takes.len());
-                    takes.push(take);
-                }
-                new.takes = takes;
+                new.stack_on(takes);
                 new.color = old.color;
             }
             return result;
         }
+        if let Some(stacked) = self.stack_on_comp(track_id, clip_id, &covered) {
+            result.stacked_takes = stacked;
+            return result;
+        }
+        let Some(track) = self.track_mut(track_id) else {
+            return result;
+        };
         for clip in &mut track.audio_clips {
             if covered.contains(&clip.id) {
                 clip.muted = true;
@@ -151,6 +199,77 @@ impl Project {
             }
         }
         result
+    }
+
+    /// Records over a comp, which is several clips cut from the same takes,
+    /// as over one clip: the new take joins the others in their take list.
+    /// Where the clips under it hold different takes, the new clip is cut so
+    /// each part offers the takes sung there. The comp itself is kept as a
+    /// version, so its choices, fades and levels are not lost. Returns how
+    /// many takes were there, or `None` (project unchanged) when the clips
+    /// cannot share take lists.
+    fn stack_on_comp(&mut self, track_id: u64, clip_id: u64, covered: &[u64]) -> Option<usize> {
+        let tempo = self.tempo_map();
+        let track = self.track(track_id)?;
+        let mut pieces: Vec<AudioClip> = track
+            .audio_clips
+            .iter()
+            .filter(|c| covered.contains(&c.id))
+            .cloned()
+            .collect();
+        pieces.sort_by_key(|c| c.start_tick);
+        if !pieces.iter().any(|c| c.takes.len() > 1)
+            || !pieces
+                .iter()
+                .all(|c| c.is_plain_take() || c.is_comp_piece())
+        {
+            return None;
+        }
+        // Neighbours with the same takes share a list.
+        let start = self.audio_clip(track_id, clip_id)?.start_tick;
+        let mut lists: Vec<(u64, Vec<AudioTake>, Option<u8>)> = Vec::new();
+        let mut from = 0;
+        while from < pieces.len() {
+            let mut at = if from == 0 {
+                start
+            } else {
+                pieces[from].start_tick
+            };
+            if joined_takes(&pieces[from..=from], at, &tempo).is_none() {
+                at = pieces[from].start_tick;
+            }
+            let mut to = from + 1;
+            while to < pieces.len() && joined_takes(&pieces[from..=to], at, &tempo).is_some() {
+                to += 1;
+            }
+            let takes = joined_takes(&pieces[from..to], at, &tempo)?;
+            lists.push((at, takes, pieces[from].color));
+            from = to;
+        }
+        let stacked = lists.iter().map(|(_, takes, _)| takes.len()).max()?;
+        let mut trial = self.clone();
+        if !trial.keep_comp_before_take(track_id, clip_id, stacked + 1) {
+            return None;
+        }
+        trial
+            .track_mut(track_id)?
+            .audio_clips
+            .retain(|c| !covered.contains(&c.id));
+        let mut parts = Vec::with_capacity(lists.len());
+        let mut part = clip_id;
+        for (at, ..) in &lists {
+            if *at > start {
+                part = *trial.split_audio_clip(track_id, part, *at)?.last()?;
+            }
+            parts.push(part);
+        }
+        for (part, (_, takes, color)) in parts.into_iter().zip(lists) {
+            let new = trial.audio_clip_mut(track_id, part)?;
+            new.stack_on(takes);
+            new.color = color;
+        }
+        *self = trial;
+        Some(stacked)
     }
 
     /// MIDI counterpart of [`Self::replace_audio_under`]. `recorded` is the

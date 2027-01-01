@@ -367,7 +367,7 @@ impl UnsavedTake {
 /// Why a take did not become a clip. `Orphan` carries a WAV that was
 /// produced but could not be placed; the caller parks it so it is never
 /// silently deleted with the in-memory buffer.
-enum TakeCommitError {
+pub(crate) enum TakeCommitError {
     Nothing,
     Orphan(std::path::PathBuf),
 }

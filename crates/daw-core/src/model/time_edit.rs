@@ -88,6 +88,89 @@ impl Project {
         false
     }
 
+    /// `clips` with `length_ticks` of silence put in at `at_tick`.
+    fn audio_after_insert(
+        clips: Vec<AudioClip>,
+        at_tick: u64,
+        length_ticks: u64,
+        tempo: &TempoMap,
+        allocate: &mut impl FnMut() -> u64,
+    ) -> Vec<AudioClip> {
+        let mut audio = Vec::new();
+        for clip in clips {
+            let end = clip.end_tick();
+            if end <= at_tick {
+                audio.push(clip);
+            } else if clip.start_tick >= at_tick {
+                let mut clip = clip;
+                clip.start_tick = clip.start_tick.saturating_add(length_ticks);
+                audio.push(clip);
+            } else {
+                let pieces = Self::split_audio_at(allocate, &clip, at_tick, tempo);
+                for mut piece in pieces {
+                    if piece.start_tick >= at_tick {
+                        piece.start_tick = piece.start_tick.saturating_add(length_ticks);
+                    }
+                    audio.push(piece);
+                }
+            }
+        }
+        audio
+    }
+
+    /// `clips` without what `range` held, closed up.
+    fn audio_after_delete(
+        clips: Vec<AudioClip>,
+        range: std::ops::Range<u64>,
+        tempo: &TempoMap,
+        after_tempo: &TempoMap,
+        allocate: &mut impl FnMut() -> u64,
+    ) -> Vec<AudioClip> {
+        let (start_tick, end_tick) = (range.start, range.end);
+        let removed = end_tick - start_tick;
+        let mut audio = Vec::new();
+        for clip in clips {
+            let clip_end = clip.end_tick();
+            if clip_end <= start_tick {
+                audio.push(clip);
+                continue;
+            }
+            if clip.start_tick >= end_tick {
+                let mut clip = clip;
+                let new_start = clip.start_tick - removed;
+                clip.retime(tempo, after_tempo, new_start);
+                audio.push(clip);
+                continue;
+            }
+            if clip.start_tick < start_tick {
+                let pieces = Self::audio_slice_pieces(
+                    allocate,
+                    &clip,
+                    clip.start_tick,
+                    start_tick,
+                    tempo,
+                    clip.id,
+                );
+                audio.extend(pieces);
+            }
+            if clip_end > end_tick {
+                let first_id = if clip.start_tick >= start_tick {
+                    clip.id
+                } else {
+                    allocate()
+                };
+                let mut pieces =
+                    Self::audio_slice_pieces(allocate, &clip, end_tick, clip_end, tempo, first_id);
+                for piece in &mut pieces {
+                    let new_start = piece.start_tick - removed;
+                    piece.retime(tempo, after_tempo, new_start);
+                }
+                audio.extend(pieces);
+            }
+        }
+        audio
+    }
+
     /// Inserts `length_ticks` of silence at `at_tick`: clips straddling the
     /// point are split, and everything at/after it (clips, markers, tempo
     /// points, automation) shifts later by the inserted length.
@@ -143,26 +226,9 @@ impl Project {
             }
             track.clips = clips;
 
-            let mut audio = Vec::new();
-            for clip in std::mem::take(&mut track.audio_clips) {
-                let end = clip.end_tick();
-                if end <= at_tick {
-                    audio.push(clip);
-                } else if clip.start_tick >= at_tick {
-                    let mut clip = clip;
-                    clip.start_tick = clip.start_tick.saturating_add(length_ticks);
-                    audio.push(clip);
-                } else {
-                    let pieces = Self::split_audio_at(&mut allocate, &clip, at_tick, &tempo);
-                    for mut piece in pieces {
-                        if piece.start_tick >= at_tick {
-                            piece.start_tick = piece.start_tick.saturating_add(length_ticks);
-                        }
-                        audio.push(piece);
-                    }
-                }
-            }
-            track.audio_clips = audio;
+            track.change_audio_clips(|clips| {
+                Self::audio_after_insert(clips, at_tick, length_ticks, &tempo, &mut allocate)
+            });
 
             // Frozen render tracks the audio clips: shift it wholesale when
             // it sits at/after the insertion point. A straddle would need
@@ -417,53 +483,15 @@ impl Project {
             }
             track.clips = clips;
 
-            let mut audio = Vec::new();
-            for clip in std::mem::take(&mut track.audio_clips) {
-                let clip_end = clip.end_tick();
-                if clip_end <= start_tick {
-                    audio.push(clip);
-                    continue;
-                }
-                if clip.start_tick >= end_tick {
-                    let mut clip = clip;
-                    let new_start = clip.start_tick - removed;
-                    clip.retime(&tempo, &after_tempo, new_start);
-                    audio.push(clip);
-                    continue;
-                }
-                if clip.start_tick < start_tick {
-                    let pieces = Self::audio_slice_pieces(
-                        &mut allocate,
-                        &clip,
-                        clip.start_tick,
-                        start_tick,
-                        &tempo,
-                        clip.id,
-                    );
-                    audio.extend(pieces);
-                }
-                if clip_end > end_tick {
-                    let first_id = if clip.start_tick >= start_tick {
-                        clip.id
-                    } else {
-                        allocate()
-                    };
-                    let mut pieces = Self::audio_slice_pieces(
-                        &mut allocate,
-                        &clip,
-                        end_tick,
-                        clip_end,
-                        &tempo,
-                        first_id,
-                    );
-                    for piece in &mut pieces {
-                        let new_start = piece.start_tick - removed;
-                        piece.retime(&tempo, &after_tempo, new_start);
-                    }
-                    audio.extend(pieces);
-                }
-            }
-            track.audio_clips = audio;
+            track.change_audio_clips(|clips| {
+                Self::audio_after_delete(
+                    clips,
+                    start_tick..end_tick,
+                    &tempo,
+                    &after_tempo,
+                    &mut allocate,
+                )
+            });
 
             // Frozen render tracks the audio clips: shift it wholesale when
             // it sits at/after the deleted range; drop the freeze when the

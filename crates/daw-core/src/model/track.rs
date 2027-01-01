@@ -421,6 +421,9 @@ pub struct Track {
     pub clips: Vec<Clip>,
     #[serde(default)]
     pub audio_clips: Vec<AudioClip>,
+    /// Saved versions of the take choices, to switch between.
+    #[serde(default, skip_serializing_if = "TakeVersions::is_empty")]
+    pub take_versions: Shared<TakeVersions>,
     /// Post-fader render used while the original clips and plug-ins are frozen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frozen: Option<AudioClip>,
@@ -522,6 +525,7 @@ impl Track {
             filter: FilterParams::default(),
             clips: Vec::new(),
             audio_clips: Vec::new(),
+            take_versions: Default::default(),
             frozen: None,
             clap_instrument: None,
             clap_effects: Vec::new(),
@@ -663,16 +667,83 @@ impl Track {
         self.audio_clips.iter().chain(&self.frozen)
     }
 
+    /// Clips inside the saved take versions.
+    pub fn version_clips(&self) -> impl Iterator<Item = &AudioClip> {
+        self.take_versions.saved.iter().flat_map(|v| &v.clips)
+    }
+
+    /// [`Self::version_clips`] for an edit that reaches every saved clip.
+    /// Leaves a track without versions shared.
+    pub fn version_clips_mut(&mut self) -> impl Iterator<Item = &mut AudioClip> {
+        let versions = (!self.take_versions.saved.is_empty()).then(|| &mut *self.take_versions);
+        versions
+            .into_iter()
+            .flat_map(|versions| &mut versions.saved)
+            .flat_map(|version| &mut version.clips)
+    }
+
+    /// Replaces the audio clips, here and in every saved version, with
+    /// `change` of them.
+    pub(super) fn change_audio_clips(
+        &mut self,
+        mut change: impl FnMut(Vec<AudioClip>) -> Vec<AudioClip>,
+    ) {
+        self.audio_clips = change(std::mem::take(&mut self.audio_clips));
+        self.change_version_clips(change);
+    }
+
+    /// Replaces the clips of every saved version with `change` of them.
+    /// Versions left without a clip are dropped.
+    pub(super) fn change_version_clips(
+        &mut self,
+        mut change: impl FnMut(Vec<AudioClip>) -> Vec<AudioClip>,
+    ) {
+        if self.take_versions.saved.is_empty() {
+            return;
+        }
+        let versions = &mut *self.take_versions;
+        for version in &mut versions.saved {
+            version.clips = change(std::mem::take(&mut version.clips));
+        }
+        versions.tidy();
+    }
+
+    pub(super) fn max_version_id(&self) -> u64 {
+        self.take_versions
+            .saved
+            .iter()
+            .flat_map(|v| std::iter::once(v.id).chain(v.clips.iter().map(|c| c.id)))
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Every referenced media path: each clip's active file plus every
-    /// alternate take's file (frozen render included). Use this — not just
-    /// `media_clips()` — wherever a path must be protected from overwrite,
-    /// retained in cache, or checked for references, so inactive takes can
-    /// never be mistaken for free space.
+    /// alternate take's file (frozen render and saved take versions
+    /// included). Use this — not just `media_clips()` — wherever a path must
+    /// be protected from overwrite, retained in cache, or checked for
+    /// references, so inactive takes can never be mistaken for free space.
     pub fn all_media_paths(&self) -> impl Iterator<Item = &str> {
-        self.media_clips().flat_map(|clip| {
-            std::iter::once(clip.file_path.as_str())
-                .chain(clip.takes.iter().map(|take| take.file_path.as_str()))
-        })
+        self.media_clips()
+            .chain(self.version_clips())
+            .flat_map(|clip| {
+                std::iter::once(clip.file_path.as_str())
+                    .chain(clip.takes.iter().map(|take| take.file_path.as_str()))
+            })
+    }
+
+    /// Rewrites every path [`Self::all_media_paths`] lists.
+    pub fn for_each_media_path(&mut self, mut rewrite: impl FnMut(&mut String)) {
+        let mut in_clip = |clip: &mut AudioClip| {
+            rewrite(&mut clip.file_path);
+            for take in &mut clip.takes {
+                rewrite(&mut take.file_path);
+            }
+        };
+        self.audio_clips
+            .iter_mut()
+            .chain(&mut self.frozen)
+            .for_each(&mut in_clip);
+        self.version_clips_mut().for_each(in_clip);
     }
 
     /// Fixed-size modulator list for RT-safe engine commands.

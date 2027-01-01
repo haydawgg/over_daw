@@ -278,6 +278,7 @@ impl EditLog {
         // from stable plug-in uids here (and drop when their plug-in left).
         let news = project.follow_linked_phrases(before);
         project.normalize_derived_state();
+        project.carry_take_versions(before);
         if !undoable_change(before, project) {
             return CommitOutcome::Unchanged;
         }
@@ -361,6 +362,7 @@ impl EditLog {
         // chain or created references this frame.
         let news = project.follow_linked_phrases(before);
         project.normalize_derived_state();
+        project.carry_take_versions(before);
         self.last_edit_rejected = false;
         if unsaved_change(before, project)
             && let Some(err) = self.reject_if_over_budget(before, project)

@@ -87,3 +87,162 @@ impl Project {
         self.song_lab = lab.into();
     }
 }
+
+impl Project {
+    /// Turns take choices saved by the first Song Lab prototype into versions
+    /// on their track. Returns a note for each one that no longer fits.
+    pub(super) fn adopt_named_comps(&mut self) -> Vec<String> {
+        if self.song_lab.comps.is_empty() {
+            return Vec::new();
+        }
+        let comps = std::mem::take(&mut self.song_lab.comps);
+        comps
+            .into_iter()
+            .take(32)
+            .filter(|comp| !self.adopt_named_comp(comp))
+            .map(|comp| {
+                format!(
+                    "couldn't bring back the saved take choices “{}”, because the takes have changed since",
+                    comp.name.chars().take(60).collect::<String>()
+                )
+            })
+            .collect()
+    }
+
+    /// Saves the choices of a first-prototype comp as a version, if its clips
+    /// still have the takes it chose from. What plays now stays.
+    fn adopt_named_comp(&mut self, comp: &NamedComp) -> bool {
+        let Some(track) = self.track(comp.track) else {
+            return false;
+        };
+        let mut switches = Vec::new();
+        for choice in &comp.choices {
+            // A later swipe may have divided the clip into several pieces.
+            let mut pieces: Vec<_> = track
+                .audio_clips
+                .iter()
+                .filter(|c| c.start_tick < choice.end && c.end_tick() > choice.start)
+                .filter(|c| c.takes.len() > 1)
+                .collect();
+            pieces.sort_by_key(|c| c.start_tick);
+            let mut tick = choice.start;
+            for (i, clip) in pieces.into_iter().enumerate() {
+                let same = (i > 0 || clip.id == choice.clip)
+                    && clip.start_tick == tick
+                    && clip.takes.len() == choice.count
+                    && clip
+                        .takes
+                        .get(choice.index)
+                        .is_some_and(|take| take.name == choice.take_name);
+                if !same {
+                    return false;
+                }
+                if clip.active_take != choice.index {
+                    switches.push((clip.id, choice.index));
+                }
+                tick = clip.end_tick();
+            }
+            if tick != choice.end {
+                return false;
+            }
+        }
+        let mut chosen = self.clone();
+        for (clip, take) in switches {
+            if !chosen.set_audio_clip_take(comp.track, clip, take) {
+                return false;
+            }
+        }
+        let name = if comp.name.trim().is_empty() {
+            chosen.next_take_version_name(comp.track)
+        } else {
+            comp.name.clone()
+        };
+        if chosen.save_take_version(comp.track, &name).is_err() {
+            return false;
+        }
+        let next_id = chosen.next_id;
+        let Some(saved) = chosen
+            .track(comp.track)
+            .and_then(|t| t.take_versions.saved.last())
+            .cloned()
+        else {
+            return false;
+        };
+        if let Some(track) = self.track_mut(comp.track) {
+            track.take_versions.saved.push(saved);
+        }
+        self.next_id = next_id;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::*;
+
+    /// A song saved by the first Song Lab prototype, as its JSON was written.
+    fn prototype_song(swiped: bool) -> serde_json::Value {
+        let mut p = Project::default();
+        let track = p.tracks[0].id;
+        let clip = p.add_audio_clip(track, "Lead", "a.wav", 0, 2880).unwrap();
+        p.audio_clip_mut(track, clip).unwrap().takes = ["a.wav", "b.wav"]
+            .map(|file| AudioTake {
+                recording_gaps: vec![],
+                recording_errors: 0,
+                name: file.into(),
+                file_path: file.into(),
+                offset_secs: 0.,
+            })
+            .to_vec();
+        if swiped {
+            assert!(p.comp_audio_take_range(track, clip, 1, 960, 1920));
+        }
+        let choice = |index: usize| {
+            let name = ["a.wav", "b.wav"][index];
+            serde_json::json!({ "clip": clip, "start": 0, "end": 2880, "index": index,
+                "take_name": name, "count": 2 })
+        };
+        let mut song = serde_json::to_value(&p).unwrap();
+        song["song_lab"] = serde_json::json!({ "comps": [
+            { "track": track, "name": "First", "choices": [choice(0)] },
+            { "track": track, "name": "Second", "choices": [choice(1)] },
+        ] });
+        song
+    }
+
+    #[test]
+    fn prototype_comps_become_versions_of_their_track() {
+        let song: Project = serde_json::from_value(prototype_song(true)).unwrap();
+        let before = song.tracks[0].audio_clips.clone();
+        let (mut p, notes) = song.sanitized_with_report();
+        assert!(
+            notes.iter().all(|n| !n.contains("take choices")),
+            "{notes:?}"
+        );
+        let track = p.tracks[0].id;
+        assert_eq!(p.tracks[0].audio_clips, before, "what plays now stays");
+        let saved = p.tracks[0].take_versions.saved.clone();
+        assert_eq!(
+            saved.iter().map(|v| v.name.as_str()).collect::<Vec<_>>(),
+            ["First", "Second"]
+        );
+        assert_eq!(p.playing_take_version(track), None);
+        for (version, file) in saved.iter().zip(["a.wav", "b.wav"]) {
+            p.switch_take_version(track, version.id, |_| false).unwrap();
+            assert!(p.tracks[0].audio_clips.iter().all(|c| c.file_path == file));
+        }
+        assert!(p.song_lab.comps.is_empty());
+        assert_eq!(p.clone().sanitized_with_report().0, p, "done once");
+    }
+
+    #[test]
+    fn a_prototype_comp_that_no_longer_fits_is_named_on_loading() {
+        let mut song: Project = serde_json::from_value(prototype_song(false)).unwrap();
+        song.tracks[0].audio_clips[0].takes.pop();
+        let (p, notes) = song.sanitized_with_report();
+        assert!(p.tracks[0].take_versions.saved.is_empty());
+        for name in ["First", "Second"] {
+            assert!(notes.iter().any(|n| n.contains(name)), "{notes:?}");
+        }
+    }
+}

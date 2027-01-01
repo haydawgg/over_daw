@@ -21,6 +21,7 @@ mod studio;
 mod submix;
 mod take_compare;
 mod take_lanes;
+mod take_versions;
 mod vca_mixer;
 
 use eframe::egui;

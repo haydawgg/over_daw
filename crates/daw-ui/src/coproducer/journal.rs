@@ -253,15 +253,15 @@ fn portable(source: &Path, identity: &str, include: Option<&Journal>) -> Result<
             .find(|(old, _)| old == Path::new(s))
             .map(|(_, new)| new.to_string_lossy().into_owned())
     };
-    for t in &mut project.tracks {
-        let track = &mut **t;
-        for c in track.audio_clips.iter_mut().chain(&mut track.frozen) {
-            for s in std::iter::once(&mut c.file_path)
-                .chain(c.takes.iter_mut().map(|take| &mut take.file_path))
-            {
-                *s = remap(s).ok_or("Unmapped take")?;
-            }
-        }
+    let mut unmapped = false;
+    for track in &mut project.tracks {
+        track.for_each_media_path(|path| match remap(path) {
+            Some(copy) => *path = copy,
+            None => unmapped = true,
+        });
+    }
+    if unmapped {
+        return Err("Unmapped take".into());
     }
     daw_engine::sample_refs::remap_project_sample_paths(&mut project, remap);
     if let Some(j) = include {

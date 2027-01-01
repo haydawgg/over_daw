@@ -415,6 +415,9 @@ impl TimelineView {
                     mark_clip_edit(out, clip);
                 }
             }
+            ClipAction::Version(track, action) => {
+                self.apply_version_action(project, track, action, selected_clip, out);
+            }
             ClipAction::ExpandTakes => {
                 let Some(track) = *selected_track else {
                     return;
@@ -634,6 +637,7 @@ pub(super) enum ClipAction {
     LoopClip(bool),
     ExpandTakes,
     FlattenTake,
+    Version(u64, versions::VersionAction),
     InsertSilence,
     DeleteTime,
     DuplicateTime,
