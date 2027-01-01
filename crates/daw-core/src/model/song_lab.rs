@@ -61,6 +61,43 @@ impl Clip {
 }
 
 impl Project {
+    /// Whole-project time edits can move both printed chord players without
+    /// changing any note. Re-anchor only when their original clips still form
+    /// four complete, aligned bars. A split, individual move or missing clip
+    /// stays subject to Song Lab's normal custom-bar protection.
+    pub(super) fn align_chord_players(&mut self) {
+        let Some(h) = self.song_lab.harmony else {
+            return;
+        };
+        let (bass, ids) = h.parts[0];
+        let Some(first) = self.clip(bass, ids[0]) else {
+            return;
+        };
+        let grid = self.signature_map();
+        let start = grid.bar_index(first.start_tick);
+        if start == h.first_bar || start > 9999 || grid.bar_tick(start) != first.start_tick {
+            return;
+        }
+        for (track, ids) in h.parts {
+            let Some(row) = self.track(track) else { return };
+            for (i, id) in ids.into_iter().enumerate() {
+                let at = grid.bar_tick(start + i as u64);
+                let end = grid.bar_tick(start + i as u64 + 1);
+                if !row
+                    .clips
+                    .iter()
+                    .any(|c| c.id == id && c.start_tick == at && c.length_ticks == end - at)
+                {
+                    return;
+                }
+            }
+        }
+        self.song_lab.harmony = Some(Harmony {
+            first_bar: start,
+            ..h
+        });
+    }
+
     pub(super) fn validate_song_lab(&mut self) {
         if SongLab::empty(&self.song_lab) && self.song_lab.links.is_empty() {
             return;
@@ -85,6 +122,8 @@ impl Project {
             lab.harmony = None;
         }
         self.song_lab = lab.into();
+        // Also recover intact lanes in projects saved by older builds.
+        self.align_chord_players();
     }
 }
 

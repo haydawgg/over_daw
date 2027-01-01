@@ -225,6 +225,46 @@ fn beats_are_found_shown_and_set_as_one_step_that_undoes() {
 }
 
 #[test]
+fn the_set_tempo_button_meets_the_first_downbeat_after_a_partial_bar() {
+    let (mut app, track, clip, played) = app_with_take();
+    // The take starts at its first pluck; the imported conductor starts 6/8
+    // halfway through the last quarter of the first 4/4 bar.
+    app.project.audio_clip_mut(track, clip).unwrap().offset_secs = played[0];
+    app.project.signature_points = vec![daw_core::SignaturePoint {
+        tick: 3360,
+        signature: TimeSignature {
+            numerator: 6,
+            denominator: 8,
+        },
+    }];
+    app.edits.reset(&app.project, false);
+    let before = app.project.clone();
+    let mut screen = Screen::new(1280.0, 720.0);
+    app.run_command(CommandId::RecordingTempo, &screen.ctx, 0.0);
+    screen.settle(&mut app);
+    // Mark the first eight actual plucks as a player can do in the waveform.
+    // This tests fitting the chosen beats, not the detector's interpretation.
+    let take = app.recording_tempo.take.as_mut().unwrap();
+    take.marks = Marks::default();
+    for t in &played[..8] {
+        assert!(take.marks.add(t - played[0]).is_some());
+    }
+    take.marks.start_bar_at(0, 4);
+    take.bar = Some(0);
+    screen.settle(&mut app);
+    screen.click(&mut app, "Set Song Tempo");
+    assert!(!app.recording_tempo.open);
+    let bar_two = app.project.signature_map().bar_tick(1);
+    assert_eq!(bar_two, 3360);
+    let map = app.project.tempo_map();
+    for (tick, time) in [(bar_two, played[4]), (bar_two + 1440, played[5])] {
+        assert!((map.tick_to_seconds(tick) - (time - played[0])).abs() < 0.001);
+    }
+    assert!(app.perform_undo(2.0));
+    assert_eq!(app.project, before);
+}
+
+#[test]
 fn beats_can_be_fixed_by_hand_before_they_are_set() {
     let (mut app, _, _, _) = app_with_take();
     let before = app.project.clone();

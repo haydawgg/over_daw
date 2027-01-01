@@ -479,16 +479,28 @@ pub(super) fn stage(
                     let mut leader = None;
                     if let Some(a) = part.get("follow") {
                         let key = (a["track"].as_u64().unwrap(), a["clip_id"].as_u64().unwrap());
-                        if let Some(role) = targets.get(&key) {
+                        // Linked phrase propagation happens after staging the parts. A named
+                        // guide can therefore change even if it is not itself a target.
+                        let linked = p.linked_copies(key.1);
+                        for (&target, &role) in &targets {
+                            if target != key && !linked.contains(&target.1) {
+                                continue;
+                            }
                             // A kit may supply its fixed kick to a simultaneous bass edit.
-                            let fixed = *role == Some("drums")
+                            // Use the edited track's drum map: linked placements can use
+                            // different instruments, so the guide's map need not match.
+                            let fixed = role == Some("drums")
                                 && a["pitch"].as_u64().is_some_and(|pitch| {
-                                    p.track(key.0).is_some_and(|tr| {
+                                    p.track(target.0).is_some_and(|tr| {
                                         DrumMap::new(tr).class(pitch as u8) == Some("kick")
                                     })
                                 });
-                            if !fixed || key == (t, id) {
-                                return Err("Choose an unchanged leader or specify a fixed kick pitch on a separate drum part".into());
+                            if !fixed || target == (t, id) {
+                                return Err(if target == key {
+                                    "Choose an unchanged leader or specify a fixed kick pitch on a separate drum part."
+                                } else {
+                                    "The guide would change through a linked phrase. Make the edited copy independent, or choose an unchanged guide."
+                                }.into());
                             }
                         }
                         if a["behavior"] == "leave_space" && part["articulation"] == "connected" {

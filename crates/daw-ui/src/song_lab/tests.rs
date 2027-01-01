@@ -119,6 +119,95 @@ fn chord_changes_are_atomic_and_preserve_custom_bars() {
 }
 
 #[test]
+fn chord_players_follow_a_copied_intro_in_mixed_meter_without_unlocking_custom_bars() {
+    let mut a = DawApp::new();
+    let initial_bar = a.project.signature_map().bar_tick(1);
+    a.project.signature_points.push(daw_core::SignaturePoint {
+        tick: initial_bar,
+        signature: daw_core::TimeSignature {
+            numerator: 7,
+            denominator: 8,
+        },
+    });
+    let intro = a.project.add_section(0, "Pickup");
+    a.project.add_section(initial_bar, "Lanterns");
+    let mut h = blank();
+    h.first_bar = 1;
+    h.chords = [(5, true), (3, true), (8, false), (2, true)];
+    a.lab_action(Action::Print(h)).unwrap();
+    let original = a.project.song_lab.harmony.unwrap();
+    let (keys, bars) = original.parts[1];
+    let p = &mut a.project;
+    p.clip_mut(keys, bars[3]).unwrap().notes[0].velocity = 33;
+    let copy = p.copy_section_to(intro, initial_bar).unwrap();
+    let moved = p.song_lab.harmony.unwrap();
+    assert_eq!(moved.first_bar, 2);
+    assert_eq!(moved.parts, original.parts);
+    assert_eq!(p.clip(keys, bars[0]).unwrap().start_tick, initial_bar * 2);
+    let mut stale = p.clone();
+    stale.song_lab.harmony = Some(original);
+    assert_eq!(reopen(&stale).song_lab.harmony, Some(moved));
+    // Deleting that arrangement copy restores the original position and
+    // the captured expressive edit, without moving or renumbering the parts.
+    let mut deleted = p.clone();
+    assert!(deleted.delete_section(copy));
+    assert_eq!(deleted.song_lab.harmony, Some(original));
+    assert_eq!(deleted.clip(keys, bars[3]).unwrap().notes[0].velocity, 33);
+
+    a.project = reopen(p);
+    let before = a.project.clone();
+    let mut revised = moved;
+    revised.chords[1].1 = false;
+    revised.chords[3].1 = false;
+    assert!(a.lab_action(Action::Print(revised)).is_err());
+    assert_eq!(a.project, before);
+    revised.locked[3] = true;
+    revised.chords[3] = moved.chords[3];
+    a.lab_action(Action::Print(revised)).unwrap();
+    assert_eq!(a.project.clip(keys, bars[1]).unwrap().notes[1].pitch, 67);
+    assert_eq!(a.project.clip(keys, bars[3]), before.clip(keys, bars[3]));
+    a.perform_undo(1.);
+    assert_eq!(a.project.song_lab.harmony, Some(moved));
+    assert_eq!(a.project.clip(keys, bars[1]), before.clip(keys, bars[1]));
+}
+
+#[test]
+fn moving_an_intro_reanchors_players_but_still_protects_linked_chords() {
+    let mut a = DawApp::new();
+    let bar = a.project.signature_map().bar_tick(1);
+    let mut h = blank();
+    h.first_bar = 1;
+    a.lab_action(Action::Print(h)).unwrap();
+    let (track, ids) = a.project.song_lab.harmony.unwrap().parts[1];
+    a.lab_action(Action::Place((track, ids[1]), 7)).unwrap();
+    a.project.move_section(0, bar, 5 * bar).unwrap();
+    let mut moved = a.project.song_lab.harmony.unwrap();
+    assert_eq!(moved.first_bar, 0);
+    let before = a.project.clone();
+    moved.chords[1] = (4, true);
+    assert!(a.lab_action(Action::Print(moved)).is_err());
+    assert_eq!(a.project, before);
+    assert_eq!(a.project.linked_copies(ids[1]).len(), 2);
+}
+
+#[test]
+fn a_displaced_player_in_one_part_is_not_an_intact_chord_lane() {
+    let mut a = DawApp::new();
+    a.lab_action(Action::Print(blank())).unwrap();
+    let h = a.project.song_lab.harmony.unwrap();
+    let (bass, clips) = h.parts[0];
+    a.project.clip_mut(bass, clips[1]).unwrap().start_tick += 120;
+    let bar = a.project.signature_map().bar_tick(1);
+    assert!(a.project.insert_time(0, bar));
+    assert_eq!(a.project.song_lab.harmony, Some(h));
+    let mut revised = h;
+    revised.chords[1] = (5, true);
+    let before = a.project.clone();
+    assert!(a.lab_action(Action::Print(revised)).is_err());
+    assert_eq!(a.project, before);
+}
+
+#[test]
 fn swap_keeps_the_existing_mix_and_rejects_plugin_replacement() {
     let mut p = Project::default();
     let t = arrange::new_sound(&mut p, Role::WarmElectricBass).unwrap();

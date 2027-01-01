@@ -34,6 +34,7 @@ impl Preserve {
     // spanning clips retain every gate touching a protected interval. Complex
     // sources stay indivisible so repeats, trims and takes cannot hide changes.
     fn projection(&self, mut p: Project) -> Project {
+        let protected_end = self.ranges.iter().map(|range| range[1]).max().unwrap_or(0);
         p.next_id = 0;
         p.phrase_links = Default::default();
         for t in &mut p.tracks {
@@ -51,6 +52,18 @@ impl Preserve {
                         self.intersects(c.start_tick.saturating_add(n.start_tick), n.duration_ticks)
                     });
                     c.notes.sort_by_key(|n| n.id);
+                    // MIDI controller values are chased forward. Preserve points
+                    // before and within every guard, including ordering, but a
+                    // later point cannot change an earlier protected performance.
+                    if c.trimmed_notes.is_empty()
+                        && c.trimmed_takes.is_empty()
+                        && c.trimmed_control_events.is_empty()
+                        && c.trim_chase_ids.is_empty()
+                    {
+                        c.control_events.retain(|point| {
+                            c.start_tick.saturating_add(point.tick) < protected_end
+                        });
+                    }
                 }
                 true
             });

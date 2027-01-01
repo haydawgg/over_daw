@@ -954,6 +954,26 @@ impl AudioClip {
         self.offset_secs + elapsed * self.direct_playback_rate(tempo, cycle_start, cycle_end, cycle)
     }
 
+    /// Mapping used by takes from a different file. They do not inherit the active
+    /// recording's warp pins or a window derived from those pins by a prior cut.
+    pub(super) fn mapping_for_other_takes(&self) -> Option<Self> {
+        if (self.warp_markers.is_empty() && self.unwarped_take_window.is_none())
+            || !self
+                .takes
+                .iter()
+                .any(|take| take.file_path != self.file_path)
+        {
+            return None;
+        }
+        let mut plain = self.clone();
+        plain.warp_markers.clear();
+        if let Some((follow, seconds)) = plain.unwarped_take_window.take() {
+            plain.follow_tempo = follow;
+            plain.source_window_secs = (seconds > 0.0).then_some(seconds);
+        }
+        Some(plain)
+    }
+
     /// Whether the clip needs a pitch-shifting render.
     #[must_use]
     pub fn has_pitch_shift(&self) -> bool {

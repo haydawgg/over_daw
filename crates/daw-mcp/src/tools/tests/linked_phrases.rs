@@ -188,6 +188,52 @@ fn protect_first_return_after_link_propagation() {
 }
 
 #[test]
+fn planning_uses_the_freeze_print_instead_of_parked_source_clips() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    h.project.markers.clear();
+    let track = h.project.add_track("Terrace chimes").unwrap();
+    h.project.add_section(0, "Steps");
+    let entry = h.project.add_section(3840, "Landing");
+    let midi = h.project.add_clip(track, "Pulse", 0, 7680).unwrap();
+    h.project.add_note(track, midi, 66, 90, 3840, 480).unwrap();
+    let audio = h
+        .project
+        .add_audio_clip(track, "Bell", "bell.wav", 3840, 1920)
+        .unwrap();
+    let brief = |h: &mut TestHost| {
+        call_tool(
+            h,
+            "plan_arrangement",
+            &json!({"track":track,"marker_id":entry,"goal":"lift"}),
+        )
+        .unwrap()["brief"]["tracks"][0]
+            .clone()
+    };
+    let live = brief(&mut h);
+    assert_eq!(live["clips"][0]["clip_id"], midi);
+    assert_eq!(live["clips"][1]["clip_id"], audio);
+    assert_eq!(live["target"]["note_attacks"], 1);
+    let print = h
+        .project
+        .add_audio_clip(track, "Frozen", "print.wav", 0, 7680)
+        .unwrap();
+    let t = h.project.track_mut(track).unwrap();
+    t.frozen = t.audio_clips.pop();
+    let frozen = brief(&mut h);
+    assert_eq!(frozen["target"]["note_attacks"], 0);
+    assert_eq!(frozen["target"]["audio_clip_spans"], 1);
+    assert_eq!(
+        frozen["clips"],
+        json!([{"clip_id":print,"kind":"audio","muted":false,"range_ticks":[0,7680],"linked_copies":[]}])
+    );
+    assert_eq!(frozen["clips_limited"], false);
+    assert_eq!(frozen["frozen"], true);
+    h.project.track_mut(track).unwrap().frozen = None;
+    assert_eq!(brief(&mut h), live);
+}
+
+#[test]
 fn chorus_brief_two_options_and_a_gentler_child() {
     let mut h = TestHost::default();
     h.project.tracks.clear();
@@ -256,4 +302,105 @@ fn chorus_brief_two_options_and_a_gentler_child() {
     assert_eq!(h.edits.undo_len(), 1);
     call_tool(&mut h, "undo", &json!({})).unwrap();
     assert_eq!(h.project.tracks, original.tracks);
+}
+
+#[test]
+fn ensemble_does_not_move_its_linked_guide_to_chase_its_own_offset() {
+    let (mut h, t, [follower, guide]) = linked();
+    // Two unison instruments, 25 ms apart at 120 BPM. The guide stays put.
+    h.project.clip_mut(t, guide).unwrap().start_tick = 48;
+    let req = json!({"parts":[{"track":t,"clip_id":follower,"role":"keys",
+        "follow":{"track":t,"clip_id":guide,"behavior":"lock","strength":1.0,"window_ms":35}}]});
+    let before = h.project.clone();
+    let err = call_tool(&mut h, "stage_ensemble", &req)
+        .expect_err("following must not also move the linked guide");
+    assert!(
+        err.contains("linked") && err.contains("independent"),
+        "{err}"
+    );
+    assert_eq!(h.project, before);
+    assert!(h.preview.is_none());
+    call_tool(
+        &mut h,
+        "edit_clips",
+        &json!({"track":t,"clip_id":follower,
+        "operation":"make_independent"}),
+    )
+    .unwrap();
+    let independent = call_tool(&mut h, "stage_ensemble", &req).unwrap();
+    call_tool(
+        &mut h,
+        "apply_preview",
+        &json!({"preview_id":independent["preview_id"]}),
+    )
+    .unwrap();
+    let absolute = |c| {
+        let clip = h.project.clip(t, c).unwrap();
+        clip.start_tick + clip.notes[0].start_tick
+    };
+    assert_eq!((absolute(follower), absolute(guide)), (48, 48));
+}
+
+#[test]
+fn a_separately_targeted_phrase_cannot_move_an_ensemble_guide_indirectly() {
+    let (mut h, t, [guide, other_target]) = linked();
+    // Leave room for the driving feel to advance this shared attack.
+    for clip in [guide, other_target] {
+        h.project.clip_mut(t, clip).unwrap().notes[0].start_tick = 120;
+    }
+    let other_track = h.project.add_track("Bass").unwrap();
+    let follower = h.project.add_clip(other_track, "Reply", 0, 3840).unwrap();
+    h.project
+        .add_note(other_track, follower, 44, 68, 152, 90)
+        .unwrap();
+    let req = json!({"feel":"driving","parts":[
+        {"track":other_track,"clip_id":follower,"role":"bass",
+            "follow":{"track":t,"clip_id":guide,"behavior":"lock"}},
+        {"track":t,"clip_id":other_target,"role":"keys"}]});
+    let before = h.project.clone();
+    let err = call_tool(&mut h, "stage_performance", &req)
+        .expect_err("one target must not move another part's guide through a linked clip");
+    assert!(err.contains("linked"), "{err}");
+    assert_eq!(h.project, before);
+    assert!(h.preview.is_none());
+}
+
+#[test]
+fn a_fixed_kick_on_a_separate_linked_kit_remains_a_valid_guide() {
+    let (mut h, t, [guide, edited_kit]) = linked();
+    call_tool(
+        &mut h,
+        "write_midi_notes",
+        &json!({"track":t,"clip_id":guide,"mode":"replace",
+        "notes":[{"pitch":36,"start":{"ticks":100},"duration":{"ticks":60}},
+                 {"pitch":38,"start":{"ticks":960},"duration":{"ticks":90}}]}),
+    )
+    .unwrap();
+    let bass = h.project.add_track("Bass").unwrap();
+    let reply = h.project.add_clip(bass, "Reply", 0, 3840).unwrap();
+    h.project.add_note(bass, reply, 47, 90, 125, 100).unwrap();
+    let req = json!({"feel":"driving","parts":[
+        {"track":bass,"clip_id":reply,"role":"bass","follow":{"track":t,"clip_id":guide,
+            "pitch":36,"behavior":"lock","strength":1.0,"window_ms":35}},
+        {"track":t,"clip_id":edited_kit,"role":"drums"}]});
+    let plan = call_tool(&mut h, "stage_performance", &req).unwrap();
+    call_tool(
+        &mut h,
+        "apply_preview",
+        &json!({"preview_id":plan["preview_id"]}),
+    )
+    .unwrap();
+    let kit = h.project.clip(t, guide).unwrap();
+    assert_eq!(
+        kit.notes.iter().find(|n| n.pitch == 36).unwrap().start_tick,
+        100
+    );
+    assert_ne!(
+        kit.notes.iter().find(|n| n.pitch == 38).unwrap().start_tick,
+        960
+    );
+    assert_eq!(
+        h.project.clip(bass, reply).unwrap().notes[0].start_tick,
+        100
+    );
 }

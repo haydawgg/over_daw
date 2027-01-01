@@ -491,6 +491,59 @@ fn pickups_meters_and_the_chosen_bar() {
     assert_on_grid(&p, &plan, &slow, 0, 0.0);
 }
 
+fn shortened_bar_song() -> Project {
+    let (mut project, ..) = song();
+    project.transport.bpm = 120.0;
+    project.transport.time_signature = TimeSignature::FOUR_FOUR;
+    project.signature_points = vec![SignaturePoint {
+        tick: 3360,
+        signature: TimeSignature {
+            numerator: 6,
+            denominator: 8,
+        },
+    }];
+    project
+}
+
+// The first 4/4 bar has three and a half quarters, followed by dotted-quarter
+// pulses in 6/8. These are played times, not values from the grid under test.
+const SHORTENED_BAR_BEATS: [f64; 8] = [0.0, 0.5, 1.0, 1.5, 1.75, 2.5, 3.25, 4.0];
+const SHORTENED_BAR_TICKS: [u64; 8] = [0, 960, 1920, 2880, 3360, 4800, 6240, 7680];
+
+#[test]
+fn recording_tempo_does_not_skip_a_shortened_bars_downbeat() {
+    let mut project = shortened_bar_song();
+    let plan = project
+        .plan_tempo(&follow(&SHORTENED_BAR_BEATS), 0.0)
+        .unwrap();
+    assert_eq!(plan.ticks, SHORTENED_BAR_TICKS);
+    project.apply_tempo_plan(&plan).unwrap();
+    let map = project.tempo_map();
+    for (tick, at) in SHORTENED_BAR_TICKS.into_iter().zip(SHORTENED_BAR_BEATS) {
+        assert!((map.tick_to_seconds(tick) - at).abs() < 1e-9);
+        assert!((map.bpm_at_tick(tick) - 120.0).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn recording_tempo_counts_a_pickup_back_from_a_shortened_bar() {
+    let project = shortened_bar_song();
+    let performance = Performance {
+        downbeat: 4,
+        bar: Some(1),
+        ..follow(&SHORTENED_BAR_BEATS)
+    };
+    let plan = project.plan_tempo(&performance, 0.0).unwrap();
+    assert_eq!(plan.ticks, SHORTENED_BAR_TICKS);
+    assert_eq!(plan.shift_secs, 0.0);
+    // One more pickup beat would reach before song start.
+    let too_many = Performance {
+        downbeat: 5,
+        ..performance
+    };
+    assert!(project.plan_tempo(&too_many, 0.0).is_err());
+}
+
 #[test]
 fn frozen_linked_and_warped_parts() {
     let (mut p, track, clip) = song();

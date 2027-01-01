@@ -384,12 +384,18 @@ pub(in crate::tools) fn read(
             };
             let mut clips = vec![];
             let mut limited = false;
-            for (id, start, len, muted, midi) in t
-                .clips
+            // Freeze parks the editable source clips; expose the same print
+            // that the engine plays and the section statistics above inspect.
+            let midi_clips = if t.is_frozen() {
+                &[]
+            } else {
+                t.clips.as_slice()
+            };
+            for (id, start, len, muted, midi) in midi_clips
                 .iter()
                 .map(|c| (c.id, c.start_tick, c.length_ticks, c.muted, true))
                 .chain(
-                    t.audio_clips
+                    t.playback_audio_clips()
                         .iter()
                         .map(|c| (c.id, c.start_tick, c.length_ticks, c.muted, false)),
                 )
@@ -413,6 +419,7 @@ pub(in crate::tools) fn read(
             }
             row["clips"] = json!(clips);
             row["clips_limited"] = json!(limited);
+            row["frozen"] = json!(t.is_frozen());
             row["enabled_path"] = json!(
                 master_path_during(p, t, [at, until])
                     && (!solo || Track::solo_audible(t, &p.tracks))

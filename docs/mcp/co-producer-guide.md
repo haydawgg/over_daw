@@ -871,7 +871,8 @@ Use `lock` to move toward the nearest attack within `window_ms`,
 toward a gap of `window_ms` before the next attack. The default window is
 35 ms. Strength defaults to 0.65. The global intensity scales edits.
 Use an unchanged leader or specify a protected kick pitch in a separate
-drum part. Leaders use written attacks in song time.
+drum part. A linked sibling of an edited part can also move the guide. Make the
+edited copy independent if the guide must stay fixed. Leaders use written attacks in song time.
 
 ```text
 stage_ensemble({"parts":[{"track":12,"clip_id":102,"role":"bass","follow":{"track":11,"clip_id":101,"pitch":36,"behavior":"leave_space","window_ms":25,"strength":0.8}}]})
