@@ -1068,6 +1068,14 @@ fn bounce_with_stem_renderers(
             diagnostics::inspect(project, (start_tick, end_tick), sample_rate, &local_spectra);
         report["audio_coverage"]["inaudible_tracks_skipped"] = json!(inaudible_skipped);
         report["audio_coverage"]["route_filter_mode"] = json!(route_filter_mode);
+        let missing = source_ids
+            .iter()
+            .filter(|id| !measured_ids.contains(id))
+            .count();
+        report["audio_coverage"]["unmeasured_count"] = json!(missing);
+        if missing > 0 || !stem_failures.is_empty() || stem_budget_exhausted {
+            report["audio_coverage"]["limited"] = json!(true);
+        }
         report
     });
     // The Master was fully rendered and decoded before any diagnostic

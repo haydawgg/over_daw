@@ -24,6 +24,7 @@ pub(super) struct View {
     key: Option<(u64, PathBuf, String)>,
     pub(super) loaded: Option<Result<Journal, String>>,
     draft: String,
+    reason: Option<Reason>,
     category: usize,
     editing: Option<Editing>,
     error: Option<String>,
@@ -32,7 +33,93 @@ pub(super) struct View {
     status: String,
 }
 
+#[derive(Default)]
+struct Reason {
+    choice: String,
+    text: String,
+    error: Option<String>,
+    saved: bool,
+}
+impl Reason {
+    fn save(&mut self, path: &Path, identity: &str) -> Result<(), String> {
+        if self.saved || self.text.trim().is_empty() {
+            return Err("Enter a preference first.".into());
+        }
+        let current = journal::read(path, identity)?;
+        journal::update(
+            path,
+            &current,
+            Change::Add("direction", self.text.trim()),
+            true,
+        )?;
+        self.text.clear();
+        self.saved = true;
+        Ok(())
+    }
+}
+
 impl DawApp {
+    pub(super) fn remember_why(&mut self, ui: &mut egui::Ui) {
+        let Some((id, label, outcome)) = self
+            .coproducer
+            .memory
+            .history()
+            .find(|r| matches!(r.2, "applied" | "discarded"))
+            .cloned()
+        else {
+            return;
+        };
+        ui.push_id(&id, |ui| {
+            ui.collapsing("Remember why", |ui| {
+                ui.small(format!("{label} · {outcome}"));
+                let (Some(path), Some(identity)) = (&self.doc.path, &self.project.journal_id)
+                else {
+                    ui.weak("Enable the creative journal in History and save the song first.");
+                    return;
+                };
+                if self.edits.saved().and_then(|p| p.journal_id.as_ref()) != Some(identity)
+                    || self.save_in_progress()
+                {
+                    ui.weak("Finish saving this song before adding a preference.");
+                    return;
+                }
+                let view = &mut self.coproducer.journal;
+                let reason = view.reason.get_or_insert_with(Reason::default);
+                if reason.choice != id {
+                    *reason = Reason {
+                        choice: id.clone(),
+                        ..Default::default()
+                    };
+                }
+                if reason.saved {
+                    ui.label("Saved to this song’s creative journal.");
+                    return;
+                }
+                ui.label("What should future suggestions keep in mind for this song?");
+                ui.add(
+                    egui::TextEdit::singleline(&mut reason.text)
+                        .hint_text("Keep the snare behind the beat")
+                        .desired_width(f32::INFINITY),
+                );
+                if ui
+                    .add_enabled(
+                        !reason.text.trim().is_empty(),
+                        theme::Button::new("Save preference"),
+                    )
+                    .clicked()
+                {
+                    reason.error = reason.save(path, identity).err();
+                    if reason.saved {
+                        view.loaded = None;
+                    }
+                }
+                if let Some(message) = &reason.error {
+                    ui.colored_label(theme::role::DANGER, message);
+                }
+            });
+        });
+    }
+
     pub(super) fn draw_journal(&mut self, ui: &mut egui::Ui) {
         ui.small("Musical context only. Decisions here never approve an edit.");
         let Some(path) = self.doc.path.clone() else {
@@ -281,6 +368,29 @@ fn portable(source: &Path, identity: &str, include: Option<&Journal>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remember_why_only_saves_explicit_text_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Song.overdaw.json");
+        let id = daw_mcp::generate_session_token().unwrap();
+        Project {
+            journal_id: Some(id.clone()),
+            ..Project::default()
+        }
+        .save_to_file(&path)
+        .unwrap();
+        let mut reason = Reason::default();
+        assert!(reason.save(&path, &id).is_err());
+        assert!(journal::read(&path, &id).unwrap().entries.is_empty());
+        reason.text = "Keep the snare behind the beat".into();
+        reason.save(&path, &id).unwrap();
+        assert!(reason.save(&path, &id).is_err());
+        let entries = journal::read(&path, &id).unwrap().entries;
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].approved);
+        assert_eq!(entries[0].text, "Keep the snare behind the beat");
+    }
 
     #[test]
     fn refreshing_a_journal_does_not_approve_a_stale_desktop_draft() {

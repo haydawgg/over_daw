@@ -46,7 +46,7 @@ impl CoProducerState {
             && req.params["name"] == "analysis_job"
             && matches!(
                 req.params["arguments"]["action"].as_str(),
-                Some("start" | "resume")
+                Some("start" | "resume" | "recheck")
             )
         {
             return Err(
@@ -108,7 +108,8 @@ impl CoProducerState {
             ),
             _ if trial => false,
             // These standalone tools are always staged with keep_previous.
-            "develop_motif"
+            "revise_dynamics"
+            | "develop_motif"
             | "stage_performance"
             | "stage_ensemble"
             | "stage_mix"
@@ -204,6 +205,94 @@ mod tests {
     use super::*;
 
     #[test]
+    fn propose_only_compares_both_parents_and_the_gentler_return() {
+        let mut app = DawApp::new();
+        let ctx = egui::Context::default();
+        app.coproducer.enabled = true;
+        app.coproducer.read_only = false;
+        app.coproducer.propose_only = true;
+        app.ensure_coproducer_at(&ctx, || None);
+        let track = app.project.add_track("Backing").unwrap();
+        let clip = app.project.add_clip(track, "Chorus", 0, 7680).unwrap();
+        for at in [0, 3840, 4800] {
+            app.project.add_note(track, clip, 58, 70, at, 360).unwrap();
+        }
+        let before = app.project.clone();
+        let mut ids = Vec::new();
+        for velocity in [82, 105] {
+            let stage = rpc(
+                &mut app,
+                &ctx,
+                "batch",
+                json!({
+                "dry_run":true,"keep_previous":true,"preserve":{"ranges":[[0,3840]]},
+                "intent":[{"track":track,"goal":"stronger"}],
+                "actions":[{"tool":"edit_midi_notes","args":{"track":track,"clip_id":clip,
+                    "start_from":"2.1.1","velocity":velocity}}]}),
+            )
+            .unwrap();
+            ids.push(stage["preview_id"].clone());
+        }
+        let child = rpc(
+            &mut app,
+            &ctx,
+            "revise_dynamics",
+            json!({"track":track,"preview_id":ids[1],
+            "start_tick":3840,"end_tick":7680,"velocity_delta":-8}),
+        )
+        .unwrap();
+        assert_eq!(child["parent_preview_id"], ids[1]);
+        ids.push(child["preview_id"].clone());
+        let args = json!({"action":"prepare","preview_id":ids[2],"compare_all":true,"matched":true,"start":"2.1.1","bars":1});
+        app.audition_with(&ctx, &args, |job, _| {
+            daw_mcp::analysis::bounce_and_analyze_project(&job.project, None, &job.args)
+        })
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        loop {
+            let s = rpc(
+                &mut app,
+                &ctx,
+                "audition_preview",
+                json!({"action":"status","preview_id":ids[2]}),
+            )
+            .unwrap();
+            if s["status"] != "rendering" {
+                assert_eq!(s["status"], "ready", "{s}");
+                assert_eq!(s["preview_ids"], json!(ids));
+                for id in &ids {
+                    app.check_direction(id.as_str().unwrap()).unwrap();
+                }
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            rpc(
+                &mut app,
+                &ctx,
+                "apply_preview",
+                json!({"preview_id":ids[2]})
+            )
+            .is_err()
+        );
+        assert_eq!(app.project, before);
+        let mut adapter = DawAppMcpAdapter {
+            app: &mut app,
+            ui_time: 1.,
+        };
+        daw_mcp::tools::accept_preview(&mut adapter, ids[2].as_str().unwrap()).unwrap();
+        assert_eq!(
+            adapter.app.project.clip(track, clip).unwrap().notes[1].velocity,
+            97
+        );
+        assert_eq!(adapter.app.edits.undo_len(), 1);
+        adapter.undo().unwrap();
+        assert_eq!(app.project, before);
+    }
+
+    #[test]
     fn propose_only_allows_staging_and_local_acceptance_but_never_client_writes() {
         let mut app = DawApp::new();
         let ctx = egui::Context::default();
@@ -213,6 +302,10 @@ mod tests {
         app.ensure_coproducer_at(&ctx, || None);
         let before = app.project.clone();
         let context = rpc(&mut app, &ctx, "get_overdaw_context", json!({})).unwrap();
+        assert_eq!(context["host"], "desktop");
+        assert_eq!(context["access"]["can_compare"], true);
+        assert_eq!(context["access"]["can_render"], false);
+        assert_eq!(context["access"]["can_discard"], false);
         assert_eq!(context["access"]["mode"], "propose_only");
         assert_eq!(context["access"]["can_apply"], false);
         assert_eq!(context["access"]["can_stage"], true);
@@ -323,10 +416,25 @@ mod tests {
                 all.iter().map(|p| p.id().to_owned()).collect::<Vec<_>>(),
             )
         };
+        let locked = rpc(&mut app, &ctx, "get_overdaw_context", json!({})).unwrap();
+        for key in [
+            "can_stage",
+            "can_apply",
+            "can_compare",
+            "can_analyze",
+            "can_render",
+            "can_discard",
+        ] {
+            assert_eq!(locked["access"][key], false, "{key}");
+        }
         let kept = pending(&app);
         assert_eq!(kept.1.len(), 2);
         for (tool, args) in [
             ("analysis_job", json!({"action":"start"})),
+            (
+                "analysis_job",
+                json!({"action":"recheck","job_id":"previous"}),
+            ),
             (
                 "stage_mix",
                 json!({"workflow":"transient","target_track":1}),

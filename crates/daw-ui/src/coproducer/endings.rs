@@ -364,6 +364,24 @@ mod tests {
         let before = app.project.clone();
         let render: audition::Renderer = |_, _| Err("Cancelled".into());
         app.try_endings(&ctx, render).unwrap();
+        let context = daw_mcp::tools::call_tool(
+            &mut DawAppMcpAdapter {
+                app: &mut app,
+                ui_time: 0.,
+            },
+            "get_overdaw_context",
+            &json!({}),
+        )
+        .unwrap();
+        for key in [
+            "can_apply",
+            "can_stage",
+            "can_analyze",
+            "can_compare",
+            "can_discard",
+        ] {
+            assert_eq!(context["access"][key], false);
+        }
         app.keep_original();
         assert!(app.coproducer.preview.is_none());
         assert!(app.coproducer.memory.alternatives().is_empty());

@@ -345,6 +345,7 @@ impl DawApp {
                 .coproducer
                 .authorize_client(&pending.env.request)
                 .and_then(|_| self.coproducer_mutation_guard())
+                .map_err(|err| daw_mcp::protocol::recovery("access_restricted", err, None))
                 .and(decoded)
             {
                 Ok(samples) => {
@@ -381,7 +382,7 @@ impl DawApp {
         // `call_tool`, so check their arguments against the schema here too.
         if let Some(name) = tool
             && let Some(args) = env.request.params["arguments"].as_object()
-            && let Err(err) = daw_mcp::validate::validate_tool_args(name, args)
+            && let Err(err) = daw_mcp::validate::validate_rpc_args(name, args)
         {
             reject(env, err);
             return;
@@ -395,7 +396,10 @@ impl DawApp {
             env.request.params["arguments"] = Value::Object(canonical);
         }
         if let Err(reason) = self.coproducer.authorize_client(&env.request) {
-            reject(env, reason);
+            reject(
+                env,
+                daw_mcp::protocol::recovery("access_restricted", reason, None),
+            );
             return;
         }
         if tool == Some("search_samples") {
@@ -438,7 +442,10 @@ impl DawApp {
     fn dispatch_verified_rpc(&mut self, ctx: &egui::Context, env: LiveRpcEnvelope, ui_time: f64) {
         // The access mode or pending choices may have changed during media checks.
         if let Err(reason) = self.coproducer.authorize_client(&env.request) {
-            reject(env, reason);
+            reject(
+                env,
+                daw_mcp::protocol::recovery("access_restricted", reason, None),
+            );
             return;
         }
         let tool = (env.request.method == "tools/call")
@@ -512,7 +519,8 @@ impl DawApp {
         let reviewing = matches!(
             env.request.params["name"].as_str(),
             Some(
-                "develop_motif"
+                "revise_dynamics"
+                    | "develop_motif"
                     | "stage_performance"
                     | "stage_ensemble"
                     | "stage_mix"
@@ -525,7 +533,16 @@ impl DawApp {
             )
         ) || env.request.params["name"] == "batch"
             && env.request.params["arguments"]["dry_run"] == true;
-        let resp = handle_request(&mut adapter, env.request);
+        let mut resp = handle_request(&mut adapter, env.request);
+        // Authorization can also fail at the final mutation guard, e.g. if
+        // recording started while a request was queued.
+        if let Some(result) = resp.as_mut().and_then(|v| v.result.as_mut())
+            && result["structuredContent"]["code"] == "request_failed"
+            && let Some(blocker) = adapter.edit_blocker()
+            && result["structuredContent"]["message"] == blocker
+        {
+            result["structuredContent"] = json!({"code":"access_restricted","message":blocker,"next_read":"get_overdaw_context","retry_safe":false});
+        }
         if is_journal {
             self.coproducer.journal.loaded = None;
         }
@@ -676,6 +693,7 @@ impl DawApp {
                         }
                     }
                     Review => {
+                        self.remember_why(ui);
                         self.draw_production_status(ui);
                         self.draw_production_review(ui);
                         if self.latest_coproducer_bounce().is_none() {
@@ -914,7 +932,7 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
     }
     fn session_access(&self) -> Value {
         let state = &self.app.coproducer;
-        json!({"mode":state.access_mode(),"audio_sharing":state.share_audio && !state.read_only && state.trial.is_none(),"image_sharing":state.share_images && !state.read_only && state.trial.is_none(),"read_only":state.read_only,"recording":self.app.recording.session.is_some(),"finalizing":self.app.recording.is_finalizing(),"follow_ai":self.app.coproducer.follow_ai})
+        json!({"desktop":true,"local_trial":state.trial.is_some(),"bounce_busy":state.bounce.is_some(),"playing":self.app.transport.playing_target(&self.app.project.transport),"mode":state.access_mode(),"audio_sharing":state.share_audio && !state.read_only && state.trial.is_none(),"image_sharing":state.share_images && !state.read_only && state.trial.is_none(),"read_only":state.read_only,"recording":self.app.recording.session.is_some(),"finalizing":self.app.recording.is_finalizing(),"follow_ai":self.app.coproducer.follow_ai})
     }
     fn recording_status(&self, offset: usize, limit: usize) -> Result<Value, String> {
         Ok(self.app.mcp_recording_status(offset, limit))

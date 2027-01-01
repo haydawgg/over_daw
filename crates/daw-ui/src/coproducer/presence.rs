@@ -53,6 +53,7 @@ pub(super) fn request_label(req: &JsonRpcRequest) -> Option<&'static str> {
             "get_last_bounce" => "Read render status",
             "analyze_mix" | "bounce_and_analyze" => "Render and analyze mix",
             "search_samples" => "Search samples",
+            "revise_dynamics" => "Propose a dynamics revision",
             "get_preview_status" => "Inspect preview",
             "discard_preview" => "Discard preview",
             "apply_preview" => "Apply preview",

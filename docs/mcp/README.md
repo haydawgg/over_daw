@@ -73,6 +73,13 @@ an estimate or enter a tonic and choose Major or Minor. Compare the original
 with up to two changes to the last note. **Keep Original** drops the trial.
 Apply one verified ending to commit it in a single Undo step.
 
+## Revise an idea
+
+The [preservation and revision workflow](co-producer-guide.md#preserve-a-part-and-revise-a-choice)
+shows how to protect a hook or a passage, keep alternatives, revise one
+option, and check the same passage after an approved change. The optional
+**Remember why** control saves only a preference you enter and confirm.
+
 ## Inspect the song
 
 Start with **Read-Only Lock** and call `get_overdaw_context`. It identifies the

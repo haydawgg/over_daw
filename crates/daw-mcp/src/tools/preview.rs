@@ -2,6 +2,8 @@
 //! with history, and the resolved result survives catalog and selection changes.
 use super::*;
 mod combine;
+pub(super) mod constraints;
+use constraints::Preserve;
 mod feedback;
 mod refine;
 pub use feedback::{PhraseNote, phrase_feedback};
@@ -15,6 +17,9 @@ pub use summary::{ChangeKind, PreviewChange};
 
 pub(super) type Policy = std::collections::BTreeSet<String>;
 
+fn stale() -> String {
+    crate::protocol::recovery("stale_preview", STALE, Some("preview_id"))
+}
 const STALE: &str = "Batch preview is stale or unavailable. Request a new dry_run.";
 
 #[derive(Clone, Copy, Debug, serde::Deserialize, serde::Serialize, PartialEq, Eq)]
@@ -40,11 +45,13 @@ pub struct MusicalIntent {
 #[derive(Default)]
 pub(super) struct Brief {
     pub policy: Policy,
+    pub preserve: Preserve,
     pub description: String,
     pub intent: Vec<MusicalIntent>,
 }
 
 pub struct BatchPreview {
+    preserve: Preserve,
     policy: Policy,
     outdated_parts: bool,
     roles: Roles,
@@ -401,7 +408,8 @@ pub(super) fn stage(
         occupied.sort_unstable();
         return Err(json!({
             "code":"preview_capacity",
-            "message":"All four directions are in use. Discard one before staging another.",
+            "message":if host.session_access()["mode"]=="propose_only" {"All four directions are in use. Only the musician can discard one."} else {"All four directions are in use. Ask which one to discard before staging another."},
+            "next_read":"get_preview_status","retry_safe":false,
             "occupied":occupied.into_iter().map(|(direction,preview_id)|json!({ "direction":direction,"preview_id":preview_id })).collect::<Vec<_>>()
         }).to_string());
     }
@@ -426,6 +434,10 @@ pub(super) fn stage(
     let news = after.follow_linked_phrases(&before);
     super::add_phrase_news(&mut result, &news);
     after.normalize_derived_state();
+    brief.preserve.check(&before, &after)?;
+    if !brief.preserve.empty() {
+        result["preserve"] = json!(brief.preserve);
+    }
     roles.prune(&after);
     result["remembered_notes"] = json!(roles.len());
     after.edit_budget_error(&before)?;
@@ -519,6 +531,7 @@ pub(super) fn stage(
     host.memory().next_order += 1;
     *host.batch_preview() = Some(BatchPreview {
         policy: brief.policy,
+        preserve: brief.preserve,
         outdated_parts: false,
         roles,
         combined_range: None,
@@ -556,16 +569,16 @@ pub fn apply_batch_preview(
     id: &str,
     actions: &[Value],
 ) -> Result<Value, String> {
-    let preview = find(host, id).ok_or(STALE)?;
+    let preview = find(host, id).ok_or_else(stale)?;
     if id != preview.id || actions != preview.actions {
-        return Err(STALE.into());
+        return Err(stale());
     }
     accept_preview(host, id)
 }
 
 /// Desktop approval is tied to the ID that was visible when clicked.
 /// Added to every applied preview's result.
-pub const APPLIED_NEXT: &str = "Applied. Before you finish, bounce_and_analyze this version: it runs beat_report on the notes and measures the loudness. Review musical advisories in context and bounce again after any later change.";
+pub const APPLIED_NEXT: &str = "Applied. For a prior analysis_job, recheck the same job_id on this revision. If permitted, bounce_and_analyze this version: it runs beat_report on the notes and measures the loudness. Review musical advisories in context and bounce again after any later change.";
 
 pub fn accept_preview(host: &mut impl LiveHostBackend, id: &str) -> Result<Value, String> {
     accept_reviewed_preview(host, id, &[])
@@ -577,7 +590,8 @@ pub fn accept_reviewed_preview(
     reviewed: &[String],
 ) -> Result<Value, String> {
     let (required, receipt) = {
-        let p = find(host, id).ok_or(STALE)?;
+        let p = find(host, id).ok_or_else(stale)?;
+        p.preserve.check(&p.before, &p.after)?;
         (p.required_overrides(), p.media_receipt.clone())
     };
     if required != reviewed {
@@ -590,7 +604,7 @@ pub fn accept_reviewed_preview(
     verify_media_receipt(&receipt)?;
     select_preview(host, id)?;
     let revision = host.edit_revision();
-    let mut preview = host.batch_preview().take().ok_or(STALE)?;
+    let mut preview = host.batch_preview().take().ok_or_else(stale)?;
     preview.result["overridden_codes"] = json!(reviewed);
     let label = preview.label.clone();
     let receipt = (preview.id.clone(), label.clone());
@@ -599,7 +613,7 @@ pub fn accept_reviewed_preview(
         &label,
         Box::new(move |project, focus| {
             if !preview.is_current(revision, project) {
-                return Err(STALE.into());
+                return Err(stale());
             }
             preview.after.transport.playing = project.transport.playing;
             preview.after.transport.playhead_tick = project.transport.playhead_tick;
@@ -718,7 +732,7 @@ pub fn select_preview(host: &mut impl LiveHostBackend, id: &str) -> Result<(), S
         return Ok(());
     }
     let others = &mut host.memory().others;
-    let i = others.iter().position(|p| p.id == id).ok_or(STALE)?;
+    let i = others.iter().position(|p| p.id == id).ok_or_else(stale)?;
     let p = others.remove(i);
     if let Some(old) = host.batch_preview().replace(p) {
         host.memory().others.push(old);
@@ -727,7 +741,7 @@ pub fn select_preview(host: &mut impl LiveHostBackend, id: &str) -> Result<(), S
 }
 pub fn discard_preview(host: &mut impl LiveHostBackend, id: &str) -> Result<(), String> {
     select_preview(host, id)?;
-    let p = host.batch_preview().take().ok_or(STALE)?;
+    let p = host.batch_preview().take().ok_or_else(stale)?;
     host.memory().remember(&p, "discarded");
     *host.batch_preview() = host.memory().others.pop();
     Ok(())
@@ -745,6 +759,7 @@ pub(super) fn status(
             "preview_id":p.id, "label":p.label, "description":p.description, "intent":p.intent,
             "direction":p.direction, "listen_tick":p.listen_tick, "selected":selected.as_deref()==Some(p.id()),
             "status":if p.is_current(rev,&project){"pending"}else{"stale"},
+            "preserve":(!p.preserve.empty()).then_some(&p.preserve),"parent_preview_id":p.result.get("parent_preview_id"),"revision_delta":p.result.get("revision_delta"),
             "refinement":p.result.get("refinement"),"combined_from":p.result.get("combined_from"),"combined_range":p.combined_range,
             "outdated_parts":p.outdated_parts,"remembered_notes":p.roles.len(),"change_count":p.changes.len()
         })
@@ -784,7 +799,7 @@ pub(super) fn status(
             .history
             .iter()
             .find(|r| r.0 == id)
-            .ok_or(STALE)?;
+            .ok_or_else(stale)?;
         return Ok(json!({"preview_id":id,"label":label,"status":state}));
     }
     let mut pending: Vec<_> = host.batch_preview().iter().map(describe).collect();
@@ -847,8 +862,12 @@ impl SessionMemory {
         let p = if active.id == old {
             active
         } else {
-            self.others.iter_mut().find(|p| p.id == old).ok_or(STALE)?
+            self.others
+                .iter_mut()
+                .find(|p| p.id == old)
+                .ok_or_else(stale)?
         };
+        p.preserve.check(&p.before, &repair.project)?;
         let receipt = (p.id.clone(), p.label.clone());
         p.id = repair.id;
         p.original_proposal.get_or_insert_with(|| p.after.clone());
@@ -864,6 +883,10 @@ impl SessionMemory {
         p.changes = repair.changes;
         p.listen_tick = p.changes.iter().filter_map(|c| c.listen_tick).min();
         p.result = repair.result;
+        p.result["parent_preview_id"] = json!(old);
+        if !p.preserve.empty() {
+            p.result["preserve"] = json!(p.preserve);
+        }
         classify(&mut p.result, &p.policy);
         p.result["direction"] = json!(p.direction);
         p.result["remembered_notes"] = json!(p.roles.len());

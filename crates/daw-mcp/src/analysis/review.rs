@@ -251,6 +251,38 @@ pub(super) fn audition_window(
     (begin, bars)
 }
 
+// Keep all evidence for existing clients. Rank distinct listening questions
+// separately, so a long list of similar MIDI cues cannot hide a mix concern.
+fn highlights(cues: &[Value], args: &Map<String, Value>) -> Vec<Value> {
+    let reference = args.get("groove_reference_track").and_then(Value::as_u64);
+    let intent = args.get("intent").unwrap_or(&Value::Null);
+    let mut order: Vec<_> = cues.iter().collect();
+    order.sort_by_key(|cue| {
+        let code = cue["code"].as_str().unwrap_or("");
+        let anchored = reference.is_some_and(|id| {
+            cue["track_ids"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|v| *v == id))
+        });
+        let relevant = (intent["groove"].is_string()
+            && matches!(code, "kick_bass_pocket" | "short_hat_choke"))
+            || (intent["desired_density"].is_string()
+                && matches!(
+                    code,
+                    "section_return" | "return_phrase" | "possible_low_masking"
+                ))
+            || (intent["vocal_style"].is_string() && code == "mono_translation");
+        std::cmp::Reverse((anchored, relevant, cue["source"] == "rendered_stems"))
+    });
+    let mut seen = std::collections::BTreeSet::new();
+    order
+        .into_iter()
+        .filter(|cue| seen.insert(cue["code"].as_str().unwrap_or("")))
+        .take(3)
+        .cloned()
+        .collect()
+}
+
 pub(super) fn report(
     p: &Project,
     bounds: (u64, u64),
@@ -277,6 +309,8 @@ pub(super) fn report(
         ) else {
             continue;
         };
+        cue["bar"] = json!(meter.bar_index(a) + 1);
+        cue["position"] = json!(meter.position(a).to_string());
         cue["confidence"] = if cue["source"] == "project_events" {
             json!({"observation":"counted score events; instrument roles may be inferred","musical_verdict":"unrated"})
         } else {
@@ -301,10 +335,11 @@ pub(super) fn report(
     }
     let duration =
         p.tempo_map().tick_to_seconds(bounds.1) - p.tempo_map().tick_to_seconds(bounds.0);
-    json!({"musicianship":details,"range_ticks":[bounds.0,bounds.1],"cues":cues,"event_coverage_limited":score_partial,
-        "audio_coverage":{"eligible_source_tracks":eligible,"measured_stems":stems.len(),"seconds_limit":SECONDS,"truncated":duration>SECONDS as f64,"incomplete_mix":partial},
+    json!({"highlights":highlights(&cues,args),"musicianship":details,"range_ticks":[bounds.0,bounds.1],"cues":cues,"event_coverage_limited":score_partial,
+        "audio_coverage":{"limited":partial || duration>SECONDS as f64 || stems.len()<eligible,
+            "unmeasured_count":eligible.saturating_sub(stems.len()),"eligible_source_tracks":eligible,"measured_stems":stems.len(),"seconds_limit":SECONDS,"truncated":duration>SECONDS as f64,"incomplete_mix":partial},
         "interpretation":"No audio was sent to a model. Event evidence describes the score; isolated dry-stem measurements are not the processed Master mix. The route filter limits cue windows when possible; downstream processing and bounded scans may require conservative evidence. Missing cues are not a pass.",
-        "next":["Choose one cue or explicitly keep an intentional choice.","Stage one local edit with batch(dry_run:true); do not edit the source as a listening shortcut.","Prepare audition_preview for the cue, then switch original/proposed at matched level. Reject or discard if the difference is not preferable.","After approval apply_preview, bounce the same range again, and compare. Undo is one step."]})
+        "next":["Choose one cue or explicitly keep an intentional choice.","Stage one local edit with batch(dry_run:true); do not edit the source as a listening shortcut.","Only if access.can_compare, prepare audition_preview for the cue, then switch original/proposed at matched level. Reject or discard if the difference is not preferable.","After approved Apply, recheck the analysis_job or render the same range again if permitted. Undo is one step."]})
 }
 
 #[cfg(test)]
@@ -384,10 +419,30 @@ mod tests {
         );
     }
     #[test]
+    fn highlights_follow_brief_and_keep_different_questions() {
+        let cues = [
+            "return_phrase",
+            "section_return",
+            "short_hat_choke",
+            "short_hat_choke",
+            "kick_bass_pocket",
+        ]
+        .map(|code| json!({"code":code,"track_ids":[2]}));
+        let ranked = highlights(
+            &cues,
+            json!({"intent":{"groove":"loose"}}).as_object().unwrap(),
+        );
+        assert_eq!(ranked.len(), 3);
+        assert_eq!(ranked[0]["code"], "short_hat_choke");
+        assert_eq!(ranked[1]["code"], "kick_bass_pocket");
+    }
+    #[test]
     fn review_without_stems_is_not_a_clean_bill_of_health() {
         let p = Project::default();
         let v = report(&p, (0, 2000), &[], 3, true, &Map::new());
         assert_eq!(v["audio_coverage"]["measured_stems"], 0);
+        assert_eq!(v["audio_coverage"]["limited"], true);
+        assert_eq!(v["audio_coverage"]["unmeasured_count"], 3);
         assert_eq!(v["audio_coverage"]["incomplete_mix"], true);
         assert!(
             !v["cues"]

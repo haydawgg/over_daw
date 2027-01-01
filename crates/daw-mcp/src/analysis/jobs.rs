@@ -501,6 +501,45 @@ pub fn request(
     args: &Map<String, Value>,
 ) -> Result<Value, String> {
     let action = args["action"].as_str().ok_or("action required")?;
+    // Reuse settings only. Never reuse a stale report or quietly follow a
+    // changed loop after an edit. A fresh job gets its own ID and media digest.
+    if action == "recheck" {
+        if args.len() != 2 {
+            return Err("Use recheck with only job_id.".into());
+        }
+        let generation = host.edit_revision().0;
+        let path = host.project_path().map(Path::to_owned);
+        let mut settings = {
+            let job = host
+                .memory()
+                .analysis
+                .0
+                .iter()
+                .find(|j| {
+                    args.get("job_id").and_then(Value::as_str) == Some(&j.id)
+                        && j.revision.0 == generation
+                        && j.path == path
+                })
+                .ok_or("Unknown analysis for this document.")?;
+            let state = job.work.lock();
+            let report = state
+                .report
+                .as_ref()
+                .ok_or("Complete the original measurement first.")?;
+            let mut settings = job.args.clone();
+            settings.remove("range");
+            for key in ["start_tick", "end_tick"] {
+                settings.insert(key.into(), report["render"][key].clone());
+            }
+            settings
+        };
+        settings.insert("action".into(), json!("start"));
+        settings.insert("fresh".into(), json!(true));
+        let mut result = request(host, &settings)?;
+        result["rechecked_job_id"] = args["job_id"].clone();
+        result["revision"] = json!(host.edit_revision());
+        return Ok(result);
+    }
     if matches!(action, "start" | "result" | "resume") {
         host.prepare_analysis()?;
     }
@@ -703,6 +742,16 @@ mod tests {
         let stale = finish(&mut h, &second["job_id"]);
         assert_eq!(stale["status"], "stale");
         assert!(stale.get("report").is_none());
+        let again = call(
+            &mut h,
+            json!({"action":"recheck","job_id":second["job_id"]}),
+        );
+        let report = finish(&mut h, &again["job_id"]);
+        assert_eq!(report["status"], "complete", "{report}");
+        assert_eq!(report["cache_hit"], false);
+        assert_ne!(again["job_id"], second["job_id"]);
+        assert_eq!(report["report"]["render"]["start_tick"], 120);
+        assert_eq!(report["report"]["render"]["end_tick"], 360);
     }
     #[test]
     fn same_size_replacement_expires_cached_media() {

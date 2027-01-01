@@ -8,7 +8,10 @@ fn verdict(report: &Value, measured: usize, eligible: u64) -> (String, String) {
     let production = &report["musical_review"]["production"];
     let listed = production["findings"].as_array().map_or(0, Vec::len) as u64;
     let found = production["total"].as_u64().unwrap_or(0).max(listed);
-    let partial = report["partial"] == true || (measured as u64) < eligible;
+    let partial = report["partial"] == true
+        || (measured as u64) < eligible
+        || report["musical_review"]["audio_coverage"]["limited"] == true
+        || report["musical_review"]["event_coverage_limited"] == true;
     let over = report["mix"]["true_peak_dbtp"]
         .as_f64()
         .is_some_and(|db| db > 0.);
@@ -38,7 +41,8 @@ fn verdict(report: &Value, measured: usize, eligible: u64) -> (String, String) {
     } else {
         ""
     };
-    (headline, detail + peak)
+    let limit = if partial { " · limited coverage" } else { "" };
+    (headline, detail + peak + limit)
 }
 
 impl DawApp {
@@ -94,6 +98,9 @@ impl DawApp {
                 }
             } else if state == "stale" {
                 ui.weak("The project changed. Check the section again.");
+                if ui.button("Recheck same passage").clicked() {
+                    action = Some(json!({"action":"recheck","job_id":id}));
+                }
             } else {
                 if state != "complete" {
                     ui.small(format!("{count} of {all} tracks · {state}"));
@@ -127,6 +134,33 @@ impl DawApp {
                 ui.label(detail);
                 ui.weak("Last rendered snapshot · listen in context before changing a layer.");
                 let review = &report["musical_review"];
+                if let Some(questions) = review["highlights"].as_array().filter(|q| !q.is_empty()) {
+                    ui.label(theme::micro_heading("Listen for"));
+                    for cue in questions {
+                        let position = cue["position"].as_str().unwrap_or("Passage");
+                        let source = if cue["source"] == "project_events" {
+                            "Score"
+                        } else {
+                            "Measured stems"
+                        };
+                        let tracks = cue["track_ids"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_u64)
+                            .filter_map(|id| self.project.track(id))
+                            .map(|t| t.name.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" + ");
+                        if ui.link(format!("{position} · {tracks}")).clicked() {
+                            seek = cue["range_ticks"][0].as_u64();
+                        }
+                        ui.small(format!(
+                            "{source} · {}",
+                            cue["listen_for"].as_str().unwrap_or_default()
+                        ));
+                    }
+                }
                 ui.push_id("job-mix", |ui| bounce::draw_report(ui, &report));
                 if review["production"]["sustained_overlaps_checked"] == false
                     && review["production"]["pairs_checked"]

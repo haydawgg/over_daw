@@ -888,6 +888,20 @@ fn memory_excludes_unapproved_and_foreign_journal_text() {
         memory["journal"]["approved"][0]["text"],
         "Keep the entrance"
     );
+    // An explicit change of direction can override a preference. Merely
+    // reading an approved entry must neither block nor authorize an edit.
+    let track = h.project.tracks[0].id;
+    let clip = h.project.add_clip(track, "Entrance", 0, 3840).unwrap();
+    h.project.add_note(track, clip, 70, 80, 0, 120).unwrap();
+    let proposal=call_tool(&mut h,"batch",&json!({"dry_run":true,"keep_previous":true,
+        "description":"Try a quieter entrance this time.",
+        "actions":[{"tool":"edit_midi_notes","args":{"track":track,"clip_id":clip,"all":true,"velocity":61}}]})).unwrap();
+    assert!(proposal["preview_id"].is_string());
+    assert_eq!(h.project.clip(track, clip).unwrap().notes[0].velocity, 80);
+    assert_eq!(
+        read(&path, &id).unwrap().entries[0].text,
+        "Keep the entrance"
+    );
     h.project.journal_id = Some("2".repeat(32));
     let other = call_tool(&mut h, "get_musical_memory", &json!({})).unwrap();
     assert_eq!(other["journal"]["available"], false);

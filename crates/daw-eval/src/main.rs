@@ -6,6 +6,7 @@ mod compare;
 mod listen;
 #[cfg(test)]
 mod production;
+mod revisions;
 mod run;
 mod serve;
 
@@ -25,6 +26,7 @@ overdaw-beat-eval: measure how well models make beats with OverDAW's co-producer
 
 USAGE
   overdaw-beat-eval run [options]        Give each case to a model, then score the result
+  overdaw-beat-eval revise [options]     Test multi-turn revisions (--seed, --runs, --agent or --agent-cmd)
   overdaw-beat-eval listen [options]     Test what a model can tell about sound
   overdaw-beat-eval score PROJECT        Score a saved project (.overdaw.json)
   overdaw-beat-eval compare A B          Compare two evals (folders or summary.json files)
@@ -155,6 +157,7 @@ fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let result = match argv.first().map(String::as_str) {
         Some("run") => cmd_run(&argv[1..]),
+        Some("revise") => revisions::command(&argv[1..]),
         Some("listen") => cmd_listen(&argv[1..]),
         Some("score") => cmd_score(&argv[1..]),
         Some("compare") => cmd_compare(&argv[1..]),
@@ -412,7 +415,7 @@ fn cmd_serve(argv: &[String]) -> Result<(), String> {
     let a = Args::parse(
         argv,
         &["project", "start", "samples", "log", "session"],
-        &["share-images"],
+        &["share-images", "revision-trial"],
     )?;
     let path = PathBuf::from(a.get("project").ok_or("serve needs --project FILE")?);
     let log_path = a.get("log").map(PathBuf::from);
@@ -488,8 +491,19 @@ fn cmd_serve(argv: &[String]) -> Result<(), String> {
         session: session_path,
     };
     let stdin = std::io::stdin();
-    serve::serve(&mut host, stdin.lock(), std::io::stdout().lock(), &outputs)
-        .map_err(|e| format!("stdio failed: {e}"))?;
+    if a.has("revision-trial") {
+        let trial = revisions::Trial::new(host.project());
+        serve::serve_trial(
+            &mut host,
+            stdin.lock(),
+            std::io::stdout().lock(),
+            &outputs,
+            Some(trial),
+        )
+    } else {
+        serve::serve(&mut host, stdin.lock(), std::io::stdout().lock(), &outputs)
+    }
+    .map_err(|e| format!("stdio failed: {e}"))?;
     Ok(())
 }
 

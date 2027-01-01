@@ -160,3 +160,100 @@ fn glide_protects_a_linked_copies_final_partial_repeat_reset() {
         assert_eq!((events[6].tick, events[6].value), (480, 0));
     }
 }
+
+#[test]
+fn protect_first_return_after_link_propagation() {
+    let (mut h, t, [a, b]) = linked();
+    let original = h.project.clone();
+    let args = json!({"dry_run":true,"keep_previous":true,"preserve":{"ranges":[[0,3840]]},
+        "actions":[{"tool":"write_midi_notes","args":{"track":t,"clip_id":b,"notes":[{"pitch":70,"start":"1.2.1","duration":"1/16"}]}}]});
+    assert!(
+        call_tool(&mut h, "batch", &args)
+            .unwrap_err()
+            .contains("preservation_conflict")
+    );
+    assert!(h.preview.is_none());
+    assert_eq!(h.project, original);
+    let mut free = args;
+    free["actions"].as_array_mut().unwrap().insert(
+        0,
+        json!({"tool":"edit_clips","args":{"track":t,"clip_id":b,"operation":"make_independent"}}),
+    );
+    call_tool(&mut h, "batch", &free).unwrap();
+    assert_eq!(
+        h.preview.as_ref().unwrap().projects().1.clip(t, a),
+        original.clip(t, a)
+    );
+    assert_eq!(h.project, original);
+}
+
+#[test]
+fn chorus_brief_two_options_and_a_gentler_child() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    h.project.markers.clear();
+    let vocal = h.project.add_track("Vocal").unwrap();
+    let hook = h.project.add_track("Hook").unwrap();
+    let t = h.project.add_track("Backing").unwrap();
+    let first = h.project.add_section(0, "Chorus");
+    let second = h.project.add_section(3840, "Chorus");
+    let mut target = 0;
+    for track in [t, vocal, hook] {
+        let clip = h.project.add_clip(track, "Phrase", 0, 7680).unwrap();
+        for tick in [0, 3840] {
+            h.project.add_note(track, clip, 62, 80, tick, 240).unwrap();
+        }
+        if track == t {
+            target = clip;
+        }
+    }
+    let original = h.project.clone();
+    let plan = call_tool(
+        &mut h,
+        "plan_arrangement",
+        &json!({"marker_id":second,"compare_to":first,"goal":"lift","groove_reference_track":t}),
+    )
+    .unwrap();
+    assert_eq!(plan["brief"]["reference"]["marker_id"], first);
+    assert_eq!(plan["brief"]["journal"]["available"], false);
+    assert_eq!(plan["brief"]["groove_reference_track"], t);
+    let stage = |h: &mut TestHost, vel, track, clip| {
+        call_tool(
+            h,
+            "batch",
+            &json!({
+        "dry_run":true,"keep_previous":true,"preserve":{"track_ids":[vocal,hook],"ranges":[[0,3840]]},
+        "actions":[{"tool":"edit_midi_notes","args":{"track":track,"clip_id":clip,"start_from":"2.1.1","velocity":vel}}]}),
+        )
+    };
+    let a = stage(&mut h, 92, t, target).unwrap();
+    let b = stage(&mut h, 100, t, target).unwrap();
+    let lead = h.project.track(vocal).unwrap().clips[0].id;
+    assert!(
+        stage(&mut h, 90, vocal, lead)
+            .unwrap_err()
+            .contains("preservation_conflict")
+    );
+    let c=call_tool(&mut h,"revise_dynamics",&json!({"preview_id":b["preview_id"],"track":t,"start_tick":3840,"end_tick":7680,"velocity_delta":-5})).unwrap();
+    assert_eq!(c["parent_preview_id"], b["preview_id"]);
+    assert_ne!(a["preview_id"], b["preview_id"]);
+    assert_ne!(c["preview_id"], b["preview_id"]);
+    assert_eq!(
+        call_tool(&mut h, "get_overdaw_context", &json!({})).unwrap()["previews"]["pending"],
+        3
+    );
+    assert_eq!(h.project, original);
+    call_tool(
+        &mut h,
+        "apply_preview",
+        &json!({"preview_id":c["preview_id"]}),
+    )
+    .unwrap();
+    assert_eq!(h.project.track(vocal), original.track(vocal));
+    assert_eq!(h.project.track(hook), original.track(hook));
+    let notes = &h.project.clip(t, target).unwrap().notes;
+    assert_eq!((notes[0].velocity, notes[1].velocity), (80, 95));
+    assert_eq!(h.edits.undo_len(), 1);
+    call_tool(&mut h, "undo", &json!({})).unwrap();
+    assert_eq!(h.project.tracks, original.tracks);
+}

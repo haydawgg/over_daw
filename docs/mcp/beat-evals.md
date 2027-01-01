@@ -226,6 +226,43 @@ score means the model can find such facts in a render. It does not measure
 taste, or how it copes with a dense mix. With few runs, compare question by
 question and expect some luck.
 
+## Multi-turn revisions
+
+The `revise` command uses a short seeded song with two chorus markers. The
+client stages two options, receives follow-up feedback on the first unfiltered
+`get_preview_status` with two choices, then makes B gentler. The session
+retains all three options. The runner checks snapshots, original IDs,
+routing, timing and exact velocity differences. It never authorizes Apply.
+
+A separate harness can use the standard `serve --project FILE --session FILE
+--log FILE` transport and handle feedback itself. Omit `--revision-trial`
+for real sessions. The flag only injects the scripted follow-up in evals.
+The [smoke client](../../scripts/coproducer-revision-smoke.py) shows how to
+read the section brief, pass locks, stage alternatives and revise a parent.
+New session fields include `first_preview_call`, `first_preview_ms`,
+`unsupported_calls`, `displaced_previews` and `recovered_errors`. The last
+counts a subsequent successful call to the same tool after one or more
+errors. Time starts at server startup. The first preview is a new staged ID.
+Musical validity is checked separately.
+
+The optional model runner accepts the same explicit agent configuration as
+`listen`, plus `--runs` (default 3), `--seed`, `--label`, `--out` and
+`--timeout`. Keep the agent, seed, time limit and prompts fixed between
+builds. Inspect `summary.json` for raw results, first-try and recovered
+successes, provider errors, median calls and time to staging, and reported
+cost. A successful run renders the original and checked revision to PCM16
+outside the client session.
+
+For blind review, run `python scripts/coproducer-blind.py prepare BEFORE AFTER OUT`
+on two revision run folders. It pairs successful matching seeds, checks that
+the original renders agree, and randomizes Original, baseline and candidate
+after matching stereo RMS without boosting peaks. Give listeners only the
+`listen` subfolder. Record A, B, C or tie in `votes.csv` together with what
+changed and whether they would keep it. Use
+`python scripts/coproducer-blind.py score OUT` to tally the choices. RMS matching
+does not guarantee equal perceived loudness. A scripted pass measures the
+protocol and constraints. Only listening can establish a preference.
+
 ## Other commands
 
 - `score PROJECT --case ID` or `--brief JSON` scores any saved project,

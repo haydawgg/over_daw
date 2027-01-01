@@ -2200,3 +2200,34 @@ mod drum_grids;
 mod sound_tools;
 
 mod arrangement_readback;
+
+#[test]
+fn orientation_tracks_revisions_and_keeps_choices() {
+    let mut h = headless::HeadlessHost::new(headless::HeadlessHost::empty_project(), None, vec![]);
+    let ctx =
+        |h: &mut headless::HeadlessHost| call_tool(h, "get_overdaw_context", &json!({})).unwrap();
+    let initial = ctx(&mut h);
+    assert_eq!(initial["host"], "headless");
+    assert_eq!(initial["access"]["can_compare"], false);
+    assert_eq!(initial["access"]["can_analyze"], true);
+    call_tool(&mut h, "set_tempo_meter_loop", &json!({"bpm":132})).unwrap();
+    assert_ne!(
+        initial["project"]["edit_revision"],
+        ctx(&mut h)["project"]["edit_revision"]
+    );
+    for i in 0..4 {
+        let c = ctx(&mut h);
+        assert!(
+            c["next"]["edit_workflow"]
+                .as_str()
+                .unwrap()
+                .contains("keep_previous:true")
+        );
+        call_tool(&mut h,"batch",&json!({"dry_run":true,"keep_previous":true,"actions":[{"tool":"set_tempo_meter_loop","args":{"bpm":124+i}}]})).unwrap();
+        let c = ctx(&mut h);
+        assert_eq!(c["previews"]["pending"], i + 1);
+        assert_eq!(c["next"]["first"], "get_preview_status");
+    }
+    assert_eq!(ctx(&mut h)["previews"]["free"], 0);
+    assert_eq!(h.project().transport.bpm, 132.);
+}

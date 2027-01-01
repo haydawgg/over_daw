@@ -158,6 +158,15 @@ impl HeadlessHost {
         self.preview.is_some()
     }
 
+    /// Borrow the actual staged snapshots for offline evaluation without applying.
+    #[must_use]
+    pub fn choices(&self) -> Vec<&BatchPreview> {
+        self.preview
+            .as_ref()
+            .map(|p| self.memory.directions(p))
+            .unwrap_or_default()
+    }
+
     /// Increases with every committed edit, undo and redo.
     #[must_use]
     pub fn revision(&self) -> u64 {

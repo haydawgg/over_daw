@@ -21,6 +21,13 @@ const MAX_LOGGED_ERROR: usize = 600;
 #[derive(Debug, Default)]
 pub struct Session {
     pub tool_calls: u64,
+    pub unsupported_calls: u64,
+    pub displaced_previews: u64,
+    pub first_preview_call: Option<u64>,
+    pub first_preview_ms: Option<u64>,
+    pub recovered_errors: u64,
+    pending_errors: HashSet<String>,
+    pub trial: Option<crate::revisions::Trial>,
     pub errors: u64,
     pub by_tool: BTreeMap<String, u64>,
     pub failed_by_tool: BTreeMap<String, u64>,
@@ -51,6 +58,12 @@ impl Session {
     pub fn to_json(&self, host: &HeadlessHost) -> Value {
         json!({
             "tool_calls": self.tool_calls,
+            "unsupported_calls":self.unsupported_calls,
+            "displaced_previews":self.displaced_previews,
+            "first_preview_call":self.first_preview_call,
+            "first_preview_ms":self.first_preview_ms,
+            "recovered_errors":self.recovered_errors,
+            "revision_trial":self.trial.as_ref().map(|t|t.grade(host)),
             "errors": self.errors,
             "beat_report_calls": self.by_tool.get("beat_report").copied().unwrap_or(0),
             "lint_runs": self.lint_runs,
@@ -87,11 +100,24 @@ pub struct Outputs {
 pub fn serve(
     host: &mut HeadlessHost,
     input: impl BufRead,
-    mut output: impl Write,
+    output: impl Write,
     outputs: &Outputs,
 ) -> io::Result<Session> {
+    serve_trial(host, input, output, outputs, None)
+}
+
+pub fn serve_trial(
+    host: &mut HeadlessHost,
+    input: impl BufRead,
+    mut output: impl Write,
+    outputs: &Outputs,
+    trial: Option<crate::revisions::Trial>,
+) -> io::Result<Session> {
     let started = Instant::now();
-    let mut session = Session::default();
+    let mut session = Session {
+        trial,
+        ..Session::default()
+    };
 
     if let Some(project_path) = host.project_path() {
         let project_canon = daw_save::save::canonical_project_path(project_path);
@@ -187,6 +213,7 @@ fn one(
         .then(|| req.params["uri"].as_str().unwrap_or("?").to_owned());
     let args = req.params.get("arguments").cloned();
     let revision = host.revision();
+    let previous: Vec<_> = host.choices().iter().map(|p| p.id().to_owned()).collect();
     let t0 = Instant::now();
     let mut reply = handle_request(host, req).map(to_value);
     if host.revision() != revision
@@ -215,6 +242,38 @@ fn one(
             session.apply_failed = false;
         }
         session.tool_calls += 1;
+        let choices = host.choices();
+        if error.is_none()
+            && choices
+                .iter()
+                .any(|p| !previous.iter().any(|id| id == p.id()))
+        {
+            session.displaced_previews += previous
+                .iter()
+                .filter(|id| !choices.iter().any(|p| p.id() == *id))
+                .count() as u64;
+            session.first_preview_call.get_or_insert(session.tool_calls);
+            session
+                .first_preview_ms
+                .get_or_insert(started.elapsed().as_millis() as u64);
+        }
+        if error.is_some() {
+            session.pending_errors.insert(name.clone());
+            if reply
+                .as_ref()
+                .is_some_and(|r| r["result"]["structuredContent"]["code"] == "unsupported_host")
+            {
+                session.unsupported_calls += 1;
+            }
+        } else {
+            session.recovered_errors += u64::from(session.pending_errors.remove(name));
+            if let Some(t) = &mut session.trial
+                && name == "get_preview_status"
+                && let Some(r) = &mut reply
+            {
+                t.feedback(host, r);
+            }
+        }
         *session.by_tool.entry(name.clone()).or_default() += 1;
         if error.is_some() {
             session.errors += 1;

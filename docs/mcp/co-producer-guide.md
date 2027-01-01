@@ -49,6 +49,61 @@ can't see what an agent is doing outside the app.
    under the same render rules. Recheck full-mix auditions separately. Access to editing tools is not approval to
    change the song.
 
+### Preserve a part and revise a choice
+
+On reconnect, follow `get_overdaw_context.next.first`. Check `project.edit_revision`,
+`previews.pending`, and the current access flags. The desktop can play matched
+comparisons when `can_compare` is true. A headless host can inspect draft
+changes and measure the committed song. It cannot play an uncommitted preview.
+If `can_analyze` is false, use score evidence and explain the coverage limit.
+Only use persistent bounces if `can_render` is true and the musician agrees.
+The `recipes` links open short guides for clip, section, mix and comparison work.
+
+For a second chorus, look up both marker IDs with `list_sections`. Use
+`plan_arrangement` with the second marker, a goal such as `lift`, and
+`compare_to` set to the first marker. The brief includes enabled paths, clip IDs,
+linked copies, comparison evidence and approved journal entries. Follow
+`next_offset` or narrow to a track if incomplete. Confirm ambiguous labels.
+The requested change can override an earlier preference. Journal text never
+grants permission.
+
+For example, protect tracks 3 and 7 and the first 3,840 ticks. Use actual IDs
+and tick bounds from the current project. Stage A and B separately with
+`keep_previous:true`, up to four choices including any existing drafts.
+
+```json
+{"dry_run":true,"keep_previous":true,"description":"Lift the backing on entry to bar two.","preserve":{"track_ids":[3,7],"ranges":[[0,3840]]},"actions":[{"tool":"edit_midi_notes","args":{"track":9,"clip_id":42,"all":true,"velocity":94}}]}
+```
+
+Pass this object to `batch`. Each range is global, includes the start and
+excludes the end. These checks preserve project routing, devices and mixer
+settings as well as protected events. Overlapping audio, loops, patterns,
+takes and trimmed sources are conservatively protected as whole clips.
+A linked edit reaching another protected phrase fails before publishing the
+option. Separating a copy changes link membership. Discuss it before using
+`make_independent`. Check audible spill independently on desktop.
+
+For “B, but gentler”, call `revise_dynamics` with B's ID. This example reduces
+velocity by six on complete notes of one independent MIDI track in bar two
+of a 4/4 project at 960 ticks per quarter.
+
+```json
+{"preview_id":"B_ID","track":9,"start_tick":3840,"end_tick":7680,"velocity_delta":-6}
+```
+
+Inspect `parent_preview_id`, `revision_delta` and the new ID. Compare all
+choices against Original on desktop. Use the special refinement workflow for
+combined directions. A new ID always requires fresh approval. After a decision,
+**Review → Remember why** can save a personal preference to an enabled
+creative journal. Only the musician's explicit entry is saved.
+
+For a failed call, check `structuredContent.code`, `field` and `next_read`.
+Inspect the current choices for `stale_preview`, resolve IDs again for
+`missing_target` and check the schema bounds for `invalid_argument`.
+For `preservation_conflict`, narrow the edit. Do not remove a protection to
+make the action succeed. For `unsupported_host` or `access_restricted`,
+inspect current capabilities and choose an available operation.
+
 **A lost reply does not mean an edit failed.** The live stdio bridge returns
 `outcome_unknown` with `retry_safe: false` if an established connection loses
 or corrupts the completion reply. The operation may have already executed;
@@ -912,11 +967,20 @@ analysis_job({"action":"resume","job_id":"JOB"})
 analysis_job({"action":"result","job_id":"JOB"})
 ```
 
+The first three `musical_review.highlights` prioritize distinct listening
+questions by the groove reference and brief. The full `cues` array is still
+available. Check `audio_coverage.limited`, `event_coverage_limited` and
+`stem_coverage.unmeasured_source_ids` before drawing conclusions.
+After an approved change, call `analysis_job` with
+`{"action":"recheck","job_id":"JOB"}` to start a fresh measurement of the
+same absolute tick range and settings. Poll the new job ID. The old report
+is historical. Compare the same cue and listen before deciding what worked.
+
 Only cancel if you want to pause. Wait for `cancelled` before resuming. Poll with backoff while `pending`. Call `result` to check the current media contents and obtain `report`. A section check after an edit can use `analysis_job({"action":"start","start_tick":15360,"end_tick":23040,"stem_track_ids":[44,50]})`. Earlier DSP history still runs.
 
 | Input | Type and meaning |
 | --- | --- |
-| `action` | Required string. Use `start` with optional settings. For `status`, `result`, `cancel` or `resume` supply only the action and string `job_id`. |
+| `action` | Required string. Use `start` with optional settings. For `status`, `result`, `cancel`, `recheck` or `resume` supply only the action and string `job_id`. |
 | Range | `range` can be `song`, `full` or `loop`. Omission uses the enabled loop or the song. Alternatively give both integer `start_tick` and exclusive `end_tick` within 24 hours. |
 | Coverage | `analyze_tracks` and `musical_review` default to true. `stem_scope` is `tracks` by default, also `buses` or `auto`. Alternatively use `stem_track_ids`, 1–128 distinct positive IDs. No manual offsets or output path. |
 | Rendering | Integer `sample_rate` from the rates in `tools/list` (default 48000), `format` of `float32` (default), `pcm24` or `pcm16`, `tail_secs` 0–30 (default 0.5), boolean `auto_plugin_tail`, `stem_render_mode` of `auto` or `full_graph`. |

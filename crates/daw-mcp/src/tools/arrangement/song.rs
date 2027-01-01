@@ -115,7 +115,27 @@ pub(in crate::tools) fn read(
     let p = host.project();
     let meter = p.signature_map();
     let first = args.get("start_bar").and_then(Value::as_u64).unwrap_or(1) - 1;
-    let bars = args.get("bars").and_then(Value::as_u64).unwrap_or(256);
+    let (first, bars) = if name == "plan_arrangement"
+        && !args.contains_key("start_bar")
+        && !args.contains_key("bars")
+    {
+        let s = p
+            .sections()
+            .into_iter()
+            .find(|s| Some(s.marker_id) == args["marker_id"].as_u64())
+            .ok_or("Unknown marker")?;
+        let at = meter.bar_index(s.start_tick);
+        let first = at.saturating_sub(2);
+        (
+            first,
+            (meter.bar_index(s.end_tick.saturating_sub(1)) + 1 - first).clamp(1, 34),
+        )
+    } else {
+        (
+            first,
+            args.get("bars").and_then(Value::as_u64).unwrap_or(256),
+        )
+    };
     let start = meter.bar_tick(first);
     let total = p.sections_end_tick();
     let mut end = meter.bar_tick(first + bars).min(total);
@@ -329,9 +349,92 @@ pub(in crate::tools) fn read(
                 anchor.iter().map(|c| c.track).collect(),
             ),
         };
+        let target = sections
+            .iter()
+            .find(|s| Some(s.marker_id) == args["marker_id"].as_u64())
+            .ok_or("Unknown marker")?;
+        let mut request = json!({"marker_id":target.marker_id});
+        for key in ["compare_to", "track", "offset"] {
+            if let Some(v) = args.get(key) {
+                request[key] = v.clone();
+            }
+        }
+        let mut brief = super::read(p, request.as_object().unwrap())?;
+        if brief["reference"]["start_tick"]
+            .as_u64()
+            .is_some_and(|r| r >= at)
+        {
+            return Err("compare_to must identify an earlier section.".into());
+        }
+        let reference = args
+            .get("groove_reference_track")
+            .map(|v| resolve_track_id_value(p, v))
+            .transpose()?;
+        let mut incomplete = !brief["next_offset"].is_null()
+            || brief["section"]["complete_span"] != true
+            || brief["reference"]["complete_span"] == false
+            || end < target.end_tick;
+        let until = brief["section"]["inspected_until_tick"]
+            .as_u64()
+            .unwrap_or(end);
+        let mut clip_budget = WORK_PER_REQUEST;
+        for row in brief["tracks"].as_array_mut().into_iter().flatten() {
+            let Some(t) = row["track_id"].as_u64().and_then(|id| p.track(id)) else {
+                continue;
+            };
+            let mut clips = vec![];
+            let mut limited = false;
+            for (id, start, len, muted, midi) in t
+                .clips
+                .iter()
+                .map(|c| (c.id, c.start_tick, c.length_ticks, c.muted, true))
+                .chain(
+                    t.audio_clips
+                        .iter()
+                        .map(|c| (c.id, c.start_tick, c.length_ticks, c.muted, false)),
+                )
+            {
+                if clip_budget == 0 {
+                    limited = true;
+                    break;
+                }
+                clip_budget -= 1;
+                if start >= until || start.saturating_add(len) <= at {
+                    continue;
+                }
+                if clips.len() == 16 {
+                    limited = true;
+                    break;
+                }
+                let linked = if midi { p.linked_copies(id) } else { &[] };
+                limited |= linked.len() > 16;
+                clips.push(json!({"clip_id":id,"kind":if midi{"midi"}else{"audio"},"muted":muted,
+                    "range_ticks":[start,start.saturating_add(len)],"linked_copies":linked.iter().take(16).collect::<Vec<_>>()}));
+            }
+            row["clips"] = json!(clips);
+            row["clips_limited"] = json!(limited);
+            row["enabled_path"] = json!(
+                master_path_during(p, t, [at, until])
+                    && (!solo || Track::solo_audible(t, &p.tracks))
+            );
+            incomplete |= limited
+                || row["target"]["work_limited"] == true
+                || row["reference"]["work_limited"] == true;
+        }
+        brief["bar_range"] = json!([
+            meter.bar_index(at) + 1,
+            meter.bar_index(target.end_tick.saturating_sub(1)) + 1
+        ]);
+        brief["groove_reference_track"] = json!(reference);
+        brief["journal"] = decisions(p, host.project_path());
+        brief["incomplete"] = json!(incomplete);
+        brief["source"] = json!(
+            "Score and placement. Confirm ambiguous labels by ID. Current explicit instructions take precedence over journal preferences."
+        );
+        out["brief"] = brief;
         out["plan"] = json!({"goal":args["goal"],"lead_in":[lead,at],"entry":[at,slices[i].end],
             "suggestion":idea,"candidate_tracks":tracks,"anchor":anchor.map(|c|c.report(&meter,&sections)),
-            "next":"Inspect the candidate clips and any approved locks. Stage and compare the boundary before asking for approval."});
+            "next":"Check linked copies and explicit constraints. Use batch preserve, keep_previous:true and a musical description. Compare only when access.can_compare."});
     }
     Ok(out)
 }

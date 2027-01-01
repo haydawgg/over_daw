@@ -1,5 +1,5 @@
 //! Cheap orientation to the bound window; never enumerate the installed catalog,
-//! touch session memory, clone the project or initiate probes on the UI thread.
+//! allocate snapshots, clone the project or initiate probes on the UI thread.
 use super::*;
 
 /// Display labels are untrusted data. Omit path-like labels and bound their size;
@@ -35,7 +35,8 @@ fn append_track(slots: &mut Vec<Value>, t: &Track) {
     );
 }
 
-pub(super) fn read(host: &impl LiveHostBackend) -> Value {
+pub(super) fn read(host: &mut impl LiveHostBackend) -> Value {
+    let pending = usize::from(host.batch_preview().is_some()) + host.memory().alternatives().len();
     let p = host.project();
     let (track_id, clip_id) = host.selection();
     let focus = track_id.and_then(|id| p.track(id));
@@ -73,19 +74,41 @@ pub(super) fn read(host: &impl LiveHostBackend) -> Value {
         });
     let blocker = host.edit_blocker();
     let available = blocker.is_none();
-    let workflow = match mode {
-        "propose_only" => {
-            "Stage batch dry_run:true with keep_previous:true. Audition, then let the user apply or discard in OverDAW."
-        }
-        "read_only" => "Inspect only. Ask the user before switching access in OverDAW.",
-        _ => "Preview with batch dry_run:true; apply_preview only after approval.",
+    let desktop = access["desktop"] == true;
+    let stage = available && mode != "read_only";
+    let native = crate::analysis::jobs::require_native(p).is_ok();
+    let analyze = stage && native;
+    let compare = stage && native && desktop && access["playing"] != true;
+    let workflow = if !stage {
+        "Inspect the score only. Check write_blocker before proposing edits."
+    } else if pending >= 4 {
+        "All four slots occupied. Inspect get_preview_status. Ask the musician which to keep before discarding anything."
+    } else if mode == "propose_only" {
+        "Stage batch dry_run:true with keep_previous:true. Only the musician can Apply or Discard."
+    } else {
+        "Stage batch dry_run:true with keep_previous:true. Apply or discard only after approval of the specific ID."
+    };
+    let review = if !stage {
+        "beat_report"
+    } else if compare {
+        "audition_preview prepare with compare_all:true and matched:true"
+    } else if !native {
+        "Inspect score and get_preview_status. Native analysis cannot measure third-party devices."
+    } else if desktop {
+        "Inspect get_preview_status. Pause playback before comparing."
+    } else {
+        "Inspect get_preview_status. analysis_job measures the committed song only. No preview playback."
     };
     json!({
         "app": {"name":"OverDAW","version":crate::SERVER_VERSION,
             "capabilities":["audio and MIDI editing","arrangement","instruments and effects","mixing and offline bounce"]},
-        "project": {"name":label(&p.name),"document_generation":host.edit_revision().0,"track_count":p.tracks.len()},
+        "host":if desktop {"desktop"} else {"headless"},
+        "previews":{"pending":pending,"capacity":4,"free":4usize.saturating_sub(pending)},
+        "project": {"edit_revision":host.edit_revision().1,"name":label(&p.name),"document_generation":host.edit_revision().0,"track_count":p.tracks.len()},
         "selection": {"track_id":track_id,"track_name":focus.and_then(|t| label(&t.name)),"clip_id":clip_id},
-        "access": {"mode":mode,"audio_sharing":access["audio_sharing"]==true,"image_sharing":access["image_sharing"]==true,"can_stage":available && mode!="read_only",
+        "access": {"mode":mode,"can_analyze":analyze,"native_devices_only":native,"can_compare":compare,
+            "can_render":stage && mode=="edit" && access["bounce_busy"]!=true,
+            "can_discard":mode=="edit" && access["local_trial"]!=true,"audio_sharing":access["audio_sharing"]==true,"image_sharing":access["image_sharing"]==true,"can_stage":available && mode!="read_only",
             "can_apply":available && mode=="edit","can_edit_directly":available && mode=="edit",
             "read_only":access["read_only"].as_bool(),"recording":access["recording"].as_bool(),
             "finalizing":access["finalizing"].as_bool(),"write_blocker":blocker},
@@ -93,7 +116,9 @@ pub(super) fn read(host: &impl LiveHostBackend) -> Value {
         "installed_catalog":{"scan":host.plugin_scan_status().label(),"lookup":"list_plugins"},
         "guide_uri": crate::protocol::GUIDE_URI,
         "beat_guide_uri": crate::protocol::BEATS_URI,
-        "next":{"near_selection":"get_musical_context","all_tracks_and_routing":"get_session_overview","plugin_parameters":"list_plugin_params",
+        "recipes":crate::protocol::recipe_links(),
+        "next":{"first":if pending>0 {"get_preview_status"}else{"get_musical_context"},
+            "review":review,"near_selection":"get_musical_context","all_tracks_and_routing":"get_session_overview","plugin_parameters":"list_plugin_params",
             "midi_expression":"list_midi_expression","beat_quality":"beat_report","section_development":"list_sections with marker_id and compare_to","arrangement_placement":"get_clip_edit_scope","edit_workflow":workflow}
     })
 }

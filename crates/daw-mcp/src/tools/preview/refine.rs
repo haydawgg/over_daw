@@ -260,6 +260,8 @@ impl SessionMemory {
         if p.outdated_parts {
             return Err(STALE.into());
         }
+        p.preserve.check(&p.before, &r.project)?;
+        p.result["parent_preview_id"] = json!(r.parent);
         let label = p.label.clone();
         // The parent batch no longer describes this performance. Only the
         // fresh preview ID identifies the exact revision heard by the user.

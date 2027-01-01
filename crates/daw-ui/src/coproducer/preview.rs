@@ -246,6 +246,20 @@ impl DawApp {
                 }
                 self.draw_endings(ui);
                 self.draw_audition(ui);
+                let rev=(self.doc.generation,self.edits.history().revision());
+                if self.coproducer.trial.is_none()
+                    && let Some((status,Some(report)))=self.coproducer.memory.analysis.latest(rev)
+                    && status["status"]=="complete"
+                    && let Some(p)=self.coproducer.preview.as_ref().filter(|p|p.is_current(rev,&self.project))
+                    && let Some(args)=bounce::review_panel(ui,&report,Some((p.id(),p.combined_range().is_some())))
+                {
+                    let ui_time=self.last_ui_time;
+                    let verified=daw_mcp::tools::call_tool(&mut DawAppMcpAdapter{app:self,ui_time},"analysis_job",&json!({"action":"result","job_id":status["job_id"]}));
+                    self.coproducer.last_error=verified.and_then(|v|{
+                        if v["status"]!="complete" {return Err("Check this passage again before listening.".into());}
+                        self.audition(ui.ctx(),&args).map(|_|())
+                    }).err();
+                }
                 let Some(preview) = &self.coproducer.preview else {
                     return;
                 };

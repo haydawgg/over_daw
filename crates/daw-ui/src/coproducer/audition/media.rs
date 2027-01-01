@@ -274,6 +274,7 @@ impl DawApp {
             "listen_to_preview"
             | "critique_performance"
             | "compare_alternatives"
+            | "revise_dynamics"
             | "refine_performance"
             | "analyze_performance"
             | "apply_preview"

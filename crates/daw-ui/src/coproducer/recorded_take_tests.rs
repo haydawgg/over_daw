@@ -103,6 +103,18 @@ fn recorded_take_loopback_requires_approval_obeys_locks_and_restores_the_edit() 
     app.recording.session = Some(crate::recording::tests::midi_recording_session(t));
     let live = rpc(&mut app, &ctx, "get_recording_status", json!({})).unwrap();
     assert_eq!(live["state"], "recording");
+    let access = rpc(&mut app, &ctx, "get_overdaw_context", json!({})).unwrap();
+    assert_eq!(access["access"]["recording"], true);
+    for key in [
+        "can_stage",
+        "can_apply",
+        "can_analyze",
+        "can_render",
+        "can_compare",
+    ] {
+        assert_eq!(access["access"][key], false);
+    }
+
     assert_eq!(live["target_count"], 1);
     assert_eq!(live["targets"][0]["track_id"], t);
     assert!(

@@ -53,6 +53,24 @@ pub fn validate_tool_args(name: &str, args: &Map<String, Value>) -> Result<(), S
     validate(name, args, false)
 }
 
+/// Include schema bounds for the field that failed validation, if available.
+pub fn validate_rpc_args(name: &str, args: &Map<String, Value>) -> Result<(), String> {
+    validate_tool_args(name, args).map_err(|err| {
+        let field = err.split('`').nth(1);
+        let mut detail: Value =
+            serde_json::from_str(&crate::protocol::recovery("invalid_argument", &err, field))
+                .unwrap();
+        if let (Some(key), Some(schema)) = (field, schemas().get(name)) {
+            for bound in ["minimum", "maximum", "minItems", "maxItems"] {
+                if let Some(v) = schema["properties"][key].get(bound) {
+                    detail[bound] = v.clone();
+                }
+            }
+        }
+        detail.to_string()
+    })
+}
+
 /// [`validate_tool_args`] for one `batch` action, whose top-level values may
 /// be `{"from_action": "1/track_id"}` references resolved while it runs.
 pub fn validate_batch_action_args(name: &str, args: &Map<String, Value>) -> Result<(), String> {

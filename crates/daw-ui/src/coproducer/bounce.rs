@@ -108,7 +108,10 @@ impl DawApp {
         render: impl FnOnce(McpBounce) -> Result<Value, String> + Send + 'static,
     ) {
         if let Err(err) = self.coproducer_mutation_guard() {
-            return reject(env, err);
+            return reject(
+                env,
+                daw_mcp::protocol::recovery("access_restricted", err, None),
+            );
         }
         // A previous worker may have replied since the start of this frame.
         self.poll_coproducer_bounce();
@@ -194,15 +197,27 @@ pub(super) fn review_panel(
     ui.collapsing(format!("Listening notes · last render ({})",cues.len()),|ui|{
         ui.weak("Listening questions, not a grade. Stage a revision to A/B it against the original.");
         if cues.is_empty(){ui.label("No cues in the measured range. That is not a quality verdict.");}
-        for (i,c) in cues.iter().enumerate(){
+        if review["event_coverage_limited"]==true || review["audio_coverage"]["limited"]==true {
+            ui.weak("Limited coverage. Unmeasured parts may still need attention.");
+        }
+        let highlights=review["highlights"].as_array().unwrap_or(cues);
+        for (i,c) in highlights.iter().enumerate(){
             let label=match c["code"].as_str(){Some("kick_bass_pocket")=>"Kick / bass pocket",Some("short_hat_choke")=>"Short hat accent",Some("return_phrase")=>"Returning phrase",Some("mono_translation")=>"Small-speaker balance",Some("possible_low_masking")=>"Low-end overlap",_=>"Listening cue"};
             ui.push_id(i,|ui|{
-                ui.strong(format!("{:.1}s · {label}",c["song_seconds"][0].as_f64().unwrap_or_default()));
+                let at=c["position"].as_str().unwrap_or("Passage");
+                let source=if c["source"]=="project_events" {"Score"}else{"Measured stems"};
+                ui.strong(format!("{at} · {label}"));
+                ui.small(format!("{source} · Tracks {}",c["track_ids"]));
                 ui.label(c["listen_for"].as_str().unwrap_or(""));
                 if let Some((id,locked))=preview && ui.add(crate::theme::Button::new(if locked {"Prepare A/B in locked range"}else{"Prepare A/B here"}).small()).clicked(){
                     let mut request=if locked {json!({"action":"prepare","matched":true})}else{c["audition"].clone()};
-                    request["preview_id"]=json!(id);listen=Some(request);
+                    request["preview_id"]=json!(id);if !locked {request["compare_all"]=json!(true);}listen=Some(request);
                 }
+            });
+        }
+        if cues.len()>highlights.len(){
+            ui.collapsing("All listening questions",|ui|{
+                for cue in cues {ui.label(format!("{} · {}",cue["position"].as_str().unwrap_or("Passage"),cue["listen_for"].as_str().unwrap_or_default()));}
             });
         }
     });

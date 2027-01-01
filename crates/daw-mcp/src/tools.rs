@@ -293,7 +293,7 @@ pub fn call_tool(
     let args_obj = args
         .as_object()
         .ok_or_else(|| "tool arguments must be a JSON object".to_owned())?;
-    crate::validate::validate_tool_args(name, args_obj)?;
+    crate::validate::validate_rpc_args(name, args_obj)?;
     let canonical = crate::validate::canonical_tool_args(name, args_obj);
     let args_obj = canonical.as_ref().unwrap_or(args_obj);
     match name {
@@ -307,10 +307,11 @@ pub fn call_tool(
         "get_scale_tones"|"suggest_phrase_contour"=>phrases::suggest(host.project(),args_obj, name=="suggest_phrase_contour"),
         "analyze_motifs" | "analyze_energy_curve" | "analyze_song_structure" | "plan_arrangement" | "get_musical_memory" => arrangement::song::read(host,name,args_obj),
         "develop_motif" => arrangement::song::develop(host,args_obj),
-        "critique_performance" | "compare_alternatives" | "refine_performance" => Err("Prepare a desktop comparison with compare_all:true first.".into()),
+        "critique_performance" | "compare_alternatives" | "refine_performance" => Err(crate::protocol::recovery("unsupported_host","Prepare a desktop comparison with compare_all:true first.",None)),
         "list_sections" => arrangement::read(host.project(), args_obj),
         "analyze_harmony" => context::harmony(host.project(), args_obj),
         "beat_report" => beat_report::report(host.project(), args_obj),
+        "revise_dynamics"=>preview::constraints::dynamics(host,args_obj),
         "get_preview_status" => preview::status(host, args_obj),
         "discard_preview" => {
             let id = preview::required_id(args_obj)?;
@@ -321,8 +322,8 @@ pub fn call_tool(
     let codes:Vec<String>=serde_json::from_value(args_obj.get("override_codes").cloned().unwrap_or(json!([]))).map_err(|_|"override_codes needs a list of approved codes")?;
     accept_reviewed_preview(host,preview::required_id(args_obj)?,&codes)
 },
-        "combine_directions" => Err("Combining directions requires the desktop comparison.".into()),
-        "audition_preview" | "compare_reference" => Err("Audition requires the desktop audio worker".into()),
+        "combine_directions" => Err(crate::protocol::recovery("unsupported_host","Combining directions requires the desktop comparison.",None)),
+        "audition_preview" | "compare_reference" => Err(crate::protocol::recovery("unsupported_host","Audition requires the desktop audio worker",None)),
         "get_recording_status" => takes::recording_status(host, args_obj),
         "list_clip_takes" => takes::list(host.project(), args_obj),
         "list_midi_expression" => expression::list(host.project(), args_obj),
@@ -350,11 +351,11 @@ pub fn call_tool(
         "get_audio_clip_detail" => timeline_audio::inspect(host.project(), args_obj),
         "analyze_mix" | "bounce_and_analyze" => host.bounce_and_analyze(args_obj),
         "sound_design" => sound_design::request(host,args_obj),
-        "listen_to_preview" | "listen_to_track" | "listen_to_project" => Err("Audio sharing requires the desktop and explicit permission".into()),
+        "listen_to_preview" | "listen_to_track" | "listen_to_project" => Err(crate::protocol::recovery("unsupported_host","Audio sharing requires the desktop and explicit permission",None)),
         // Reached inside other tools only. protocol::view_response draws it.
         "view_audio" => Err("Call view_audio on its own".into()),
         "analyze_performance" => {
-            if args_obj.contains_key("version") || args_obj.contains_key("preview_id") { return Err("For preview analysis supply preview_id and version on desktop".into()); }
+            if args_obj.contains_key("version") || args_obj.contains_key("preview_id") { return Err(crate::protocol::recovery("unsupported_host","For preview analysis supply preview_id and version on desktop",None)); }
             let id=args_obj.get("job_id").and_then(Value::as_str).ok_or("Supply job_id")?;
             let track=args_obj.get("track").and_then(Value::as_u64);
             Ok(crate::analysis::jobs::excerpt(host,id,track)?.measurements())
@@ -408,7 +409,7 @@ pub fn call_tool_with_discovery(
         .ok_or_else(|| "tool arguments must be a JSON object".to_owned())?;
     match name {
         "create_track" | "mount_plugin" | "load_drum_rack_pad" | "set_sidechain" => {
-            crate::validate::validate_tool_args(name, args_obj)?;
+            crate::validate::validate_rpc_args(name, args_obj)?;
             let canonical = crate::validate::canonical_tool_args(name, args_obj);
             let args_obj = canonical.as_ref().unwrap_or(args_obj);
             let discovered = host.discovered_plugins().to_vec();
@@ -482,6 +483,13 @@ pub fn read_resource(host: &mut impl LiveHostBackend, uri: &str) -> Result<Value
 }
 
 fn batch_error(index: usize, tool: &str, key: &str, message: &str) -> String {
+    let detail = serde_json::from_str::<Value>(message).unwrap_or_default();
+    let message = detail["message"].as_str().unwrap_or(message);
+    let key = if key.is_empty() {
+        detail["field"].as_str().unwrap_or(key)
+    } else {
+        key
+    };
     let key = if key.is_empty() && message.starts_with("track ID") {
         "track"
     } else {
@@ -515,6 +523,29 @@ fn handle_batch(
         None => false,
         Some(value) => value.as_bool().ok_or("batch `dry_run` must be a boolean")?,
     };
+    let preserve = if let Some(v) = args.get("preserve") {
+        if !dry_run {
+            return Err("preserve requires dry_run:true".into());
+        }
+        let locks: preview::constraints::Preserve =
+            serde_json::from_value(v.clone()).map_err(|e| {
+                crate::protocol::recovery(
+                    "invalid_argument",
+                    format!("Invalid preserve: {e}"),
+                    Some("preserve"),
+                )
+            })?;
+        if locks.empty() {
+            return Err(crate::protocol::recovery(
+                "invalid_argument",
+                "Provide track_ids or ranges to preserve.",
+                Some("preserve"),
+            ));
+        }
+        locks
+    } else {
+        Default::default()
+    };
     let policy = if let Some(codes) = args.get("block_new_codes") {
         if !dry_run {
             return Err("block_new_codes requires dry_run:true".into());
@@ -536,9 +567,15 @@ fn handle_batch(
     };
     let intent: Vec<MusicalIntent> = if let Some(value) = args.get("intent") {
         if !dry_run || !host.supports_direction_intent() {
-            return Err(
-                "Musical intent requires a desktop dry run and a verified audition.".into(),
-            );
+            return Err(crate::protocol::recovery(
+                if host.supports_direction_intent() {
+                    "invalid_argument"
+                } else {
+                    "unsupported_host"
+                },
+                "Musical intent requires a desktop dry run and a verified audition.",
+                Some("intent"),
+            ));
         }
         let goals: Vec<MusicalIntent> = serde_json::from_value(value.clone())
             .map_err(|e| format!("Invalid musical intent: {e}"))?;
@@ -703,6 +740,7 @@ fn handle_batch(
             label,
             alternative,
             preview::Brief {
+                preserve,
                 policy,
                 description: description.into(),
                 intent,
@@ -3786,7 +3824,11 @@ fn resolve_track_id_value(project: &Project, value: &Value) -> Result<u64, Strin
         if project.track(id).is_some() {
             return Ok(id);
         }
-        return Err(format!("track ID {id} not found"));
+        return Err(crate::protocol::recovery(
+            "missing_target",
+            format!("track ID {id} not found"),
+            Some("track"),
+        ));
     }
     if let Some(s) = value.as_str() {
         return resolve_track_id_str(project, s);
@@ -3844,7 +3886,11 @@ fn resolve_track_id_str(project: &Project, raw: &str) -> Result<u64, String> {
             "multiple tracks are named {trimmed:?}; pass numeric track_id ({exact:?})"
         ));
     }
-    Err(format!("track {trimmed:?} not found"))
+    Err(crate::protocol::recovery(
+        "missing_target",
+        format!("track {trimmed:?} not found"),
+        Some("track"),
+    ))
 }
 
 fn resolve_clip_id(track: &Track, args: &Map<String, Value>) -> Result<u64, String> {
@@ -3869,7 +3915,13 @@ fn resolve_clip_id(track: &Track, args: &Map<String, Value>) -> Result<u64, Stri
             .iter()
             .any(|c| c.id == id)
             .then_some(id)
-            .ok_or_else(|| format!("MIDI clip {id} not found on track {:?}", track.name));
+            .ok_or_else(|| {
+                crate::protocol::recovery(
+                    "missing_target",
+                    format!("MIDI clip {id} not found on track {:?}", track.name),
+                    Some("clip_id"),
+                )
+            });
     }
     let name = selector
         .map(|v| {
