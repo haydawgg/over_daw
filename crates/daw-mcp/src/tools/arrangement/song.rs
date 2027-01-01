@@ -202,6 +202,13 @@ pub(in crate::tools) fn read(
         // number of spans, even across hundreds of meter changes.
         let mut delta = vec![0i32; cuts.len()];
         for [a, b] in w.spans {
+            // The score preserves full gate/clip lengths. A bounded read only
+            // counts their intersection with this half-open analysis window.
+            let a = a.max(start);
+            let b = b.min(end);
+            if a >= b {
+                continue;
+            }
             delta[cuts.partition_point(|&x| x <= a) - 1] += 1;
             delta[cuts.partition_point(|&x| x < b)] -= 1;
         }
@@ -329,6 +336,79 @@ pub(in crate::tools) fn read(
     Ok(out)
 }
 
+/// Poly pressure belongs to the sounding key, unlike CC, bend and channel pressure.
+fn motif_pressure(
+    t: &Track,
+    n: &Attack,
+    budget: &mut u64,
+) -> Result<Vec<daw_core::MidiControlPoint>, String> {
+    let clip = &t.clips[n.clip_index];
+    if clip.control_events.is_empty() {
+        return Ok(vec![]);
+    }
+    let limit = "Phrase expression exceeds the scan budget.";
+    *budget = budget
+        .checked_sub(clip.control_events.len() as u64)
+        .ok_or(limit)?;
+    let gate = n.source_start..n.source_start + (n.until - n.tick);
+    let mut points: Vec<_> = clip
+        .control_events
+        .iter()
+        .copied()
+        .filter(|p| {
+            p.kind == daw_core::MidiControlKind::PolyPressure(n.pitch)
+                && p.channel.unwrap_or(t.midi_output_channel) == n.channel
+                && gate.contains(&p.tick)
+        })
+        .collect();
+    if points.is_empty() {
+        return Ok(points);
+    }
+    points.sort_by_key(|p| p.tick);
+    // A key gesture can belong to voices in overlapping clips as well.
+    // Use playback gates so repeats, mutes and cropped releases match the synth.
+    let absolute = |p: &daw_core::MidiControlPoint| n.tick + (p.tick - n.source_start);
+    for (index, c) in t.clips.iter().enumerate() {
+        *budget = budget.checked_sub(1).ok_or(limit)?;
+        if c.muted
+            || c.notes.is_empty()
+            || c.start_tick >= n.until
+            || c.start_tick.saturating_add(c.length_ticks) <= n.tick
+        {
+            continue;
+        }
+        let from = n.tick.saturating_sub(c.start_tick);
+        let to = (n.until - c.start_tick).min(c.length_ticks);
+        let passes = if c.looped {
+            let cycle = c.loop_cycle_ticks().max(1);
+            to.div_ceil(cycle) - from / cycle
+        } else {
+            1
+        };
+        *budget = budget
+            .checked_sub(passes.saturating_mul(c.notes.len() as u64))
+            .ok_or(limit)?;
+        if c.note_occurrences_in(from, to).any(|(other, a, b)| {
+            let onset = c.start_tick.saturating_add(a);
+            if (index == n.clip_index && onset == n.tick)
+                || other.pitch != n.pitch
+                || other.channel.unwrap_or(t.midi_output_channel) != n.channel
+            {
+                return false;
+            }
+            let i = points.partition_point(|p| absolute(p) < onset);
+            points
+                .get(i)
+                .is_some_and(|p| absolute(p) < c.start_tick.saturating_add(b))
+        }) {
+            return Err(
+                "Overlapping source notes share key pressure. Choose an unambiguous phrase.".into(),
+            );
+        }
+    }
+    Ok(points)
+}
+
 // Use the same occurrence model as discovery. Never write through a repeating
 // clip, delete existing material, or reinterpret drum pitches as melody.
 pub(in crate::tools) fn develop(
@@ -397,6 +477,7 @@ pub(in crate::tools) fn develop(
         return Err("Preserve drum pitches. Omit transpose and final_pitch.".into());
     }
     let mut edits = vec![];
+    let mut pressure = vec![];
     let mut end = at;
     for (i, n) in notes.iter().enumerate() {
         let pitch = if i == 3 {
@@ -417,6 +498,11 @@ pub(in crate::tools) fn develop(
         let from = map(n.tick)?;
         let until = map(n.until)?;
         end = end.max(until);
+        for mut point in motif_pressure(t, n, &mut budget)? {
+            point.tick = from + (point.tick - n.source_start) * scale;
+            point.kind = daw_core::MidiControlKind::PolyPressure(pitch as u8);
+            pressure.push(point);
+        }
         edits.push((
             pitch as u8,
             n.velocity,
@@ -433,6 +519,28 @@ pub(in crate::tools) fn develop(
         return Err("Choose an empty passage on this track.".into());
     }
     let start = c.start_tick;
+    // An empty MIDI passage may still hold authored controls. Never replace
+    // those or assign a pressure gesture to two overlapping answer notes.
+    let channel = t.midi_output_channel;
+    let owns = |p: &daw_core::MidiControlPoint, edit: &(u8, u8, u64, u64, Option<u8>)| {
+        p.kind == daw_core::MidiControlKind::PolyPressure(edit.0)
+            && p.channel.unwrap_or(channel) == edit.4.unwrap_or(channel)
+            && (edit.2..edit.2 + edit.3).contains(&p.tick)
+    };
+    if !pressure.is_empty()
+        && (pressure
+            .iter()
+            .any(|p| edits.iter().filter(|e| owns(p, e)).count() != 1)
+            || c.control_events.iter().any(|p| {
+                let p = daw_core::MidiControlPoint {
+                    tick: start.saturating_add(p.tick),
+                    ..*p
+                };
+                edits.iter().any(|e| owns(&p, e))
+            }))
+    {
+        return Err("The answer would share existing key pressure. Choose a clear passage.".into());
+    }
     preview::stage(
         host,
         &[json!({"tool":"develop_motif","args":args})],
@@ -461,13 +569,20 @@ pub(in crate::tools) fn develop(
                     .ok_or("Target unavailable.")?,
                 );
             }
-            p.clip_mut(track, clip)
-                .unwrap()
-                .notes
-                .sort_by_key(|n| (n.start_tick, n.pitch));
+            let count = pressure.len();
+            for point in &mut pressure {
+                point.id = p.allocate_id();
+                point.tick -= start;
+            }
+            let dest = p.clip_mut(track, clip).unwrap();
+            dest.notes.sort_by_key(|n| (n.start_tick, n.pitch));
+            if !pressure.is_empty() {
+                dest.control_events.extend(pressure);
+                dest.control_events.sort_by_key(|p| p.dispatch_key());
+            }
             *focus = Some((track, Some(clip)));
             Ok(
-                json!({"track":track,"clip_id":clip,"source_tick":source,"answer_range":[at,end],"note_ids":ids,"transpose":transpose,"time_scale":scale,"final_pitch":landing}),
+                json!({"track":track,"clip_id":clip,"source_tick":source,"answer_range":[at,end],"note_ids":ids,"copied_key_pressure_points":count,"transpose":transpose,"time_scale":scale,"final_pitch":landing}),
             )
         },
     )

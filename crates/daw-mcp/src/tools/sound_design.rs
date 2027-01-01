@@ -328,7 +328,12 @@ fn process(
     .map_err(|e| e.to_string())?;
     let frames = |k| n(k, 0.) * rate as f64 / 1000.;
     let mut rng = Noise::new(n("seed", 1.) as u32);
-    let grain = if a.get("grain_ms").is_some() {
+    // A zero offset makes the two grain heads identical. Bypass them
+    // entirely: their wrapping sampler must not replay an exhausted
+    // one-shot when the caller explicitly turns scatter off.
+    let grain = if a["scatter_ms"].as_f64() == Some(0.) {
+        0
+    } else if a.get("grain_ms").is_some() {
         frames("grain_ms").round() as usize
     } else if a.get("scatter_ms").is_some() {
         (rate as usize / 20).max(1)
@@ -444,6 +449,46 @@ mod tests {
     fn source(h: &mut TestHost, path: &Path) {
         h.memory()
             .remember_sample_search(&json!({"samples":[{"path":path,"timeline_eligible":true}]}));
+    }
+    #[test]
+    fn zero_scatter_does_not_wrap_an_exhausted_repitch_or_perturb_its_prefix() {
+        let rate = 8000;
+        let n = 4000;
+        let left = (0..n).map(|i| (i as f32 * 0.19).sin() * 0.51).collect();
+        let right = (0..n).map(|i| (i as f32 * 0.31).cos() * 0.42).collect();
+        let source = DecodedAudio::from_channels(rate, left, right, vec![]);
+        let recipe = json!({"pitch_end_semitones": 12.0});
+        let plain = process(&source, 0, n, &recipe, n).unwrap();
+        // The rising playhead consumes the non-looping source in < 85% of
+        // the requested output duration. The rest of the articulation is silent.
+        let tail = n * 17 / 20;
+        assert!(plain.left_slice()[tail..].iter().all(|&s| s == 0.0));
+        for grain in [None, Some(50.0)] {
+            let mut zero = recipe.clone();
+            zero["scatter_ms"] = json!(0.0);
+            if let Some(ms) = grain {
+                zero["grain_ms"] = json!(ms);
+            }
+            let out = process(&source, 0, n, &zero, n).unwrap();
+            assert!(
+                out.left_slice()[tail..].iter().all(|&s| s == 0.0)
+                    && out.right_slice()[tail..].iter().all(|&s| s == 0.0),
+                "turning scatter off must not reintroduce the start after source exhaustion"
+            );
+            assert_eq!(plain.left_slice(), out.left_slice());
+            assert_eq!(plain.right_slice(), out.right_slice());
+        }
+        // Specifying a grain without a scatter amount intentionally defaults
+        // to half a grain; a nonzero amount still takes the granular path.
+        for amount in [None, Some(3.0)] {
+            let mut granular = recipe.clone();
+            granular["grain_ms"] = json!(50.0);
+            if let Some(ms) = amount {
+                granular["scatter_ms"] = json!(ms);
+            }
+            let out = process(&source, 0, n, &granular, n).unwrap();
+            assert!(out.left_slice()[tail..].iter().any(|s| s.abs() > 0.1));
+        }
     }
     #[test]
     fn sound_design_lowpass_cutoff_does_not_move_with_sample_hold() {

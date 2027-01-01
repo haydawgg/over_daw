@@ -22,13 +22,15 @@ pub(super) const JOB_BYTES: usize = 48 * 1024 * 1024;
 pub const MAX_LANES: usize = 4;
 /// Colour range below the loudest cell in the picture.
 const SPAN_DB: f32 = 70.;
+/// A packed zero represents any level at or below the grid’s resolution.
+const GRID_FLOOR_DB: f32 = -110.;
 
 /// Half-decibel steps from -110 dBFS, enough for a picture.
 fn pack(db: f32) -> u8 {
-    ((db + 110.) * 2.).round().clamp(0., 255.) as u8
+    ((db - GRID_FLOOR_DB) * 2.).round().clamp(0., 255.) as u8
 }
 fn unpack(v: u8) -> f32 {
-    f32::from(v) / 2. - 110.
+    f32::from(v) / 2. + GRID_FLOOR_DB
 }
 fn power_db(p: f32) -> f32 {
     10. * p.max(1e-12).log10()
@@ -325,12 +327,25 @@ const BLUE: u8 = 244;
 const GREEN: u8 = 245;
 const WHITE: u8 = 246;
 
+/// The measured peak is distinct from the display ceiling. Quiet passages
+/// need a stable colour scale; clipping the scale must not invent a signal.
+struct ColourScale {
+    peak: Option<f32>,
+    ceiling: f32,
+    floor: f32,
+}
+
 impl Picture {
     #[must_use]
     pub fn describe(&self) -> Value {
         let mut info = self.info.clone();
-        info["loudest_dbfs"] = json!(self.top());
-        info["colour_span_db"] = json!(SPAN_DB);
+        let scale = self.scale();
+        // No cell rose above the grid floor. Avoid reporting the display
+        // ceiling as a measured peak for a quiet passage or a digital rest.
+        info["loudest_dbfs"] = json!(scale.peak);
+        info["grid_floor_dbfs"] = json!(GRID_FLOOR_DB);
+        info["colour_ceiling_dbfs"] = json!(scale.ceiling);
+        info["colour_span_db"] = json!(scale.ceiling - scale.floor);
         info
     }
 
@@ -342,7 +357,7 @@ impl Picture {
     }
 
     /// The brightest shown level, so a quiet passage still uses the scale.
-    fn top(&self) -> f32 {
+    fn scale(&self) -> ColourScale {
         let peak = self
             .lanes
             .iter()
@@ -354,8 +369,13 @@ impl Picture {
             .max()
             .copied()
             .unwrap_or(0);
-        // Silence must look empty, not like amplified rounding noise.
-        unpack(peak).max(-60.)
+        let peak = (peak != 0).then(|| unpack(peak));
+        let ceiling = peak.unwrap_or(-60.).max(-60.);
+        ColourScale {
+            peak,
+            ceiling,
+            floor: (ceiling - SPAN_DB).max(GRID_FLOOR_DB),
+        }
     }
 
     fn x_at(&self, seconds: f64) -> usize {
@@ -378,9 +398,15 @@ impl Picture {
             height,
             px: vec![PAPER; WIDTH * height],
         };
-        let top = self.top();
+        let scale = self.scale();
         c.text(LEFT, 4, &self.title, INK, PLOT / 2);
-        let key = format!("BRIGHTEST {top:.0} DBFS, BLACK {:.0}", top - SPAN_DB);
+        let key = match scale.peak {
+            Some(peak) => format!(
+                "BRIGHTEST {peak:.1} DBFS, SCALE {:.0} TO {:.0}",
+                scale.floor, scale.ceiling
+            ),
+            None => format!("NO SIGNAL ABOVE {GRID_FLOOR_DB:.0} DBFS"),
+        };
         c.text(
             WIDTH - RIGHT - text_width(&key),
             4,
@@ -400,7 +426,7 @@ impl Picture {
         for (name, grid) in &self.lanes {
             c.text(LEFT, y + 2, name, INK, PLOT);
             y += 20;
-            self.heat(&mut c, y, row, grid, top);
+            self.heat(&mut c, y, row, grid, &scale);
             y += plot + 6;
             self.strip(&mut c, y, grid, ("LEVEL", BLUE, (-60., 0.)), &|i| {
                 unpack(grid.mid[i])
@@ -425,7 +451,7 @@ impl Picture {
         c.encode()
     }
 
-    fn heat(&self, c: &mut Canvas, y: usize, row: usize, grid: &Grid, top: f32) {
+    fn heat(&self, c: &mut Canvas, y: usize, row: usize, grid: &Grid, scale: &ColourScale) {
         let plot = BANDS * row;
         for x in 0..PLOT {
             let columns = self.cell_range(grid, x);
@@ -435,7 +461,8 @@ impl Picture {
                     .map(|i| grid.cells[i * BANDS + band])
                     .max()
                     .unwrap_or(0);
-                let shade = ((unpack(level) - top) / SPAN_DB + 1.).clamp(0., 1.);
+                let shade =
+                    ((unpack(level) - scale.floor) / (scale.ceiling - scale.floor)).clamp(0., 1.);
                 let ink = (shade * f32::from(HEAT - 1)) as u8;
                 for k in 0..row {
                     c.set(LEFT + x, y + plot - 1 - band * row - k, ink);
@@ -752,6 +779,38 @@ mod tests {
         assert!(unpack(g.mid[50]) < -100. && unpack(g.side[50]) > -10.);
         let mono = grid(x.clone(), x);
         assert!(unpack(mono.side[50]) < -100.);
+    }
+
+    #[test]
+    fn a_rest_has_no_measured_peak_and_quiet_music_keeps_its_real_level() {
+        fn picture_of(samples: Vec<f32>) -> Picture {
+            Picture {
+                lanes: vec![("Reed".into(), Arc::new(grid(samples.clone(), samples)))],
+                span: (0., 1.),
+                origin: 0.,
+                lines: vec![],
+                markers: vec![],
+                title: "Bar 4".into(),
+                info: json!({}),
+            }
+        }
+        fn middle_pixel(p: &Picture, band: usize) -> u8 {
+            let mut reader = png::Decoder::new(std::io::Cursor::new(p.png().unwrap()))
+                .read_info()
+                .unwrap();
+            let mut bytes = vec![0; reader.output_buffer_size().unwrap()];
+            reader.next_frame(&mut bytes).unwrap();
+            let y = 64 + (BANDS - 1 - band) * 3;
+            bytes[y * WIDTH + LEFT + PLOT / 2]
+        }
+        let rest = picture_of(vec![0.; RATE as usize]);
+        assert!(rest.describe()["loudest_dbfs"].is_null());
+        assert_eq!(middle_pixel(&rest, row(440.)), 0);
+        let soft = picture_of(tone(440., 0.0001, |_| true));
+        let peak = soft.describe()["loudest_dbfs"].as_f64().unwrap();
+        assert!((peak + 80.).abs() < 2., "{peak} dBFS");
+        assert!(middle_pixel(&soft, row(440.)) > 0);
+        assert_eq!(middle_pixel(&soft, row(7000.)), 0);
     }
 
     #[test]

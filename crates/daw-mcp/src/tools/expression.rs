@@ -386,12 +386,14 @@ pub(super) fn glide(
             .map_or(u64::MAX, |&(ev_tick, _)| ev_tick)
     };
     let sustained_overlap = |other_start: u64, other_end: u64| -> (bool, bool) {
-        let nominal = other_start <= abs_off && other_end > abs_start;
+        // The neutral bend at note-off dispatches before same-tick note-ons.
+        // An adjoining note attacks at center and never hears this gesture.
+        let nominal = other_start < abs_off && other_end > abs_start;
         if nominal {
             return (true, false);
         }
         let eff_end = effective_end_tick(other_end);
-        (other_start <= abs_off && eff_end > abs_start, true)
+        (other_start < abs_off && eff_end > abs_start, true)
     };
     for other in &c.notes {
         if other.id == n.id {
