@@ -1217,3 +1217,78 @@ fn restoring_a_split_prints_right_edge_restores_its_fade_in_mcp() {
         0
     );
 }
+
+#[test]
+fn fade_durations_are_measured_from_the_edited_edge() {
+    let mut h = TestHost::default();
+    h.project.transport.time_signature = TimeSignature {
+        numerator: 5,
+        denominator: 4,
+    };
+    h.project.signature_points = vec![
+        daw_core::SignaturePoint {
+            tick: 4800,
+            signature: TimeSignature {
+                numerator: 7,
+                denominator: 8,
+            },
+        },
+        daw_core::SignaturePoint {
+            tick: 8160,
+            signature: TimeSignature {
+                numerator: 3,
+                denominator: 4,
+            },
+        },
+    ];
+    let t = h.project.add_track("Field").unwrap();
+    let c = h
+        .project
+        .add_audio_clip(t, "Long brush", "brush.wav", 0, 8160)
+        .unwrap();
+
+    for (input, expect) in [
+        (json!("1 bar"), 3360),
+        (json!("1.5 bars"), 5760),
+        (json!(1), 480),
+        (json!("2 beats"), 960),
+        (json!("1/4"), 960),
+        (json!({"ticks":211}), 211),
+        (json!(0), 0),
+    ] {
+        let before = h.project.clone();
+        call_tool(
+            &mut h,
+            "edit_audio_clips",
+            &json!({"track":t,"clip_id":c,"operation":"fade","fade_out":input}),
+        )
+        .unwrap();
+        assert_eq!(
+            h.project.audio_clip(t, c).unwrap().fade_out_ticks,
+            expect,
+            "{input}"
+        );
+        if expect != 0 {
+            h.undo().unwrap();
+            assert_eq!(h.project, before);
+        }
+    }
+    call_tool(
+        &mut h,
+        "edit_audio_clips",
+        &json!({"track":t,"clip_id":c,"operation":"fade","fade_in":"1 bar","fade_out":"1 bar"}),
+    )
+    .unwrap();
+    let clip = h.project.audio_clip(t, c).unwrap();
+    assert_eq!((clip.fade_in_ticks, clip.fade_out_ticks), (4800, 3360));
+    let before = h.project.clone();
+    assert!(
+        call_tool(
+            &mut h,
+            "edit_audio_clips",
+            &json!({"track":t,"clip_id":c,"operation":"fade","fade_out":"3 bars"})
+        )
+        .is_err()
+    );
+    assert_eq!(h.project, before);
+}

@@ -411,6 +411,46 @@ fn music_before_the_recording_keeps_its_tempo() {
 }
 
 #[test]
+fn bar_bound_intro_keeps_its_tempo_when_other_midi_follows_the_take() {
+    let (mut p, track, take) = song();
+    // Four bars at 120 before a different part is played around 100 BPM.
+    let start = 4 * 3840;
+    p.audio_clip_mut(track, take).unwrap().start_tick = start;
+    let kit = p.add_track("Written introduction").unwrap();
+    let intro = p.add_clip(kit, "Tapping", 0, 2 * 3840).unwrap();
+    p.add_note(kit, intro, 58, 80, 960, 240).unwrap();
+    p.clip_mut(kit, intro).unwrap().looped = true;
+    let bass = p.add_track("Played bass").unwrap();
+    let played_clip = p.add_clip(bass, "Bass", start, 8 * 3840).unwrap();
+    p.add_note(bass, played_clip, 39, 96, 1100, 540).unwrap();
+
+    let performance = Performance {
+        others: OtherParts::WithRecording,
+        ..follow(&played(8.08, 100.0, 24))
+    };
+    let before = p.clone();
+    let plan = p.plan_tempo(&performance, 8.0).unwrap();
+    p.apply_tempo_plan(&plan).unwrap();
+    assert_eq!(p.tempo_map().tick_to_seconds(960), 0.5);
+    assert_eq!(p.clip(kit, intro), before.clip(kit, intro));
+    assert_eq!(plan.shift_secs, 0.0);
+    assert_on_grid(&p, &plan, &performance.beats, 0, 0.0);
+    let bass_onset = |song: &Project| {
+        let c = song.clip(bass, played_clip).unwrap();
+        song.tempo_map()
+            .tick_to_seconds(c.start_tick + c.notes[0].start_tick)
+    };
+    assert!((bass_onset(&before) - bass_onset(&p)).abs() < 0.001);
+
+    // With no bar-bound intro, ordinary non-looping MIDI does move with the
+    // recording: do not mistake that part for an intro that stays on bars.
+    let mut free = before;
+    free.clip_mut(kit, intro).unwrap().looped = false;
+    let plan = free.plan_tempo(&performance, 8.0).unwrap();
+    assert!(plan.approach.is_none());
+}
+
+#[test]
 fn pickups_meters_and_the_chosen_bar() {
     let (mut p, ..) = song();
     let beats = played(0.2, 100.0, 40);

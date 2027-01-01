@@ -287,7 +287,31 @@ fn parse_position_str(raw: &str, meter: &SignatureMap) -> Result<u64, String> {
 /// - Object: `{ "ticks": u64 }`
 /// - String: `"1/4"`, `"1/8"`, `"1/16"`, `"1/32"`, `"1/8t"`, `"1/16t"`, `"1/4."`, `"1 bar"`, `"4 bars"`, `"2 beats"`, `"480t"`
 pub fn parse_duration(value: &Value, meter: &SignatureMap, at_tick: u64) -> Result<u64, String> {
-    let beat_duration = |beats| duration_beats_to_ticks(beats, meter.at(at_tick).ticks_per_beat());
+    parse_edge_duration(value, meter, at_tick, false)
+}
+
+/// Measure a duration back from an exclusive right edge. Thus a one-bar fade
+/// ending on a downbeat covers the preceding bar, even across a meter change.
+pub(crate) fn parse_duration_ending_at(
+    value: &Value,
+    meter: &SignatureMap,
+    end_tick: u64,
+) -> Result<u64, String> {
+    parse_edge_duration(value, meter, end_tick, true)
+}
+
+fn parse_edge_duration(
+    value: &Value,
+    meter: &SignatureMap,
+    at_tick: u64,
+    from_end: bool,
+) -> Result<u64, String> {
+    let inside = if from_end {
+        at_tick.saturating_sub(1)
+    } else {
+        at_tick
+    };
+    let beat_duration = |beats| duration_beats_to_ticks(beats, meter.at(inside).ticks_per_beat());
     if let Some(beats) = value.as_f64() {
         return beat_duration(beats);
     }
@@ -321,8 +345,13 @@ pub fn parse_duration(value: &Value, meter: &SignatureMap, at_tick: u64) -> Resu
             return Err(format!("bar duration must be positive, got {raw:?}"));
         }
         // Measure span on the same fractional bar ruler as musical positions.
-        let end = bars_to_ticks(meter.bars_at(at_tick) + bars, meter)?;
-        return Ok(end.saturating_sub(at_tick).max(1));
+        let here = meter.bars_at(at_tick);
+        let other = if from_end { here - bars } else { here + bars };
+        if other < 0.0 {
+            return Err("Bar duration extends before the start of the song".into());
+        }
+        let boundary = bars_to_ticks(other, meter)?;
+        return Ok(at_tick.abs_diff(boundary).max(1));
     }
     if let Some(num_str) = lower
         .strip_suffix("beats")

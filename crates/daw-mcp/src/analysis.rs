@@ -474,6 +474,44 @@ fn bounce_with_stem_renderers(
                 .iter()
                 .any(|clip| !clip.muted && overlaps(clip.start_tick, clip.length_ticks))
     };
+    // A clip may span several bars of intentional rest. Its rectangle is
+    // still useful metadata, but is not evidence that an instrument should
+    // sound now. Keep the existing missing-notes diagnostic for empty MIDI
+    // clips and missing/silent-media diagnostic for audio clips.
+    let expects_signal = |track: &daw_core::Track| {
+        track
+            .playback_audio_clips()
+            .iter()
+            .any(|clip| !clip.muted && overlaps(clip.start_tick, clip.length_ticks))
+            || (!track.is_frozen()
+                && track.clips.iter().any(|clip| {
+                    if clip.muted || !overlaps(clip.start_tick, clip.length_ticks) {
+                        return false;
+                    }
+                    if clip.notes.is_empty()
+                    // A damper-down can keep an earlier note sounding after
+                    // the visible gate. Do not infer rests from note lengths
+                    // alone in a pedal-dependent phrase.
+                    || clip.control_events.iter().any(|p| {
+                        p.kind == daw_core::MidiControlKind::ControlChange(64)
+                            && p.value >= 64
+                            && p.tick < end_tick.saturating_sub(clip.start_tick)
+                            && p.tick < clip.editable_midi_ticks()
+                    }) {
+                        return true;
+                    }
+                    let from = start_tick.saturating_sub(clip.start_tick);
+                    let mut to = end_tick
+                        .saturating_sub(clip.start_tick)
+                        .min(clip.length_ticks);
+                    if clip.looped {
+                        // Every full source cycle repeats the same gates. Never
+                        // walk all repeats of a long clip to disprove activity.
+                        to = to.min(from.saturating_add(clip.loop_cycle_ticks()));
+                    }
+                    clip.note_occurrences_in(from, to).next().is_some()
+                }))
+    };
     // Dry stems omit downstream gain gates. Only compare a measured window
     // when both have a possible open Master path throughout it. Do not
     // guess how a downstream processor's stored signal, latency or tail
@@ -512,7 +550,9 @@ fn bounce_with_stem_renderers(
         .collect();
     // The stem limit keeps the tracks that sound in this range, not the
     // first ones in project order.
-    eligible.sort_by_key(|t| (!(in_range(t) && audible(t)), !in_range(t)));
+    if analyze_tracks {
+        eligible.sort_by_cached_key(|t| (!(audible(t) && expects_signal(t)), !in_range(t)));
+    }
     let eligible_source_tracks = eligible.len();
     let (stem_scope, planned) = if analyze_tracks {
         stem_settings.plan(project, &eligible)
@@ -793,9 +833,9 @@ fn bounce_with_stem_renderers(
                 spectral_balance,
                 silent_warning: !is_bus
                     && is_audible
-                    && has_content_in_range
                     && dry_silent
-                    && !wet_only,
+                    && !wet_only
+                    && expects_signal(track),
             };
             if let Some(j) = job {
                 j.save_stem(jobs::Measured {
@@ -2359,6 +2399,42 @@ mod tests {
             assert_eq!(tr["has_content_in_range"], expected, "{tr}");
             assert_eq!(tr["silent_warning"], expected, "{tr}");
         }
+    }
+
+    #[test]
+    fn scored_rest_in_midi_phrase_is_not_a_broken_instrument() {
+        let mut p = short_loop();
+        p.tracks.clear();
+        p.transport.loop_region.start_tick = 240;
+        p.transport.loop_region.end_tick = 480;
+        let rest = p.add_track("Intentional rest").unwrap();
+        let c = p.add_clip(rest, "Repeated answer", 0, 1920).unwrap();
+        p.add_note(rest, c, 70, 90, 0, 40).unwrap();
+        p.track_mut(rest).unwrap().patch.adsr.release_secs = 0.005;
+        let clip = p.clip_mut(rest, c).unwrap();
+        clip.looped = true;
+        clip.loop_length_ticks = Some(480);
+        let broken = p.add_track("Zero-gain patch").unwrap();
+        let c = p
+            .add_clip(broken, "Held across loop start", 0, 960)
+            .unwrap();
+        p.add_note(broken, c, 45, 98, 120, 300).unwrap();
+        p.track_mut(broken).unwrap().patch.gain = 0.;
+        let dir = tempfile::tempdir().unwrap();
+        let run = |name, limit| {
+            let args = json!({"output_path":dir.path().join(name), "range":"loop",
+                "tail_secs":0, "auto_plugin_tail":false, "stem_limit":limit});
+            bounce_and_analyze_project(&p, None, args.as_object().unwrap()).unwrap()
+        };
+        let report = run("stems.wav", 2);
+        let tracks = report["tracks"].as_array().unwrap();
+        let resting = tracks.iter().find(|t| t["track_id"] == rest).unwrap();
+        assert_eq!(resting["has_content_in_range"], true); // the clip still overlaps
+        assert_eq!(resting["silent_warning"], false, "{resting}");
+        let unvoiced = tracks.iter().find(|t| t["track_id"] == broken).unwrap();
+        assert_eq!(unvoiced["silent_warning"], true, "{unvoiced}");
+        // When only one stem is measured, investigate the held note, not the rest.
+        assert_eq!(run("limited.wav", 1)["tracks"][0]["track_id"], broken);
     }
 
     #[test]

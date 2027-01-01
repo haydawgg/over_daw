@@ -767,3 +767,38 @@ fn seeds() -> u64 {
         .and_then(|n| n.parse().ok())
         .unwrap_or(300)
 }
+
+#[test]
+fn a_later_copy_of_a_short_take_keeps_its_own_choice() {
+    for len in [BEAT as u64 / 4, BEAT as u64, BAR] {
+        let (mut p, t) = session();
+        let start = BAR;
+        let mut original = 0;
+        for file in ["low.wav", "high.wav"] {
+            original = p.add_audio_clip(t, "Percussion", file, start, len).unwrap();
+            p.replace_audio_under(t, original);
+        }
+        let version = p.save_take_version(t, "High").unwrap();
+        p.comp_audio_take_range(t, original, 0, start, start + len);
+        let original = clips(&p, t)[0].id;
+        let repeated = p
+            .place_timeline_clip(
+                t,
+                TimelineClip::Audio(original),
+                t,
+                start + len,
+                ClipPlacement::Copy,
+            )
+            .unwrap();
+        let expected_repeat = p.audio_clip(t, repeated).unwrap().clone();
+        assert_eq!(heard_at(&p, t, start + len + 1)[0].0, "low.wav");
+        switch(&mut p, t, version);
+        assert_eq!(heard_at(&p, t, start + 1)[0].0, "high.wav");
+        assert_eq!(
+            p.audio_clip(t, repeated),
+            Some(&expected_repeat),
+            "switching one hit must not delete or mute a copied hit that starts after it"
+        );
+        assert_eq!(heard_at(&p, t, start + len + 1)[0].0, "low.wav");
+    }
+}

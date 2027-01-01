@@ -117,8 +117,9 @@ impl Project {
         }
         let old = self.tempo_map();
         let meter = self.signature_map();
-        let early = self.music_before(old.seconds_to_tick(start_secs), performance.others);
-        let earliest = self.earliest_moving_secs(performance.others, &old);
+        let on_bars = self.parts_on_bars(performance.others);
+        let early = self.music_before(old.seconds_to_tick(start_secs), &on_bars);
+        let earliest = self.earliest_moving_secs(&on_bars, &old);
         let downbeat_tick = old.seconds_to_tick(beats[performance.downbeat]);
         let near = {
             let bar = meter.bar_index(downbeat_tick);
@@ -275,24 +276,24 @@ impl Project {
     }
 
     /// Whether music that keeps its bars starts before `tick`.
-    fn music_before(&self, tick: u64, others: OtherParts) -> bool {
+    fn music_before(&self, tick: u64, on_bars: &HashSet<u64>) -> bool {
         let bar = self.signature_map().floor(tick, GridDivision::Bar);
-        others == OtherParts::OnBars
-            && self.tracks.iter().any(|track| {
-                track
-                    .clips
-                    .iter()
-                    .any(|c| c.start_tick < bar && !c.notes.is_empty())
-                    || track
-                        .audio_clips
-                        .iter()
-                        .any(|c| c.follow_tempo && c.start_tick < bar)
-            })
+        // Even when hand-played MIDI follows the recording, loops, linked
+        // phrases, step/chord parts and Follow Tempo audio stay on bars.
+        self.tracks.iter().any(|track| {
+            track.clips.iter().any(|c| {
+                c.start_tick < bar
+                    && on_bars.contains(&c.id)
+                    && (!c.notes.is_empty() || !c.control_events.is_empty())
+            }) || track
+                .audio_clips
+                .iter()
+                .any(|c| c.follow_tempo && c.start_tick < bar)
+        })
     }
 
     /// Where the first part that keeps its moment starts.
-    fn earliest_moving_secs(&self, others: OtherParts, tempo: &TempoMap) -> f64 {
-        let fixed = self.parts_on_bars(others);
+    fn earliest_moving_secs(&self, fixed: &HashSet<u64>, tempo: &TempoMap) -> f64 {
         self.tracks
             .iter()
             .flat_map(|track| {
