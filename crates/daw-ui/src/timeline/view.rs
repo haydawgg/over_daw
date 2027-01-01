@@ -953,6 +953,18 @@ Right-click: set a punch locator or add a marker",
                 actions.push(ClipAction::Split);
             } else if self.selection.len() > 1 && Id::Join.consume(ui.ctx()) {
                 actions.push(ClipAction::Join);
+            } else if let Some(id) = [Id::DuplicateLinked, Id::LinkClips, Id::MakeIndependent]
+                .into_iter()
+                .find(|id| !self.selection.is_empty() && id.pressed(ui))
+            {
+                actions.extend(self.command_action(
+                    id,
+                    ui.ctx(),
+                    project,
+                    *selected_track_id,
+                    *selected_clip,
+                    playhead_tick,
+                ));
             } else if has_selection && Id::MuteClip.pressed(ui) {
                 actions.push(ClipAction::ToggleMute);
             } else if Id::Rename.pressed(ui) {

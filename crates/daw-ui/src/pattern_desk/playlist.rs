@@ -334,15 +334,16 @@ impl DawApp {
                 if let Ok((t, SelectedClip::Midi(c))) = self.desk_source() {
                     if ui
                         .add_enabled(plan.is_ok(), egui::Button::new("Place linked"))
-                        .on_hover_text("Song Lab prototype. Note edits affect every linked placement.")
+                        .on_hover_text("Change the notes in one copy and the others follow.")
                         .clicked()
                     {
                         link = Some(((t, c), Some(dest)));
                     }
-                    if let Some(g) = self.project.phrase_group(t, c) {
-                        ui.colored_label(mint(), format!("Linked × {}", g.clips.len()));
+                    let copies = self.project.linked_copies(c).len();
+                    if copies > 0 {
+                        ui.colored_label(mint(), format!("Linked × {copies}"));
                         if ui
-                            .add_enabled(self.desk_edit_lock().is_none(), egui::Button::new("Make unique"))
+                            .add_enabled(self.desk_edit_lock().is_none(), egui::Button::new("Make Independent"))
                             .clicked()
                         {
                             link = Some(((t, c), None));

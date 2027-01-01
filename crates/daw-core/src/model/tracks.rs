@@ -299,8 +299,10 @@ impl Project {
         copy.id = self.allocate_id();
         copy.name = self.unique_track_name(&format!("{} copy", copy.name));
         copy.armed = false;
+        let mut clip_copies = Vec::with_capacity(copy.clips.len());
         for clip in &mut copy.clips {
-            clip.id = self.allocate_id();
+            let original = std::mem::replace(&mut clip.id, self.allocate_id());
+            clip_copies.push((original, clip.id));
             clip.reassign_note_ids(|| self.allocate_id());
         }
         let mut new_ids = std::collections::HashMap::new();
@@ -314,6 +316,7 @@ impl Project {
         }
         let id = copy.id;
         self.tracks.insert(pos + 1, copy.into());
+        self.mirror_phrase_links(&clip_copies);
         Some(id)
     }
 

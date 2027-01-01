@@ -336,6 +336,15 @@ pub fn describe_change(before: &Project, after: &Project) -> String {
     }
     changes.dedup();
     match changes.len() {
+        0 if before.phrase_links != after.phrase_links => {
+            let linked = |p: &Project| p.phrase_links.iter().map(|l| l.clips.len()).sum::<usize>();
+            if linked(after) > linked(before) {
+                "Link Clips"
+            } else {
+                "Make Clip Independent"
+            }
+            .to_owned()
+        }
         0 => "Edit Project".to_owned(),
         1 => changes.remove(0),
         _ => "Edit Several Tracks".to_owned(),

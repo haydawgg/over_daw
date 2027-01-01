@@ -30,7 +30,7 @@ pub(super) fn link(p: &mut Project, (track, id): Pair, bar: u64) -> Result<(), &
     if row != track {
         return Err("The source track changed.");
     }
-    p.link_placement(track, id, copy)
+    p.link_phrases(&[id, copy]).map(|_| ())
 }
 
 pub(super) fn new_sound(p: &mut Project, role: Role) -> Result<u64, &'static str> {
@@ -73,7 +73,7 @@ pub(super) fn rhythm(p: &Project, g: Groove) -> Result<Vec<MidiNote>, &'static s
     let target = p.clip(t, c).ok_or("Select a MIDI part to move.")?;
     if target.pattern.is_some()
         || !p.track(t).is_some_and(|t| t.accepts_clips())
-        || !target.can_link_phrase()
+        || !target.is_plain_midi()
     {
         return Err("Select plain, editable MIDI without controllers or takes as the follower.");
     }
@@ -178,10 +178,10 @@ pub(super) fn print_parts(p: &mut Project, mut next: Harmony) -> Result<(), &'st
                     || c.length_ticks != len
                     || c.looped
                     || c.pattern.is_some()
-                    || !c.can_link_phrase()
+                    || !c.is_plain_midi()
                     || c.notes.iter().any(|n| n.channel.is_some())
                     || actual != score(prev.chords[i], part == 0, len)
-                    || p.phrase_group(track, id).is_some()
+                    || !p.linked_copies(id).is_empty()
                 {
                     return Err(
                         "A player bar has custom edits. Lock that bar or detach the parts first.",

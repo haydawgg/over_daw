@@ -1187,7 +1187,7 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
         let before = self.app.project.clone();
         let mut focus = None;
 
-        let value = match f(&mut self.app.project, &mut focus) {
+        let mut value = match f(&mut self.app.project, &mut focus) {
             Ok(val) => val,
             Err(err) => {
                 self.app.project = before;
@@ -1195,9 +1195,15 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
             }
         };
 
+        let earlier = self.app.edits.take_phrase_news();
         let changed = self
             .app
             .commit_labeled_edit(&before, sync_hints, Some(label));
+        let news = self.app.edits.take_phrase_news();
+        daw_mcp::tools::add_phrase_news(&mut value, &news);
+        // The client gets its own copy; the user still hears both.
+        self.app.edits.note_phrase_news(earlier);
+        self.app.edits.note_phrase_news(news);
         if self.app.edits.last_edit_rejected() {
             return Err("Edit cancelled: project would exceed playback/save budget".to_owned());
         }

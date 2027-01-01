@@ -110,6 +110,18 @@ impl DawApp {
             let Some(&(row, SelectedClip::Midi(id))) = placed.first() else {
                 return Err("No clip was placed.");
             };
+            // The desk promises independent copies, also of a linked clip.
+            let old = app.project.track(row).map_or(&[][..], |t| &t.clips);
+            let new: Vec<u64> = trial
+                .track(row)
+                .into_iter()
+                .flat_map(|t| &t.clips)
+                .map(|c| c.id)
+                .filter(|id| old.iter().all(|c| c.id != *id))
+                .collect();
+            for clip in new {
+                trial.make_independent(clip);
+            }
             if variation {
                 let track = trial.track(row).unwrap();
                 let name = &trial.clip(row, id).unwrap().name;

@@ -44,7 +44,11 @@ impl TimelineView {
         // like a drag. Refuse the whole action when any member cannot be matched.
         if matches!(
             action,
-            ClipAction::Cut | ClipAction::Delete | ClipAction::Duplicate | ClipAction::Repeat(_)
+            ClipAction::Cut
+                | ClipAction::Delete
+                | ClipAction::Duplicate
+                | ClipAction::DuplicateLinked
+                | ClipAction::Repeat(_)
         ) && !link_selection(project, &mut group)
         {
             out.status = Some(LINK_WARNING.into());
@@ -137,10 +141,20 @@ impl TimelineView {
                     }
                 };
                 out.sequence_dirty |= clips.iter().any(|clip| clip.has_automation());
+                // The phrase was edited after the copy: paste what was copied.
+                let stale = clips.iter().filter(|clip| clip.was_linked()).count()
+                    > clipboard::linked_count(project, &pasted);
                 out.status = Some(format!(
-                    "Pasted {} at {}",
+                    "Pasted {} at {}{}",
                     clipboard::clips_label(project, &pasted),
-                    meter.position(tick)
+                    meter.position(tick),
+                    if stale {
+                        " · independent, because the phrase changed after you copied it"
+                    } else if clipboard::linked_count(project, &pasted) > 0 {
+                        " · linked"
+                    } else {
+                        ""
+                    }
                 ));
                 self.select_edited(ui, project, pasted, selected_track, selected_clip, out);
             }
@@ -160,7 +174,15 @@ impl TimelineView {
                             copies.swap(0, index);
                         }
                         out.sequence_dirty |= self.auto_follow;
-                        out.status = Some(plan.label(&meter));
+                        out.status = Some(format!(
+                            "{}{}",
+                            plan.label(&meter),
+                            if clipboard::linked_count(project, &copies) > 0 {
+                                " · linked"
+                            } else {
+                                ""
+                            }
+                        ));
                         self.select_edited(ui, project, copies, selected_track, selected_clip, out);
                         if let (Some(view), Some(primary)) =
                             (self.viewport_ticks, self.pending_scroll_tick)
@@ -186,7 +208,7 @@ impl TimelineView {
                     ));
                 }
             }
-            ClipAction::Duplicate => {
+            ClipAction::Duplicate | ClipAction::DuplicateLinked => {
                 let copies = match clipboard::duplicate_clips(project, &group, self.auto_follow) {
                     Ok(copies) => copies,
                     Err(reason) => {
@@ -194,12 +216,46 @@ impl TimelineView {
                         return;
                     }
                 };
+                if matches!(action, ClipAction::DuplicateLinked) {
+                    for (&(_, source), &(_, copy)) in group.iter().zip(&copies) {
+                        if let (SelectedClip::Midi(source), SelectedClip::Midi(copy)) =
+                            (source, copy)
+                            && let Err(reason) = project.link_phrases(&[source, copy])
+                        {
+                            out.status = Some(reason.into());
+                        }
+                    }
+                }
                 out.sequence_dirty |= self.auto_follow && !copies.is_empty();
                 out.status.get_or_insert(format!(
                     "Duplicated {}",
-                    clipboard::clips_label(project, &copies)
+                    clipboard::copies_label(project, &copies)
                 ));
                 self.select_edited(ui, project, copies, selected_track, selected_clip, out);
+            }
+            ClipAction::LinkClips => match clipboard::linkable_sets(project, &group) {
+                Ok(sets) => {
+                    let mut copies = 0;
+                    for set in &sets {
+                        copies += project.link_phrases(set).unwrap_or(0);
+                    }
+                    out.discrete_edited = true;
+                    out.status = Some(match sets.len() {
+                        1 => format!("Linked {copies} clips · edit one and the others follow"),
+                        n => format!(
+                            "Linked {copies} clips as {n} phrases · edit one and its copies follow"
+                        ),
+                    });
+                }
+                Err(reason) => out.status = Some(reason.into()),
+            },
+            ClipAction::MakeIndependent => {
+                // The edit log says which clips left and what stays linked.
+                for &(_, clip) in &group {
+                    if let SelectedClip::Midi(id) = clip {
+                        out.discrete_edited |= project.make_independent(id);
+                    }
+                }
             }
             ClipAction::Split | ClipAction::SplitAt(_) => {
                 let at = match action {
@@ -562,6 +618,11 @@ pub(super) enum ClipAction {
         item: ClipboardItem,
     },
     Duplicate,
+    /// Duplicate, with every copy following edits to its source and back.
+    DuplicateLinked,
+    /// Link the selected clips that already play the same notes.
+    LinkClips,
+    MakeIndependent,
     Repeat(repeat::Extent),
     LoopSelection,
     Split,
@@ -723,6 +784,14 @@ impl TimelineView {
             }
             Id::RepeatToLoopEnd => self.loop_repeat_count(project, primary).is_ok(),
             Id::Join => joinable_midi_clips(group).is_some(),
+            Id::DuplicateLinked => {
+                self.active_range().is_none()
+                    && group
+                        .iter()
+                        .any(|(_, c)| matches!(c, SelectedClip::Midi(_)))
+            }
+            Id::LinkClips => clipboard::linkable_sets(project, group).is_ok(),
+            Id::MakeIndependent => clipboard::linked_count(project, group) > 0,
             Id::Rename => track.is_some(),
             Id::LoopClip | Id::EditClip => group.len() == 1,
             Id::Split => {
@@ -800,6 +869,9 @@ impl TimelineView {
             Id::LoopSelection => ClipAction::LoopSelection,
             Id::Split => ClipAction::Split,
             Id::Join => ClipAction::Join,
+            Id::DuplicateLinked => ClipAction::DuplicateLinked,
+            Id::LinkClips => ClipAction::LinkClips,
+            Id::MakeIndependent => ClipAction::MakeIndependent,
             Id::MuteClip => ClipAction::ToggleMute,
             Id::LoopClip => ClipAction::LoopClip(!match clip? {
                 SelectedClip::Midi(c) => project.clip(track?, c)?.looped,

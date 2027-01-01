@@ -1,6 +1,6 @@
 # OverDAW desktop walkthrough
 
-These screenshots show the Windows app fullscreen at 1920 × 1080 and 100% scale. Opening Perform closes the Library, as does opening Co-Producer below 1650 logical pixels. You can reopen it with the Browser button. The first, fourth and fifth examples use the included [Glass Transit project](../live-views/glass-transit.overdaw.json).
+These screenshots show the Windows app fullscreen at 1920 × 1080 and 100% scale. Opening Perform closes the Browser, as does opening Co-Producer below 1650 logical pixels. You can reopen it with the Browser button. The first, fourth and fifth examples use the included [Glass Transit project](../live-views/glass-transit.overdaw.json).
 
 ## Compare a change before applying it
 
@@ -14,7 +14,7 @@ If you select another clip, **Show first note change** takes you back to the Kic
 
 In **Patterns → Rack**, choose a voice name. Check the outlined row and the name beside the Shift buttons. **Shift right** moves that voice one step in the active variation and wraps the last step to the beginning. **Shift left** reverses the move. Open the playlist to place a copy.
 
-![Pattern Desk showing a populated rack with the closed hi-hat velocity lane selected](patterns.webp)
+![Patterns showing a populated rack with the closed hi-hat velocity lane selected](patterns.webp)
 
 ## Choose a channel width
 

@@ -524,6 +524,7 @@ impl TimelineView {
             }
             // Paint MIDI clips in this track.
             for clip in &project.tracks[track_idx].clips {
+                let copies = project.linked_copies(clip.id);
                 let cr = clip_rect(lane_rect, clip.start_tick, clip.length_ticks, px_per_tick);
                 let selected = self
                     .selection
@@ -533,7 +534,7 @@ impl TimelineView {
                     cr,
                     track_id,
                     SelectedClip::Midi(clip.id),
-                    &clip.name,
+                    &linked_name(&clip.name, copies.len()),
                     selected_track_id,
                     selected_clip,
                     editor_focus,
@@ -623,10 +624,17 @@ impl TimelineView {
                 {
                     frame.rename_rect = Some(header_rect.intersect(lp.clip_rect()));
                 }
+                // The copies of the selected clip's phrase stand out.
+                let title_rect = if copies.is_empty() {
+                    header_rect
+                } else {
+                    let same = matches!(*selected_clip, Some(SelectedClip::Midi(id)) if copies.contains(&id));
+                    paint_link_mark(&lp, header_rect, same)
+                };
                 // The note preview already says "MIDI"; the header is for the name.
                 let title = format!("{}{}", if clip.muted { "[Muted] " } else { "" }, clip.name);
                 if !short_clip(cr) {
-                    paint_clip_title(&lp, header_rect, title.clone(), None);
+                    paint_clip_title(&lp, title_rect, title.clone(), None);
                 }
                 if clip.takes.len() > 1 {
                     let rect = paint_take_pill(&lp, cr, clip.takes.len(), clip.active_take);
@@ -642,7 +650,7 @@ impl TimelineView {
                     lerp_color(track_accent, theme::palette::HIGHLIGHT, 0.72),
                 );
                 if short_clip(cr) {
-                    paint_clip_title(&lp, header_rect, title, Some(fill));
+                    paint_clip_title(&lp, title_rect, title, Some(fill));
                 }
                 if clip.looped {
                     paint_loop_dividers(&lp, cr, clip.length_ticks, clip.loop_cycle_ticks());
