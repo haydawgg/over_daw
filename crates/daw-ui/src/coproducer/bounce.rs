@@ -232,7 +232,7 @@ pub(super) fn review_panel(
         if cues.is_empty() {
             ui.label("No cues in the measured range. That is not a quality verdict.");
         }
-        if review["event_coverage_limited"] == true || review["audio_coverage"]["limited"] == true {
+        if review["events_skipped"] == true || review["audio_coverage"]["limited"] == true {
             ui.weak("Limited coverage. Unmeasured parts may still need attention.");
         }
         let highlights = review["highlights"].as_array().unwrap_or(cues);

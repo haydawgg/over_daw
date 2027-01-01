@@ -11,7 +11,7 @@ fn verdict(report: &Value, measured: usize, eligible: u64) -> (String, String) {
     let partial = report["partial"] == true
         || (measured as u64) < eligible
         || report["musical_review"]["audio_coverage"]["limited"] == true
-        || report["musical_review"]["event_coverage_limited"] == true;
+        || report["musical_review"]["events_skipped"] == true;
     let over = report["mix"]["true_peak_dbtp"]
         .as_f64()
         .is_some_and(|db| db > 0.);
@@ -308,6 +308,13 @@ mod tests {
         assert_eq!(head(&hot, 4), "1 thing to check");
         assert!(verdict(&hot, 4, 4).1.ends_with("peaks over 0 dB"));
         assert_eq!(verdict(&report(0, false), 0, 0).0, "No tracks to compare");
+        // Cues sample one pair of sections, so a song with more is still
+        // fully checked. Notes that were never read are not.
+        let mut sections = report(0, false);
+        sections["musical_review"]["event_coverage_limited"] = json!(true);
+        assert_eq!(head(&sections, 4), "Nothing stood out");
+        sections["musical_review"]["events_skipped"] = json!(true);
+        assert_eq!(head(&sections, 4), "Nothing stood out so far");
         let mut capped = report(2, false);
         capped["musical_review"]["production"]["total"] = json!(9);
         let (headline, detail) = verdict(&capped, 4, 4);

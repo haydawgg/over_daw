@@ -969,8 +969,10 @@ analysis_job({"action":"result","job_id":"JOB"})
 
 The first three `musical_review.highlights` prioritize distinct listening
 questions by the groove reference and brief. The full `cues` array is still
-available. Check `audio_coverage.limited`, `event_coverage_limited` and
+available. Check `audio_coverage.limited`, `events_skipped` and
 `stem_coverage.unmeasured_source_ids` before drawing conclusions.
+`event_coverage_limited` is also true when cues only sampled the score, for
+example one pair of sections in a longer song.
 After an approved change, call `analysis_job` with
 `{"action":"recheck","job_id":"JOB"}` to start a fresh measurement of the
 same absolute tick range and settings. Poll the new job ID. The old report
