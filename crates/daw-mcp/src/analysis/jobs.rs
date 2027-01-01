@@ -1,4 +1,5 @@
 //! Session-owned, bounded checkpoints. Only explicit listening jobs retain short in-memory excerpts.
+use super::outside::{self, Tap};
 use super::*;
 use crate::tools::LiveHostBackend;
 use sha2::{Digest, Sha256};
@@ -19,6 +20,7 @@ pub(super) struct Measured {
 pub(super) type Views = BTreeMap<Option<u64>, Arc<view::Grid>>;
 #[derive(Default)]
 struct State {
+    gaps: outside::Gaps,
     excerpts: BTreeMap<Option<u64>, Arc<listening::Excerpt>>,
     views: Views,
     phase: &'static str,
@@ -35,6 +37,8 @@ struct State {
 }
 pub(super) struct Worker {
     pub cancel: Arc<AtomicBool>,
+    /// Renders whatever needs other companies' plug-ins.
+    pub outside: Option<Arc<dyn outside::OutsideRenderer>>,
     state: Mutex<State>,
 }
 impl Worker {
@@ -46,6 +50,18 @@ impl Worker {
     }
     pub fn save_master(&self, s: ExportSummary, m: MixAnalysisDto, sections: Value) {
         self.lock().master = Some((s, m, sections));
+    }
+    /// What the job could not measure so far. A resumed job keeps it, as it
+    /// keeps the Master that was rendered without those parts.
+    pub fn gaps(&self) -> outside::Gaps {
+        self.lock().gaps.clone()
+    }
+    pub fn save_gaps(&self, gaps: &outside::Gaps) {
+        self.lock().gaps = gaps.clone();
+    }
+    /// The renderer for `tap` when it can't be rendered inside the app.
+    pub fn outside(&self, p: &Project, tap: Tap) -> Option<&dyn outside::OutsideRenderer> {
+        self.outside.as_deref().filter(|_| outside::needed(p, tap))
     }
     pub fn capture(&self, track: Option<u64>, audio: &DecodedAudio) -> Result<(), String> {
         let excerpt = listening::Excerpt::capture(audio)?;
@@ -80,6 +96,7 @@ impl Worker {
 struct Job {
     id: String,
     snapshot: Project,
+    steady: Steady,
     path: Option<PathBuf>,
     revision: (u64, u64),
     args: Map<String, Value>,
@@ -189,13 +206,13 @@ pub(super) fn render_batch(
             .take(3)
             .map(|t| {
                 let id = t.id;
-                let render = if t.is_group() || t.is_return() {
-                    daw_engine::export_diagnostic_tracks_to_wav
-                } else {
-                    export_tracks_to_wav
-                };
+                let tap = Tap::of(t);
                 let out = scratch.join(format!("track-{id}.wav"));
-                (id, scope.spawn(move || render(p, &out, cfg, opts, &[id])))
+                let render = move || match worker.outside(p, tap) {
+                    Some(renderer) => renderer.render(p, &out, cfg, opts, tap),
+                    None => outside::render_in_process(p, &out, cfg, opts, tap),
+                };
+                (id, scope.spawn(render))
             })
             .collect();
         handles
@@ -260,8 +277,16 @@ fn run(
     Ok(Arc::new(report))
 }
 impl Job {
-    fn is_current(&self, revision: (u64, u64), p: &Project, path: Option<&Path>) -> bool {
-        self.revision == revision && same_song(&self.snapshot, p) && self.path.as_deref() == path
+    fn is_current(
+        &self,
+        revision: (u64, u64),
+        p: &Project,
+        now: &Steady,
+        path: Option<&Path>,
+    ) -> bool {
+        self.revision == revision
+            && same_song(&self.snapshot, &self.steady, p, now)
+            && self.path.as_deref() == path
     }
     fn launch(&mut self, prior: Option<(Arc<Worker>, bool)>) -> Result<(), String> {
         let w = self.work.clone();
@@ -360,25 +385,15 @@ impl Job {
     }
 }
 
-/// Background work hosts only OverDAW's own devices. Name a plug-in that
-/// stops it and a way round that the app offers.
+/// For work that loads a song's plug-ins inside the app, which is limited to
+/// OverDAW's own. Names a plug-in that stops it and a way round that the app
+/// offers. Plug-ins that are bypassed or frozen never load, so they pass.
 pub fn require_native(p: &Project) -> Result<(), String> {
-    let mut others = p
-        .tracks
-        .iter()
-        .flat_map(|t| {
-            let chain = t.clap_instrument.iter().chain(&t.clap_effects);
-            chain.map(|fx| (t.name.as_str(), fx))
-        })
-        .chain(p.master_effects.iter().map(|fx| ("the master", fx)))
-        .filter(|(_, fx)| !daw_engine::clap_host::is_builtin_bundle(Path::new(&fx.bundle_path)));
+    let mut others = outside::all(p);
     let Some((place, fx)) = others.next() else {
         return Ok(());
     };
-    let name = match fx.plugin_name.as_str() {
-        "" => &fx.plugin_id,
-        name => name,
-    };
+    let name = outside::name(fx);
     let more = match others.count() {
         0 => String::new(),
         n => format!(" and {n} more"),
@@ -386,17 +401,54 @@ pub fn require_native(p: &Project) -> Result<(), String> {
     Err(format!(
         "This doesn't work with other companies' plug-ins yet, and the song has {name} on {place}{more}. \
          Right-click a track and choose Bounce in Place to turn it into audio without its plug-ins, \
-         or remove the plug-in. Undo brings it back afterwards."
+         or bypass the plug-in. Undo brings it back afterwards."
     ))
+}
+
+/// Parameter values of other companies' plug-ins that have active
+/// automation, without the automated ones, by track and plug-in.
+///
+/// Playback moves an automated value inside the plug-in's saved state, which
+/// only the plug-in can read. Its remaining values tell a knob turned by the
+/// user from a song that merely played.
+type Steady = BTreeMap<(u64, u64), Vec<(u32, u64)>>;
+
+fn steady(host: &mut impl LiveHostBackend, p: &Project) -> Steady {
+    let mut steady = Steady::new();
+    for (track, role, cfg, lanes) in outside::automated(p) {
+        let Ok(params) = host.list_slot_params(track, role) else {
+            // Not running, so nothing moves its state either.
+            continue;
+        };
+        let values = params
+            .iter()
+            .filter(|param| !param.readonly && !lanes.contains(&param.id))
+            .map(|param| (param.id, param.value.to_bits()))
+            .collect();
+        steady.insert((track, cfg.uid), values);
+    }
+    steady
 }
 
 /// The song with the saved value of every automated plug-in parameter blanked.
 /// Playback writes the lane's current value into the plug-in's saved state,
 /// so that value depends on where playback stopped. A render takes it from
 /// the lane instead, which the comparison still covers.
-fn without_automated_values(p: &Project) -> Project {
-    fn blank(cfg: &mut daw_core::ClapPluginConfig, lanes: &[daw_core::ParamLane]) {
-        if cfg.uid == 0 || !daw_engine::clap_host::is_builtin_bundle(Path::new(&cfg.bundle_path)) {
+fn without_automated_values(p: &Project, steady: &Steady) -> Project {
+    fn blank(
+        track: u64,
+        cfg: &mut daw_core::ClapPluginConfig,
+        lanes: &[daw_core::ParamLane],
+        steady: &Steady,
+    ) {
+        if cfg.uid == 0 {
+            return;
+        }
+        if steady.contains_key(&(track, cfg.uid)) {
+            cfg.state_blob = Vec::new().into();
+            return;
+        }
+        if !daw_engine::clap_host::is_builtin_bundle(Path::new(&cfg.bundle_path)) {
             return;
         }
         for lane in lanes {
@@ -418,30 +470,43 @@ fn without_automated_values(p: &Project) -> Project {
                 .iter_mut()
                 .chain(&mut track.clap_effects)
             {
-                blank(cfg, &track.param_automation);
+                blank(track.id, cfg, &track.param_automation, steady);
             }
         }
     }
     for cfg in &mut p.master_effects {
-        blank(cfg, &p.master_param_automation);
+        blank(
+            daw_core::MASTER_BUS_ID,
+            cfg,
+            &p.master_param_automation,
+            steady,
+        );
     }
     p
 }
-fn same_song(a: &Project, b: &Project) -> bool {
-    a == b || without_automated_values(a) == without_automated_values(b)
+fn same_song(a: &Project, a_steady: &Steady, b: &Project, b_steady: &Steady) -> bool {
+    a == b
+        || a_steady == b_steady
+            && without_automated_values(a, a_steady) == without_automated_values(b, b_steady)
 }
 
 /// Whether an analysis of the current song is still running. A run of an
 /// earlier version is retired here: its result can't be used, and waiting for
 /// it would keep the edited song from being checked.
-fn busy(jobs: &VecDeque<Job>, revision: (u64, u64), p: &Project, path: Option<&Path>) -> bool {
+fn busy(
+    jobs: &VecDeque<Job>,
+    revision: (u64, u64),
+    p: &Project,
+    now: &Steady,
+    path: Option<&Path>,
+) -> bool {
     let mut busy = false;
     for job in jobs {
         let mut state = job.work.lock();
         if state.phase != "pending" {
             continue;
         }
-        if job.is_current(revision, p, path) {
+        if job.is_current(revision, p, now, path) {
             busy = true;
         } else {
             state.phase = "stale";
@@ -545,20 +610,24 @@ pub fn request(
     }
     let revision = host.edit_revision();
     let path = host.project_path().map(Path::to_owned);
+    let outside = host.outside_renderer();
     let mut p = host.project().clone();
     // Offline bounds never depend on the live cursor. Seeking a cue must
     // not invalidate its own measurements. Loop, tempo and meter still count.
     p.transport.playhead_tick = 0;
     p.transport.playing = false;
+    let now = steady(host, &p);
     let jobs = &mut host.memory().analysis.0;
     if action == "start" {
         if args.contains_key("job_id") {
             return Err("start generates a job_id".into());
         }
-        if busy(jobs, revision, &p, path.as_deref()) {
+        if busy(jobs, revision, &p, &now, path.as_deref()) {
             return Err("An analysis is already running".into());
         }
-        require_native(&p)?;
+        if outside.is_none() {
+            require_native(&p)?;
+        }
         let mut settings = args.clone();
         settings.remove("action");
         let fresh = settings.remove("fresh") == Some(json!(true));
@@ -589,7 +658,7 @@ pub fn request(
                     .iter()
                     .all(|k| settings.get(*k) != Some(&Value::Bool(true)))
                     || j.args == settings)
-                && same_song(&j.snapshot, &p)
+                && same_song(&j.snapshot, &j.steady, &p, &now)
                 && j.path == path
                 && j.work.lock().phase == "complete"
                 && [
@@ -614,11 +683,13 @@ pub fn request(
         let mut job = Job {
             id: crate::generate_session_token().map_err(|e| e.to_string())?,
             snapshot: p,
+            steady: now,
             path,
             revision,
             args: settings,
             work: Arc::new(Worker {
                 cancel: Arc::default(),
+                outside,
                 state: Mutex::default(),
             }),
             started: Instant::now(),
@@ -631,14 +702,14 @@ pub fn request(
     if args.len() != 2 {
         return Err("Only action and job_id apply here".into());
     }
-    if action == "resume" && busy(jobs, revision, &p, path.as_deref()) {
+    if action == "resume" && busy(jobs, revision, &p, &now, path.as_deref()) {
         return Err("Another analysis is running".into());
     }
     let job = jobs
         .iter_mut()
         .find(|j| args.get("job_id").and_then(Value::as_str) == Some(&j.id))
         .ok_or("Unknown or expired analysis job")?;
-    if !job.is_current(revision, &p, path.as_deref()) {
+    if !job.is_current(revision, &p, &now, path.as_deref()) {
         job.work.lock().phase = "stale";
         job.work.cancel.store(true, Ordering::Release);
     }
@@ -871,7 +942,7 @@ mod tests {
         let unchanged = |edit: &dyn Fn(&mut Project)| {
             let mut p = song.clone();
             edit(&mut p);
-            same_song(&song, &p)
+            same_song(&song, &Steady::new(), &p, &Steady::new())
         };
         assert!(unchanged(
             &|p| p.tracks[0].clap_effects[0].state_blob = state(0.7, 0.5)
@@ -893,7 +964,7 @@ mod tests {
         song.tracks[0].param_automation[0].lane.enabled = false;
         let mut p = song.clone();
         p.tracks[0].clap_effects[0].state_blob = state(0.7, 0.5);
-        assert!(!same_song(&song, &p));
+        assert!(!same_song(&song, &Steady::new(), &p, &Steady::new()));
     }
     #[test]
     fn other_companies_plugins_are_named_with_a_way_round() {

@@ -966,7 +966,7 @@ fn extend_tools(tools: &mut Vec<Value>) {
     let mut job = bounce.clone();
     job["name"] = json!("analysis_job");
     job["description"] = json!(
-        "Background native analysis. Start measures all source stems across pages by default, with no exported WAV. Poll status, then result for verified measurements. Cancel and resume use the same job_id. Optional [start_tick,end_tick) uses full DSP pre-roll. Only start accepts settings. After an approved edit use recheck with the earlier job_id to measure the same tick range afresh."
+        "Background analysis. Start measures all source stems across pages by default, with no exported WAV. The desktop measures third-party plug-ins too: a partial report names failed ones in not_measured. Poll status, then result for verified measurements. Cancel and resume use the same job_id. Optional [start_tick,end_tick) uses full DSP pre-roll. Only start accepts settings. After an approved edit use recheck with the earlier job_id to measure the same tick range afresh."
     );
     job["inputSchema"]["required"] = json!(["action"]);
     let props = &mut job["inputSchema"]["properties"];

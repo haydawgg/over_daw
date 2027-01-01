@@ -1,14 +1,19 @@
 use daw_core::Project;
 use daw_engine::{
-    DiscoveredClapPlugin, ExportConfig, ExportError, ExportMetadata, ExportOptions, ExportSummary,
+    ClapHostError, DiscoveredClapPlugin, ExportConfig, ExportError, ExportMetadata, ExportOptions,
+    ExportSummary,
 };
+use daw_mcp::analysis::outside::{OutsideRenderer, Tap, render_in_process as render_check};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -35,6 +40,10 @@ struct Render {
     /// worker (so a running ffmpeg grandchild is killed, not orphaned).
     #[serde(default)]
     cancel_path: Option<PathBuf>,
+    /// A render for Check song: measured, never kept, and always second to
+    /// live playback. It replaces `track_id` and `stems`.
+    #[serde(default)]
+    check: Option<Tap>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -51,6 +60,16 @@ enum RenderResult {
     /// cancel path, which the parent must show as a cancellation (not a
     /// red failure toast).
     Cancelled,
+    /// Check renders only: the plug-in that ended the render, and whether it
+    /// had started.
+    PluginFailed {
+        track_id: u64,
+        plugin_id: String,
+        started: bool,
+        reason: String,
+    },
+    /// Check renders only.
+    LatencyChanged,
 }
 
 /// How long a plug-in bundle may take to be scanned before it counts as hung.
@@ -58,6 +77,10 @@ const SCAN_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long a render may go without reporting progress before it counts as hung.
 /// The clock starts at launch, so a hang during startup/setup times out too.
 const EXPORT_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long an isolated plug-in may work on one block (at most 1024 frames)
+/// of a check before it counts as hung. Live, it has about 20 ms.
+const CHECK_BLOCK_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
 
 /// Tracks the last observed render progress and reports when it has stalled.
 /// Progress only counts when it *advances*: repeating the same value does not
@@ -175,7 +198,7 @@ fn child(
         timeout,
         idle_timeout,
         progress_out,
-        cancel,
+        &|| cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)),
         cancel_file,
     )
 }
@@ -186,7 +209,7 @@ fn supervise_worker(
     timeout: Option<Duration>,
     idle_timeout: Option<Duration>,
     progress_out: Option<(&AtomicU64, &AtomicU64)>,
-    cancel: Option<&AtomicBool>,
+    cancelled: &dyn Fn() -> bool,
     cancel_file: Option<&Path>,
 ) -> io::Result<()> {
     configure_worker_group(&mut command);
@@ -202,7 +225,7 @@ fn supervise_worker(
         if let Some(status) = process.try_wait()? {
             break status;
         }
-        if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+        if cancelled() {
             let force_kill = match (cancel_file, cancel_requested_at) {
                 (Some(path), None) => {
                     let _ = fs::write(path, b"cancel");
@@ -390,7 +413,10 @@ fn render_comparison_job(job: McpBounce) -> Result<serde_json::Value, String> {
 }
 
 pub fn run_requested() -> Option<io::Result<()>> {
-    let mut args = std::env::args_os().skip(1);
+    run_worker(std::env::args_os().skip(1))
+}
+
+fn run_worker(mut args: impl Iterator<Item = std::ffi::OsString>) -> Option<io::Result<()>> {
     let mode = args.next()?;
     if mode != "--scan-clap"
         && mode != "--render-wav"
@@ -448,7 +474,13 @@ pub fn run_requested() -> Option<io::Result<()>> {
                 error: result.err(),
             })?
         } else {
-            let job: Render = serde_json::from_reader(fs::File::open(input)?)?;
+            let job: Render = serde_json::from_reader(fs::File::open(&input)?)?;
+            if job.check.is_some() {
+                // Before the first thread starts, so that all of them follow.
+                daw_engine::background::lower_priority();
+                daw_engine::child_host::limit_offline_blocks(CHECK_BLOCK_LIMIT);
+                end_with_parent(input.parent().map(Path::to_owned))?;
+            }
             // A heartbeat thread republishes the render counters to the
             // progress file (atomically) whenever they change, so the parent
             // can tell a slow render from a wedged one.
@@ -700,6 +732,8 @@ pub fn run_requested() -> Option<io::Result<()>> {
                     Some(err) => Err(err),
                     None => Ok(aggregate),
                 }
+            } else if let Some(tap) = job.check {
+                render_check(&job.project, &job.path, job.config, options, tap)
             } else {
                 match job.track_id {
                     Some(id) => daw_engine::export_tracks_to_audio(
@@ -736,6 +770,24 @@ pub fn run_requested() -> Option<io::Result<()>> {
                     plugin_id,
                     reason,
                 },
+                Err(ExportError::LatencyChanged) if job.check.is_some() => {
+                    RenderResult::LatencyChanged
+                }
+                Err(ExportError::Clap {
+                    track_id,
+                    plugin_id,
+                    source,
+                }) if job.check.is_some() => RenderResult::PluginFailed {
+                    track_id,
+                    plugin_id,
+                    started: matches!(source, ClapHostError::ProcessingFailed(_)),
+                    // The app wraps it in the same error again.
+                    reason: match source {
+                        ClapHostError::ProcessingFailed(reason)
+                        | ClapHostError::ActivationFailed(reason) => reason,
+                        other => other.to_string(),
+                    },
+                },
                 Err(error) => RenderResult::Failed(error.to_string()),
             };
             serde_json::to_vec(&result)?
@@ -769,6 +821,7 @@ pub fn export(
             approved_stems: BTreeSet::new(),
             metadata,
             cancel_path: None,
+            check: None,
         },
         Some(cancel),
         progress,
@@ -796,6 +849,7 @@ pub fn render_track(
             approved_stems: BTreeSet::new(),
             metadata: ExportMetadata::default(),
             cancel_path: None,
+            check: None,
         },
         None,
         None,
@@ -938,6 +992,7 @@ pub fn export_stems(
             stems: Some(stems),
             metadata,
             cancel_path: None,
+            check: None,
         },
         Some(cancel),
         progress,
@@ -1081,12 +1136,218 @@ fn render_outcome(result: RenderResult) -> Result<ExportSummary, ExportError> {
             plugin_id,
             reason,
         }),
+        RenderResult::LatencyChanged => Err(ExportError::LatencyChanged),
+        RenderResult::PluginFailed {
+            track_id,
+            plugin_id,
+            started,
+            reason,
+        } => Err(ExportError::Clap {
+            track_id,
+            plugin_id,
+            source: if started {
+                ClapHostError::ProcessingFailed(reason)
+            } else {
+                ClapHostError::ActivationFailed(reason)
+            },
+        }),
         RenderResult::Cancelled => Err(ExportError::Io(io::Error::new(
             io::ErrorKind::Interrupted,
             "export cancelled",
         ))),
         RenderResult::Failed(message) => Err(ExportError::Io(io::Error::other(message))),
     }
+}
+
+/// Ends this worker, and the plug-in helpers below it, as soon as the app
+/// that started it is gone. The app holds the other end of standard input
+/// and never writes to it. `folder` is the worker's own: with no app left to
+/// remove it, its copy of the song would stay behind.
+fn end_with_parent(folder: Option<PathBuf>) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("parent-watch".into())
+        .spawn(move || {
+            let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+            if let Some(folder) = folder {
+                // The render goes on until the exit below and may add a file
+                // meanwhile, so one try can find the folder filled again.
+                for _ in 0..5 {
+                    if fs::remove_dir_all(&folder).is_ok() {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                // The check's folder around it, once nothing else uses it.
+                if let Some(check) = folder.parent().filter(|check| {
+                    let name = check.file_name().unwrap_or_default().to_string_lossy();
+                    name.starts_with("overdaw-bounce-")
+                }) {
+                    let _ = fs::remove_dir_all(check);
+                }
+            }
+            // A hung helper would not notice that its worker is gone.
+            #[cfg(unix)]
+            let _ = signal_group("KILL", std::process::id()).status();
+            std::process::exit(3);
+        })
+        .map(|_| ())
+}
+
+fn check_command(input: &Path, output: &Path, progress: &Path) -> io::Result<Command> {
+    let mut command = Command::new(std::env::current_exe()?);
+    // Unit tests have no app to start, so they start themselves as the worker.
+    #[cfg(test)]
+    command
+        .args([
+            "--exact",
+            "plugin_worker::tests::check_worker",
+            "--nocapture",
+        ])
+        .env("OVERDAW_TEST_CHECK_INPUT", input)
+        .env("OVERDAW_TEST_CHECK_OUTPUT", output)
+        .env("OVERDAW_TEST_CHECK_PROGRESS", progress)
+        .stdout(std::process::Stdio::null());
+    #[cfg(not(test))]
+    command.arg("--render-wav").args([input, output, progress]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000 | daw_engine::background::WINDOWS_PRIORITY);
+    }
+    command.stdin(std::process::Stdio::piped());
+    Ok(command)
+}
+
+fn check_job(project: &Project, path: &Path, config: ExportConfig, tap: Tap) -> Render {
+    Render {
+        project: project.clone(),
+        path: path.to_owned(),
+        origin: None,
+        config,
+        // The check owns this path and its folder.
+        overwrite: true,
+        allow_missing_media: false,
+        track_id: None,
+        stems: None,
+        approved_stems: BTreeSet::new(),
+        metadata: ExportMetadata::default(),
+        cancel_path: None,
+        check: Some(tap),
+    }
+}
+
+/// Renders for Check song when other companies' plug-ins take part. Each
+/// render gets a low-priority process of its own, so a plug-in that crashes
+/// or hangs ends that one render and never reaches the app.
+pub(crate) struct CheckRenderer {
+    /// Set while the user records. Renders stop at once and start over
+    /// afterwards: the computer belongs to the take.
+    pub recording: Arc<AtomicBool>,
+}
+
+impl CheckRenderer {
+    fn attempt(&self, job: &Render, cancel: &AtomicBool) -> Result<ExportSummary, ExportError> {
+        let parent = job.path.parent().unwrap_or(Path::new("."));
+        loop {
+            while self.recording.load(Ordering::Relaxed) {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(ExportError::Cancelled);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            // A folder per render: several can run side by side, and a killed
+            // one leaves its unfinished files here, for the check to remove.
+            let dir = tempfile::tempdir_in(parent)?;
+            let (input, output) = (dir.path().join("job.json"), dir.path().join("result.json"));
+            let progress = dir.path().join("progress.txt");
+            serde_json::to_writer(fs::File::create(&input)?, job).map_err(io::Error::other)?;
+            let command = check_command(&input, &output, &progress)?;
+            let stopped =
+                || cancel.load(Ordering::Relaxed) || self.recording.load(Ordering::Relaxed);
+            match supervise_worker(
+                command,
+                Some(&progress),
+                None,
+                Some(EXPORT_IDLE_TIMEOUT),
+                None,
+                &stopped,
+                None,
+            ) {
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Err(ExportError::Cancelled);
+                    }
+                    let _ = fs::remove_file(&job.path);
+                    continue;
+                }
+                result => result?,
+            }
+            return render_outcome(
+                serde_json::from_reader(fs::File::open(output)?).map_err(io::Error::other)?,
+            );
+        }
+    }
+}
+
+impl OutsideRenderer for CheckRenderer {
+    fn render(
+        &self,
+        project: &Project,
+        path: &Path,
+        config: ExportConfig,
+        options: ExportOptions<'_>,
+        tap: Tap,
+    ) -> Result<ExportSummary, ExportError> {
+        let never = AtomicBool::new(false);
+        let cancel = options.cancel.unwrap_or(&never);
+        let mut job = check_job(project, path, config, tap);
+        job.origin = options.project_path.map(Path::to_owned);
+        job.allow_missing_media = options.allow_missing_media;
+        let first = self.attempt(&job, cancel);
+        // The worker itself died or hung, which a plug-in running inside it
+        // can cause without leaving its name. Give each plug-in a process of
+        // its own: the one at fault then fails by name, or behaves.
+        if matches!(first, Err(ExportError::Io(_))) && isolate_outside(&mut job.project) {
+            return self.attempt(&job, cancel);
+        }
+        first
+    }
+}
+
+/// Moves every plug-in of another company into a helper process. `false`
+/// when all of them already have one.
+fn isolate_outside(project: &mut Project) -> bool {
+    let shared = |cfg: &daw_core::ClapPluginConfig| {
+        !cfg.isolated
+            && !cfg.bypassed
+            && !daw_engine::clap_host::is_builtin_bundle(Path::new(&cfg.bundle_path))
+    };
+    let mut changed = false;
+    for index in 0..project.tracks.len() {
+        let track = &project.tracks[index];
+        if !track
+            .clap_instrument
+            .iter()
+            .chain(&track.clap_effects)
+            .any(shared)
+        {
+            continue;
+        }
+        let track = &mut *project.tracks[index];
+        let chain = track
+            .clap_instrument
+            .iter_mut()
+            .chain(&mut track.clap_effects);
+        for cfg in chain.filter(|cfg| shared(cfg)) {
+            cfg.isolated = true;
+            changed = true;
+        }
+    }
+    for cfg in project.master_effects.iter_mut().filter(|cfg| shared(cfg)) {
+        cfg.isolated = true;
+        changed = true;
+    }
+    changed
 }
 
 /// A pre-mount safety check of one plug-in (Plan 7.4 phase A).
@@ -1387,6 +1648,65 @@ mod tests {
             .is_ok_and(|out| out.stdout.trim_ascii_start().starts_with(b"Z"))
     }
 
+    /// Not a test by itself: what [`check_command`] starts from a unit test.
+    #[test]
+    fn check_worker() {
+        let Some(input) = std::env::var_os("OVERDAW_TEST_CHECK_INPUT") else {
+            return;
+        };
+        let path = |name| std::env::var_os(name).unwrap();
+        let args = [
+            "--render-wav".into(),
+            input,
+            path("OVERDAW_TEST_CHECK_OUTPUT"),
+            path("OVERDAW_TEST_CHECK_PROGRESS"),
+        ];
+        run_worker(args.into_iter()).unwrap().unwrap();
+    }
+
+    /// Quitting during a check leaves neither the worker nor its copy of the
+    /// song behind.
+    #[test]
+    fn a_check_worker_ends_with_the_app_and_cleans_up() {
+        let root = tempfile::tempdir().unwrap();
+        let check = root.path().join("overdaw-bounce-test");
+        let folder = check.join("job");
+        fs::create_dir_all(&folder).unwrap();
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        // Hours long, so that the render can't finish first.
+        project.add_clip(track, "End", 1920 * 9_000, 1920).unwrap();
+        let wav = check.join("mix.wav");
+        let job = check_job(&project, &wav, ExportConfig::default(), Tap::Master);
+        let input = folder.join("job.json");
+        fs::write(&input, serde_json::to_vec(&job).unwrap()).unwrap();
+        let progress = folder.join("progress.txt");
+        let mut worker = check_command(&input, &folder.join("result.json"), &progress)
+            .unwrap()
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !progress.exists() {
+            assert!(std::time::Instant::now() < deadline, "never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(worker.try_wait().unwrap().is_none(), "still rendering");
+        // What the system does when the app is gone.
+        drop(worker.stdin.take());
+        while worker.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() > deadline {
+                let _ = worker.kill();
+                panic!("outlived the app");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!folder.exists(), "the copy of the song");
+        // Windows can't remove the WAV while the ending worker has it open.
+        if cfg!(unix) {
+            assert!(!check.exists());
+        }
+    }
+
     #[test]
     fn mcp_worker_exit_and_stall_are_contained() {
         // Run the fixture only in a spawned copy of this test executable.
@@ -1410,8 +1730,8 @@ mod tests {
                 ])
                 .env(FIXTURE, mode)
                 .stdout(std::process::Stdio::null());
-            let err =
-                supervise_worker(command, None, Some(timeout), None, None, None, None).unwrap_err();
+            let err = supervise_worker(command, None, Some(timeout), None, None, &|| false, None)
+                .unwrap_err();
             assert_eq!(err.kind(), kind, "{err}");
         }
     }

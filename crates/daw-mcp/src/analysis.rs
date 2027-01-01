@@ -5,6 +5,7 @@ pub mod comparison;
 mod diagnostics;
 pub mod jobs;
 pub mod listening;
+pub mod outside;
 mod review;
 mod stems;
 pub mod view;
@@ -20,6 +21,7 @@ use daw_engine::{
     ExportConfig, ExportError, ExportOptions, ExportRange, ExportSummary, WavFormat,
     decode_audio_file, export_project_to_wav_with_options, export_tracks_to_wav,
 };
+use outside::Tap;
 use rustfft::{FftPlanner, num_complex::Complex32};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -421,17 +423,21 @@ fn bounce_with_stem_renderers(
         cancel: Some(&cancel),
         ..Default::default()
     };
+    let mut gaps = job.map(|j| j.gaps()).unwrap_or_default();
     let (summary, mix, sections) = if let Some(saved) = job.and_then(|j| j.master()) {
         saved
     } else {
-        let summary = export_project_to_wav_with_options(project, &staged_mix, config, options)
-            .map_err(|err| {
-                if cancel.load(Ordering::Acquire) {
-                    timed_out(range, analyze_tracks)
-                } else {
-                    format!("bounce failed: {err}")
-                }
-            })?;
+        let summary = match job.and_then(|j| j.outside(project, Tap::Master)) {
+            Some(renderer) => gaps.render_master(renderer, project, &staged_mix, config, options),
+            None => export_project_to_wav_with_options(project, &staged_mix, config, options),
+        }
+        .map_err(|err| {
+            if cancel.load(Ordering::Acquire) {
+                timed_out(range, analyze_tracks)
+            } else {
+                format!("bounce failed: {err}")
+            }
+        })?;
         check_cancelled()?;
         let decoded = decode_audio_file(&staged_mix)
             .map_err(|err| format!("failed to decode bounced WAV: {err}"))?;
@@ -453,6 +459,7 @@ fn bounce_with_stem_renderers(
         }
         drop(decoded);
         if let Some(j) = job {
+            j.save_gaps(&gaps);
             j.save_master(summary.clone(), mix.clone(), sections.clone());
         }
         (summary, mix, sections)
@@ -639,6 +646,15 @@ fn bounce_with_stem_renderers(
                     "track_id": track.id, "name": track.name, "stage": stage, "error": error
                 })
             };
+            if let Some(reason) = gaps.blocks(project, track) {
+                // Its batch may have rendered it before the cause was known.
+                prepared.remove(&track.id);
+                let _ = std::fs::remove_file(scratch.join(format!("track-{}.wav", track.id)));
+                attempted_ids.push(track.id);
+                stem_failures.push(failure("plugin", reason));
+                continue;
+            }
+            let tap = Tap::of(track);
             let render_project = stems::render_project(
                 &stem_project,
                 track.id,
@@ -654,18 +670,31 @@ fn bounce_with_stem_renderers(
             };
             let stem_result = if parallel {
                 if prepared.is_empty() {
+                    let next: Vec<_> = selected[index..]
+                        .iter()
+                        .copied()
+                        .filter(|track| !gaps.touch(project, track))
+                        .collect();
                     prepared = jobs::render_batch(
                         &stem_project,
                         scratch,
                         stem_cfg,
                         stem_opts,
-                        &selected[index..],
+                        &next,
                         job.unwrap(),
                     );
                 }
                 prepared
                     .remove(&track.id)
                     .ok_or("Missing parallel stem result")?
+            } else if let Some(renderer) = job.and_then(|j| j.outside(project, tap)) {
+                renderer.render(
+                    render_project.as_ref(),
+                    &stem_path,
+                    stem_cfg,
+                    stem_opts,
+                    tap,
+                )
             } else if is_bus {
                 render_bus(
                     render_project.as_ref(),
@@ -683,6 +712,7 @@ fn bounce_with_stem_renderers(
                     &[track.id],
                 )
             };
+            gaps.learn(project, tap, &stem_result);
             let stem_summary = match stem_result {
                 Ok(summary) => summary,
                 Err(ExportError::Cancelled) if cancel.load(Ordering::Acquire) => {
@@ -698,7 +728,10 @@ fn bounce_with_stem_renderers(
                 }
                 Err(err) => {
                     attempted_ids.push(track.id);
-                    stem_failures.push(failure("render", err.to_string()));
+                    stem_failures.push(match gaps.blocks(project, track) {
+                        Some(reason) => failure("plugin", reason),
+                        None => failure("render", err.to_string()),
+                    });
                     continue;
                 }
             };
@@ -747,6 +780,19 @@ fn bounce_with_stem_renderers(
             } else {
                 audible(track)
             };
+            let (peak_amp, rms_amp) = peak_and_rms(&stem_audio);
+            let peak = stem_summary.peak_amplitude.max(peak_amp);
+            let dry_silent = peak < SILENCE_PEAK_THRESHOLD;
+            if dry_silent
+                && !is_bus
+                && is_audible
+                && expects_signal(track)
+                && crate::tools::fader_may_open_during(project, track, [start_tick, end_tick])
+                && let Some(reason) = gaps.silent(project, track)
+            {
+                stem_failures.push(failure("plugin", reason));
+                continue;
+            }
             if !is_bus && musical_review && !is_audible {
                 inaudible_skipped.push(track.id);
             } else if !is_bus && musical_review {
@@ -762,9 +808,6 @@ fn bounce_with_stem_renderers(
                 }
                 review_stems.push(stem);
             }
-            let (peak_amp, rms_amp) = peak_and_rms(&stem_audio);
-            let peak = stem_summary.peak_amplitude.max(peak_amp);
-            let dry_silent = peak < SILENCE_PEAK_THRESHOLD;
             let wet_only = is_audible
                 && has_content_in_range
                 && dry_silent
@@ -856,6 +899,13 @@ fn bounce_with_stem_renderers(
         }
     }
 
+    if let Some(j) = job {
+        j.save_gaps(&gaps);
+    }
+    let mut omissions = summary.omissions.clone();
+    omissions.extend(gaps.omissions());
+    // Levels without a failed plug-in say nothing about the finished mix.
+    let incomplete_mix = gaps.incomplete_mix();
     stem_budget_exhausted |=
         analyze_tracks && attempted_ids.len() < selected.len() && cancel.load(Ordering::Acquire);
     let mut diagnostics = Vec::new();
@@ -898,7 +948,7 @@ fn bounce_with_stem_renderers(
         None
     };
     if stem_budget_exhausted {
-        let master_note = if summary.omissions.is_empty() {
+        let master_note = if omissions.is_empty() {
             "Master is complete."
         } else {
             "Incomplete Master (media omitted) was published."
@@ -916,7 +966,13 @@ fn bounce_with_stem_renderers(
             ));
         }
     }
-    if mix.mono_loss_db.is_some_and(|loss| loss > 6.) {
+    for gap in &gaps.0 {
+        diagnostics.push(gap.message.clone());
+    }
+    if incomplete_mix {
+        diagnostics.push("The mix levels leave out what failed above. Don't judge loudness, headroom or clipping from them.".into());
+    }
+    if !incomplete_mix && mix.mono_loss_db.is_some_and(|loss| loss > 6.) {
         diagnostics.push(
             "The mix loses more than 6 dB in mono. Check polarity and stereo widening.".into(),
         );
@@ -924,7 +980,7 @@ fn bounce_with_stem_renderers(
     if !summary.omissions.is_empty() {
         diagnostics.push(format!("Incomplete bounce: {} media source(s) omitted. See omissions; level and spectrum describe only the audio that rendered.",summary.omissions.len()));
     }
-    if mix.clipped {
+    if mix.clipped && !incomplete_mix {
         diagnostics.push(format!(
             "Master clipped (peak {:.2} dBFS). Lower track levels or mount a Limiter on master.",
             mix.peak_dbfs
@@ -932,6 +988,7 @@ fn bounce_with_stem_renderers(
     }
     let headroom = mix
         .true_peak_dbtp
+        .filter(|_| !incomplete_mix)
         .map(|v| if v > ceiling { "over" } else { "within" })
         .unwrap_or("unmeasured");
     if headroom == "over"
@@ -939,7 +996,10 @@ fn bounce_with_stem_renderers(
     {
         diagnostics.push(format!("Master exceeds {ceiling} dBTP (estimated {tp:.2} dBTP). Lower the output and re-bounce; sample peak alone misses inter-sample overs."));
     }
-    let mut loudness = loudness_verdict(mix.integrated_lufs, mix.peak_amplitude);
+    let mut loudness = loudness_verdict(
+        mix.integrated_lufs.filter(|_| !incomplete_mix),
+        mix.peak_amplitude,
+    );
     if headroom == "over" && loudness["verdict"] == "quiet" {
         loudness["fix"] = json!(
             "Lower the output true peak first. Do not raise input drive on this master until a fresh bounce confirms headroom."
@@ -964,7 +1024,7 @@ fn bounce_with_stem_renderers(
     {
         diagnostics.push(v.to_owned());
     }
-    if mix.peak_amplitude < SILENCE_PEAK_THRESHOLD {
+    if mix.peak_amplitude < SILENCE_PEAK_THRESHOLD && !incomplete_mix {
         diagnostics.push(
             "Master output is silent. Verify clips fall inside the rendered range and instruments are producing audio."
                 .to_owned(),
@@ -1056,11 +1116,11 @@ fn bounce_with_stem_renderers(
             (start_tick, end_tick),
             &review_stems,
             eligible_source_tracks,
-            !summary.omissions.is_empty(),
+            !omissions.is_empty(),
             args,
         );
         report["musicianship"]["vocal_readiness"]["master_peak_headroom_db"] =
-            json!(mix.true_peak_dbtp.map(|v| -v));
+            json!(mix.true_peak_dbtp.filter(|_| !incomplete_mix).map(|v| -v));
         report["musicianship"]["vocal_readiness"]["headroom_scope"] =
             json!("Rendered output only. Check recording input gain separately.");
         report["sections"] = sections;
@@ -1093,7 +1153,8 @@ fn bounce_with_stem_renderers(
 
     let mut out = json!({
         "wav_path": wav_path,
-        "partial": !summary.omissions.is_empty(), "omissions": summary.omissions,
+        "partial": !omissions.is_empty() || !gaps.0.is_empty(), "omissions": omissions,
+        "not_measured": gaps.report(),
         "range": range.label(),
         "render": {
             "range": range.label(),

@@ -553,6 +553,19 @@ impl DawApp {
         self.snapshot_clap_states(true, None)
     }
 
+    /// Plug-ins whose helper process ended while they were in use.
+    pub(crate) fn exited_plugins(&self) -> Vec<String> {
+        self.clap
+            .mounted
+            .values()
+            .filter(|rec| {
+                let instance = self.clap.instances.get(&rec.instance_id);
+                instance.is_some_and(daw_engine::clap_host::LoadedClapPlugin::child_exited)
+            })
+            .map(|rec| rec.config.plugin_id.clone())
+            .collect()
+    }
+
     /// Capture every participating slot, including plug-ins that never signal dirty.
     /// Track renders and copies bypass the master and unrelated tracks.
     pub(crate) fn capture_track_states(&mut self, ids: &[u64]) -> bool {

@@ -77,7 +77,8 @@ pub(super) fn read(host: &mut impl LiveHostBackend) -> Value {
     let desktop = access["desktop"] == true;
     let stage = available && mode != "read_only";
     let native = crate::analysis::jobs::require_native(p).is_ok();
-    let analyze = stage && native;
+    // A host that renders other companies' plug-ins apart can measure any song.
+    let analyze = stage && (native || host.outside_renderer().is_some());
     let compare = stage && native && desktop && access["playing"] != true;
     let workflow = if !stage {
         "Inspect the score only. Check write_blocker before proposing edits."
@@ -92,6 +93,8 @@ pub(super) fn read(host: &mut impl LiveHostBackend) -> Value {
         "beat_report"
     } else if compare {
         "audition_preview prepare with compare_all:true and matched:true"
+    } else if !native && analyze {
+        "analysis_job measures the song, other companies' plug-ins included. Read not_measured for what it couldn't. Inspect get_preview_status."
     } else if !native {
         "Inspect score and get_preview_status. Native analysis cannot measure third-party devices."
     } else if desktop {

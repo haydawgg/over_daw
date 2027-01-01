@@ -529,7 +529,8 @@ impl<K: Kernel> Plugin for BuiltinPlugin<K> {
 }
 
 impl<K: Kernel> BuiltinPlugin<K> {
-    pub(crate) fn instantiate<'a>(
+    /// For plug-in factories: one instance of this device.
+    pub fn instantiate<'a>(
         host_info: HostInfo<'a>,
         descriptor: &'a PluginDescriptor,
     ) -> clack_plugin::plugin::PluginInstance<'a> {

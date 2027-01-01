@@ -10,6 +10,7 @@
 pub mod audio_edit;
 pub mod audio_file;
 pub mod audio_input;
+pub mod background;
 pub mod calibration;
 #[cfg(target_os = "linux")]
 mod child_editor;
