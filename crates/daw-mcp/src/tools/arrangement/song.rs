@@ -115,10 +115,9 @@ pub(in crate::tools) fn read(
     let p = host.project();
     let meter = p.signature_map();
     let first = args.get("start_bar").and_then(Value::as_u64).unwrap_or(1) - 1;
-    let (first, bars) = if name == "plan_arrangement"
-        && !args.contains_key("start_bar")
-        && !args.contains_key("bars")
-    {
+    let around_marker =
+        name == "plan_arrangement" && !args.contains_key("start_bar") && !args.contains_key("bars");
+    let (first, bars) = if around_marker {
         let s = p
             .sections()
             .into_iter()
@@ -210,7 +209,7 @@ pub(in crate::tools) fn read(
             partial = true;
             continue;
         }
-        if name != "analyze_energy_curve" {
+        if name != "analyze_energy_curve" && !around_marker {
             motifs.extend(cells(t.id, &w.attacks, &meter));
         }
         for n in w.attacks {
@@ -240,6 +239,27 @@ pub(in crate::tools) fn read(
             }
         }
     }
+    // A section's hook was usually heard long before its lead-in. Look for it
+    // in the song so far, up to 256 bars, while activity stays local.
+    let mut motifs_limited = false;
+    if around_marker {
+        let from = meter.bar_tick((first + bars).saturating_sub(256));
+        let mut budget = WORK_PER_REQUEST;
+        for t in &p.tracks {
+            if t.muted
+                || focus.is_some_and(|id| id != t.id)
+                || (solo && !Track::solo_audible(t, &p.tracks))
+            {
+                continue;
+            }
+            let w = inspect_range(t, from, from, end, drums.contains(&t.id), &mut budget);
+            if w.clipped {
+                motifs_limited = true;
+            } else {
+                motifs.extend(cells(t.id, &w.attacks, &meter));
+            }
+        }
+    }
     motifs.sort_unstable_by_key(|c| {
         (
             !c.melodic,
@@ -262,7 +282,7 @@ pub(in crate::tools) fn read(
                     .map(|c| c.report(&meter, &sections)),
             );
         }
-        out["motifs_truncated"] = json!(rows.len() < motifs.len());
+        out["motifs_truncated"] = json!(motifs_limited || rows.len() < motifs.len());
         out["motifs"] = json!(rows);
     }
     if name == "get_musical_memory" {

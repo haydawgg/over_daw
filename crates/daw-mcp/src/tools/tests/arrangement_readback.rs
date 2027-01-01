@@ -907,3 +907,36 @@ fn memory_excludes_unapproved_and_foreign_journal_text() {
     assert_eq!(other["journal"]["available"], false);
     assert!(!other.to_string().contains("Keep the entrance"));
 }
+
+#[test]
+fn a_plan_finds_the_hook_heard_before_its_lead_in() {
+    let mut h = TestHost::default();
+    h.project.tracks.clear();
+    h.project.markers.clear();
+    let hook = h.project.add_track("Hook").unwrap();
+    let pad = h.project.add_track("Pad").unwrap();
+    h.project.add_section(0, "Chorus");
+    h.project.add_section(4 * 3840, "Verse");
+    let back = h.project.add_section(12 * 3840, "Chorus");
+    for bar in [0, 1, 2, 3, 12, 13, 14, 15] {
+        let clip = h.project.add_clip(hook, "Hook", bar * 3840, 3840).unwrap();
+        for (tick, pitch) in [(0, 60), (480, 64), (960, 67), (1440, 65), (1920, 62)] {
+            h.project
+                .add_note(hook, clip, pitch, 90, tick, 400)
+                .unwrap();
+        }
+    }
+    let clip = h.project.add_clip(pad, "Pad", 0, 16 * 3840).unwrap();
+    for bar in 0..16 {
+        h.project
+            .add_note(pad, clip, 48, 70, bar * 3840, 3840)
+            .unwrap();
+    }
+    let args = json!({"marker_id":back,"goal":"callback"});
+    let plan = call_tool(&mut h, "plan_arrangement", &args).unwrap();
+    assert_eq!(plan["plan"]["candidate_tracks"], json!([hook]), "{plan}");
+    assert_eq!(plan["plan"]["anchor"]["source_tick"], 0);
+    // Activity still covers only the lead-in and the section itself.
+    assert_eq!(plan["start_tick"], 10 * 3840);
+    assert_eq!(plan["brief"]["incomplete"], false);
+}

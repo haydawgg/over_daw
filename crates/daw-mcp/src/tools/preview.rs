@@ -3,7 +3,7 @@
 use super::*;
 mod combine;
 pub(super) mod constraints;
-use constraints::Preserve;
+pub use constraints::Preserve;
 mod feedback;
 mod refine;
 pub use feedback::{PhraseNote, phrase_feedback};
@@ -121,6 +121,10 @@ impl BatchPreview {
     }
     pub fn intent(&self) -> &[MusicalIntent] {
         &self.intent
+    }
+    /// What an automatic repair of this proposal must leave alone.
+    pub fn preserve(&self) -> &Preserve {
+        &self.preserve
     }
     pub fn original_proposal(&self) -> &Project {
         self.original_proposal.as_ref().unwrap_or(&self.after)

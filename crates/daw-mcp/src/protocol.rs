@@ -225,6 +225,16 @@ pub fn recovery(code: &str, message: impl Into<String>, field: Option<&str>) -> 
         .to_string()
 }
 
+/// The sentence inside a structured error, for a person or a plain-text reply.
+#[must_use]
+pub fn plain_text(err: &str) -> String {
+    serde_json::from_str::<Value>(err)
+        .ok()
+        .filter(|v| v["code"].is_string())
+        .and_then(|v| v["message"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| err.to_owned())
+}
+
 /// Formats a `tools/call` [`Result`] into a standard MCP JSON-RPC response envelope.
 #[must_use]
 pub fn tool_call_response(id: Value, result: Result<Value, String>) -> JsonRpcResponse {
@@ -350,7 +360,7 @@ pub fn handle_request(
                         }),
                     ))
                 }
-                Err(err) => Some(JsonRpcResponse::err(id, -32602, err)),
+                Err(err) => Some(JsonRpcResponse::err(id, -32602, plain_text(&err))),
             }
         }
         other => Some(JsonRpcResponse::err(
@@ -1600,5 +1610,21 @@ fn client_recovery_and_offline_recipes() {
             handle_stateless(req).unwrap().unwrap().result.unwrap()["contents"][0]["text"],
             recipe
         );
+    }
+}
+
+#[test]
+fn structured_errors_read_as_sentences_outside_tool_results() {
+    use crate::tools::headless::HeadlessHost;
+    let mut h = HeadlessHost::new(HeadlessHost::empty_project(), None, vec![]);
+    let req = serde_json::from_value(json!({"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"overdaw://tracks/9999"}})).unwrap();
+    let error = handle_request(&mut h, req).unwrap().error.unwrap();
+    assert_eq!(error.message, "track \"9999\" not found");
+    assert_eq!(
+        plain_text(&recovery("stale_preview", "Gone.", None)),
+        "Gone."
+    );
+    for other in ["Pause playback first.", "{\"message\":\"no code\"}", "42"] {
+        assert_eq!(plain_text(other), other);
     }
 }

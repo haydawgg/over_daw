@@ -257,3 +257,36 @@ fn chorus_brief_two_options_and_a_gentler_child() {
     call_tool(&mut h, "undo", &json!({})).unwrap();
     assert_eq!(h.project.tracks, original.tracks);
 }
+
+#[test]
+fn listening_between_choices_does_not_break_a_protected_revision() {
+    let (mut h, t, [_, b]) = linked();
+    let vocal = h.project.add_track("Vocal").unwrap();
+    let independent =
+        json!({"tool":"edit_clips","args":{"track":t,"clip_id":b,"operation":"make_independent"}});
+    let parent = call_tool(
+        &mut h,
+        "batch",
+        &json!({"dry_run":true,"keep_previous":true,"preserve":{"track_ids":[vocal],"ranges":[[0,3840]]},
+            "actions":[independent,{"tool":"edit_midi_notes","args":{"track":t,"clip_id":b,"all":true,"velocity":110}}]}),
+    )
+    .unwrap();
+    // The musician plays the song from the middle before asking for less.
+    h.project.transport.playing = true;
+    h.project.transport.playhead_tick = 5000;
+    let child = call_tool(
+        &mut h,
+        "revise_dynamics",
+        &json!({"preview_id":parent["preview_id"],"track":t,"start_tick":7680,"end_tick":11520,"velocity_delta":-6}),
+    )
+    .unwrap();
+    assert_eq!(child["preserve"]["track_ids"], json!([vocal]));
+    call_tool(
+        &mut h,
+        "apply_preview",
+        &json!({"preview_id":child["preview_id"]}),
+    )
+    .unwrap();
+    assert_eq!(h.project.clip(t, b).unwrap().notes[0].velocity, 104);
+    assert_eq!(h.project.transport.playhead_tick, 5000);
+}

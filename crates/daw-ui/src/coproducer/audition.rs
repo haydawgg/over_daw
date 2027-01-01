@@ -618,7 +618,7 @@ impl DawApp {
                             match self.coproducer.memory.install_repair(active, id, repair) {
                                 Ok(new) => v.replaced_id = Some(std::mem::replace(id, new)),
                                 Err(e) => {
-                                    a.result = Some(Err(e));
+                                    a.result = Some(Err(plain_text(&e)));
                                     return;
                                 }
                             }
@@ -824,6 +824,7 @@ impl DawApp {
                             || self.coproducer.propose_only,
                         letter: p.direction(),
                         goals: p.intent().to_vec(),
+                        preserve: p.preserve().clone(),
                         proposal: p.original_proposal().clone(),
                     })
                     .collect()
@@ -1113,6 +1114,7 @@ impl DawApp {
         if let Some(name) = action {
             let args = json!({"action":name,"matched":a.matched,"preview_id":active.id()});
             if let Err(e) = self.audition(ui.ctx(), &args) {
+                let e = plain_text(&e);
                 self.coproducer.record_activity(&e);
                 self.set_status(e, true, self.last_ui_time);
             }
@@ -1490,6 +1492,7 @@ impl DawApp {
             if let Some(mut args) = request {
                 args["matched"] = json!(matched);
                 if let Err(e) = self.audition(ui.ctx(), &args) {
+                    let e = plain_text(&e);
                     self.coproducer.record_activity(&e);
                     self.set_status(e, true, self.last_ui_time);
                 }
@@ -1530,6 +1533,7 @@ impl DawApp {
             json!({"action":name,"matched":matched,"preview_id":target,"compare_all":verify});
         let heard_window = dock_prepare_window(&mut args, locked, custom, range);
         if let Err(e) = self.audition_in_window(ui.ctx(), &args, offline, heard_window) {
+            let e = plain_text(&e);
             self.coproducer.record_activity(&e);
             self.set_status(e, true, self.last_ui_time);
         }
