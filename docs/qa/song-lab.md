@@ -23,14 +23,14 @@ Links are the arrangement's linked phrases, described in [Using OverDAW](../usin
 
 Saved take choices are no longer in Song Lab. They are versions on the track now, above its take lanes; [Using OverDAW](../using-overdaw.md#versions-of-a-vocal) explains them. A song saved with the first prototype's comps gets them as versions when it opens.
 
-- **Tempo** works on a single plain recording starting at bar 1, with no existing MIDI, frozen tracks, tempo events or meter changes. Use a quarter-note meter. Stop playback, review the estimated BPM and drift points, then set project tempo. Check that the recording duration stays constant and listen with the metronome. The detector measures phase and shifts change points accordingly. It leaves the first attack in place, so trim lead-in first for a downbeat on bar 1. Short recordings may yield only one BPM.
+- **Tempo** opens **Tempo from Recording** for the selected take, the same window as **Clip → Set Tempo from Recording…**. Try a take of your own played without a click, with a pickup, a pause or a tempo that drifts. Listen with clicks, fix a beat, set the tempo and then play the metronome against it. Linked phrases and parts from the chord lane stay on their bars. `docs/using-overdaw.md` has the steps.
 - **Pitch** works best on an isolated, sustained voice. Detect notes, select one by time and pitch, adjust centering and optionally shift by up to two semitones. Apply and compare the boundaries with Undo. The tuner estimates median pitch over a stable region. OverDAW splits the clip and uses its spectral shift on the middle slice. Listen for consonant, vibrato, formant and split artifacts. This first pass handles a single correction per scan.
 
-Both scans use decoded project audio up to 90 seconds, without network access. Use an unfrozen, ungrouped clip without loops, takes, warp pins, pitch shifts or Follow Tempo. Consolidate a separate copy if needed. Changing the source or tempo invalidates the result.
+The pitch scan uses decoded project audio up to 90 seconds. Neither uses the network. Use an unfrozen, ungrouped clip without loops, takes, warp pins, pitch shifts or Follow Tempo. Consolidate a separate copy if needed. Changing the source or tempo invalidates the result.
 
 ## Engineering checks
 
 - `cargo test -p daw-ui --lib song_lab` exercises selection, editing, persistence, undo, synthetic audio and View-menu interaction.
 - `cargo test -p daw-core --lib` checks the shared model and edit funnel.
-- Optional `song_lab` metadata stores player references and comp choices. Links saved there by the first prototype move to `phrase_links` when the song opens. Empty metadata is omitted. Earlier builds can discard the metadata on save. Keep the test copy separate.
+- Optional `song_lab` metadata stores player references. Links and comps saved there by the first prototype move to `phrase_links` and to track versions when the song opens. Empty metadata is omitted. Earlier builds can discard the metadata on save. Keep the test copy separate.
 - Test real microphones, long sessions, other platforms and listening quality before release. The existing output warnings and stem-return defaults are separate issues outside this prototype.

@@ -131,6 +131,37 @@ and removes the bus together. Stop playback or recording before creating it.
 - In **View → Patterns → Playlist**, drag a clip to copy it, **Paint** to repeat, or **Erase** to remove whole MIDI clips. **Esc** cancels a drag. One Undo reverses a whole stroke.
 - **Browser → Instruments → Presets** lists factory patches for Drums and FM Keys. **↑/↓** auditions, **Esc** stops preview, and **Replace** or **+ Track** applies the selected sound.
 
+## Play without a click
+
+Record with the metronome off, then let the song follow you, so drums and
+MIDI added later fit what you played.
+
+1. Select the recording and choose **Clip → Set Tempo from Recording…**, or
+   right-click the clip. OverDAW finds the beats and draws them on the
+   waveform. Yellow beats are the ones it is unsure of.
+2. Press **Listen** to hear the recording with a click on each beat, higher
+   where a bar starts. Nothing in the song has changed yet.
+3. Fix what sounds wrong. **Half** and **Double** change how fast it counts,
+   and typing a speed looks again near it. **Shift ½ Beat** helps when the
+   clicks land between your beats. Drag a beat to move it, double-click to add
+   one, and right-click a beat for **Start a Bar Here** or **Delete Beat**.
+   If the bars slip after a pause, delete or add a beat inside it.
+4. **Set Song Tempo** puts the bars on your beats. One **Undo** takes it back.
+
+Recordings keep their sound and speed. If you started after some silence or a
+pickup, every recording moves later together so your first full bar starts on
+a bar line. **Follow Smoothly** keeps the grid within 10 ms of each beat.
+**Meet Every Beat** copies every early or late one.
+
+MIDI either stays on its bars, for parts written on the grid, or stays with
+the recording, for parts you played along to it. Step patterns, loops and
+clips with **Follow Tempo** on always stay on their bars. Music on bars before
+the recording keeps its tempo, and only the bar before your first beat
+stretches to meet it.
+
+Playing with no steady beat can't be followed, and very syncopated drumming
+or slow 6/8 can fool it, so listen before you set the tempo.
+
 ## Tracks, takes and shortcuts
 
 - **Track → Add Audio Track** (**Ctrl+Shift+T**) makes a track that records

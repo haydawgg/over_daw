@@ -323,6 +323,7 @@ impl DawApp {
                             Id::NormalizeAudio,
                             Id::StripSilence,
                             Id::ConsolidateClip,
+                            Id::RecordingTempo,
                         ] {
                             self.command_item(ui, id, ui_time);
                         }

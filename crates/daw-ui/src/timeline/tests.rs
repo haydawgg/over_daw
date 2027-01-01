@@ -1944,6 +1944,7 @@ fn clip_tracks_context_menu_targets_right_clicked_audio() {
         Id::SliceToDrumRack,
         Id::StripSilence,
         Id::ConsolidateClip,
+        Id::RecordingTempo,
     ] {
         assert!(
             labels.iter().any(|label| label.trim() == id.menu_label()),

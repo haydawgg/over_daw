@@ -22,6 +22,8 @@ mod compile;
 mod control_time;
 mod instrument;
 mod note_edit;
+mod performance;
+pub use performance::*;
 mod persistence;
 mod phrase_links;
 mod pitch_inversion;

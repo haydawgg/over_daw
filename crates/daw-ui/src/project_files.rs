@@ -1038,6 +1038,7 @@ impl DawApp {
         self.auto_write.discard();
         self.edits.discard_batch();
         self.clip_process = None;
+        self.recording_tempo = crate::recording_tempo::RecordingTempo::default();
         // The old import belongs to the replaced project: cancel it and clear
         // its panel so it cannot block or attach to the new project.
         self.send_command(daw_core::Command::PreviewAudio(None));

@@ -144,6 +144,7 @@ commands! {
     SliceToDrumRack, General, "Slice to Drum Rack";
     ConsolidateClip, General, "Consolidate";
     StripSilence, General, "Strip Silence…";
+    RecordingTempo, General, "Set Tempo from Recording…";
     TranscribeClip, General, "Transcribe Clip to MIDI";
     TranscribeDrums, General, "Transcribe Clip as Drums";
     SliceSampler, General, "Slice Audio Clip to Sampler";
@@ -457,7 +458,7 @@ impl DawApp {
                     }
             }),
             SplitIntoStems | ExtractGuitar | SliceToDrumRack | ConsolidateClip | StripSilence
-            | TranscribeClip | TranscribeDrums => {
+            | RecordingTempo | TranscribeClip | TranscribeDrums => {
                 (id != ExtractGuitar || cfg!(feature = "onnx"))
                     && !self.audio_to_midi.is_running()
                     && self.recording.session.is_none()
@@ -1033,6 +1034,7 @@ impl DawApp {
             SplitIntoStems | ExtractGuitar | SliceToDrumRack => self.start_clip_tracks(id, time),
             ConsolidateClip => self.consolidate_clip(time),
             StripSilence => self.open_strip_silence(time),
+            RecordingTempo => self.open_recording_tempo(time),
             TranscribeClip | TranscribeDrums => {
                 use daw_transcribe::StemKind;
                 self.transcribe_clip(

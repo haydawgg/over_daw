@@ -9,7 +9,7 @@ mod tests;
 use crate::{DawApp, SelectedClip, edit::Sync};
 use daw_core::{Project, model::Harmony};
 use daw_transcribe::InstrumentRole as Role;
-use record::{Analysis, Input, Scan};
+use record::{Input, Scan};
 use std::sync::{Arc, mpsc};
 
 type Pair = (u64, u64);
@@ -93,8 +93,8 @@ enum Action {
     Follow(arrange::Groove),
     Print(Harmony),
     Detach,
-    Scan(Pair, bool),
-    Map,
+    Scan(Pair),
+    Tempo,
     Tune,
 }
 impl Lab {
@@ -171,7 +171,7 @@ impl DawApp {
         }
     }
 
-    fn lab_scan(&mut self, (track, id): Pair, pitch: bool) -> Result<&'static str, &'static str> {
+    fn lab_scan(&mut self, (track, id): Pair) -> Result<&'static str, &'static str> {
         let clip = self
             .project
             .audio_clip(track, id)
@@ -205,7 +205,7 @@ impl DawApp {
         std::thread::Builder::new()
             .name("Song Lab analysis".into())
             .spawn(move || {
-                let _ = tx.send(input.scan(pitch));
+                let _ = tx.send(input.scan());
             })
             .map_err(|_| "Unable to start analysis.")?;
         self.lab.job = Some(rx);
@@ -226,7 +226,11 @@ impl DawApp {
 
     fn lab_action(&mut self, a: Action) -> Result<&'static str, &'static str> {
         let sync = match a {
-            Action::Scan(pair, pitch) => return self.lab_scan(pair, pitch),
+            Action::Scan(pair) => return self.lab_scan(pair),
+            Action::Tempo => {
+                self.open_recording_tempo(self.last_ui_time);
+                return Ok("Check the beats before you set the tempo.");
+            }
             Action::Place(..) | Action::Unique(..) | Action::Follow(_) => Sync::SEQUENCE,
             Action::Tune => Sync::AUDIO,
             Action::Detach => Sync::NONE,
@@ -267,30 +271,13 @@ impl DawApp {
                     p.song_lab.harmony = None;
                     "Kept both parts as ordinary MIDI. The lane is free."
                 }
-                Action::Map | Action::Tune => {
+                Action::Tune => {
                     let scan = app.lab.scan.as_ref().ok_or("Scan the recording first.")?;
-                    match &scan.result {
-                        Analysis::Tempo { bpm, points, .. } => {
-                            if app.transport.playing_target(&app.project.transport) {
-                                return Err("Stop playback to set project time.");
-                            }
-                            record::adopt(&mut p, &scan.input, *bpm, points.clone())?;
-                            "Tempo mapped. The source plays at its original speed."
-                        }
-                        Analysis::Pitch(notes) => {
-                            let note = *notes.get(app.lab.selected).ok_or("Choose a note.")?;
-                            record::tune(
-                                &mut p,
-                                &scan.input,
-                                note,
-                                app.lab.shift,
-                                app.lab.correction,
-                            )?;
-                            "Isolated and tuned the note. Use Undo to restore the whole clip."
-                        }
-                    }
+                    let note = *scan.notes.get(app.lab.selected).ok_or("Choose a note.")?;
+                    record::tune(&mut p, &scan.input, note, app.lab.shift, app.lab.correction)?;
+                    "Isolated and tuned the note. Use Undo to restore the whole clip."
                 }
-                Action::Scan(..) => unreachable!(),
+                Action::Tempo | Action::Scan(..) => unreachable!(),
             };
             app.project = p;
             Ok(message)
@@ -298,7 +285,7 @@ impl DawApp {
         if self.edits.last_edit_rejected() {
             return Err("Edit exceeds project limits.");
         }
-        if result.is_ok() && matches!(self.lab.tab, Tab::Pitch | Tab::Tempo) {
+        if result.is_ok() && self.lab.tab == Tab::Pitch {
             self.lab.scan = None;
         }
         result

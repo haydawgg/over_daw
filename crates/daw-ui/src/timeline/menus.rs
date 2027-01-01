@@ -340,6 +340,7 @@ pub(super) fn clip_menu(
             Id::SliceToDrumRack,
             Id::StripSilence,
             Id::ConsolidateClip,
+            Id::RecordingTempo,
         ] {
             let hint = match id {
                 Id::ExtractGuitar => {
@@ -351,6 +352,9 @@ pub(super) fn clip_menu(
                 }
                 Id::ConsolidateClip => "Render selected audio on one track to a new clip",
                 Id::StripSilence => "Preview and remove the quiet gaps in this clip",
+                Id::RecordingTempo => {
+                    "Make the song's bars follow a take you played without a click"
+                }
                 Id::TranscribeDrums => "Review detected drum hits before adding a MIDI track",
                 _ => "Review detected notes before adding a MIDI track",
             };

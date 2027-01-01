@@ -71,6 +71,9 @@ pub use model::{
 pub use model::{
     MissingPart, MissingReason, SwitchedVersion, TakeVersion, TakeVersionError, TakeVersions,
 };
+pub use model::{
+    OtherParts, Performance, TempoPlan, beat_in_thirds, felt_beat_ticks, felt_beats_per_bar,
+};
 pub use shared::Shared;
 pub use signature::{SignatureMap, SignaturePoint, normalize_signature_points};
 pub use tempo::{TempoMap, TempoPoint, normalize_tempo_points};

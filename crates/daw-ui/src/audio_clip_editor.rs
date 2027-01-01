@@ -427,6 +427,7 @@ impl AudioClipEditor {
             for id in [
                 crate::CommandId::TranscribeClip,
                 crate::CommandId::TranscribeDrums,
+                crate::CommandId::RecordingTempo,
             ] {
                 if ui.add(id.button(ui.ctx())).clicked() {
                     out.transcribe = Some(id);
