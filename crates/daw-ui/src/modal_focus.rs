@@ -96,6 +96,7 @@ pub(crate) enum Window {
     Guide,
     Appearance,
     Ideas,
+    SongLab,
     Export,
     CoProducer,
     MissingMedia,
@@ -113,6 +114,7 @@ impl Window {
             Self::Shortcuts => egui::Id::unique("Keyboard Shortcuts"),
             Self::Guide => egui::Id::unique("Quick Guide"),
             Self::Appearance => egui::Id::unique("Appearance"),
+            Self::SongLab => egui::Id::unique("Song Lab"),
             Self::Ideas => egui::Id::unique("Idea History"),
             Self::Export => egui::Id::unique("Export Audio"),
             Self::MissingMedia => egui::Id::unique("Missing Media"),
@@ -136,7 +138,7 @@ pub(crate) enum Modal {
 /// but still allows transport shortcuts while auditioning a sound.
 struct ModalStack {
     foreground: Option<Modal>,
-    windows: [(Window, bool); 12],
+    windows: [(Window, bool); 13],
 }
 
 impl ModalStack {
@@ -176,6 +178,7 @@ impl ModalStack {
                 (Window::Shortcuts, app.layout.show_shortcuts),
                 (Window::Guide, app.layout.show_guide),
                 (Window::Appearance, app.layout.show_appearance),
+                (Window::SongLab, app.lab.open),
                 (Window::Ideas, app.ideas.open),
                 (Window::CoProducer, app.coproducer.visible()),
                 (Window::Export, app.files.export.open),
@@ -199,6 +202,7 @@ impl ModalStack {
                         Window::Plugin
                             | Window::Inspector
                             | Window::CoProducer
+                            | Window::SongLab
                             | Window::Ideas
                             | Window::Appearance
                     )
@@ -359,6 +363,7 @@ impl DawApp {
             Some(Window::CoProducer) => self.coproducer.toggle_panel(),
             Some(Window::Guide) => self.layout.show_guide = false,
             Some(Window::Appearance) => self.layout.show_appearance = false,
+            Some(Window::SongLab) => self.lab.open = false,
             Some(Window::Ideas) => self.toggle_ideas(),
             Some(Window::Tempo) => self.timeline.tempo_lane.cancel_editor(),
             Some(Window::Plugin) => self.clap.editor_slot = None,

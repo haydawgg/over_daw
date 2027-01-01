@@ -8,6 +8,7 @@ mod browser_drop;
 mod devices_under;
 mod keyboard_focus;
 mod level_box;
+mod linked_phrases;
 mod live_views;
 mod pattern_desk;
 mod plugin_learn;
@@ -1301,4 +1302,19 @@ fn split_restores_the_arrangement_after_step_editor_expansion() {
         assert!(w.app.timeline_visible(compact));
         assert_eq!(w.app.pattern_target(), Some(target));
     }
+}
+
+#[test]
+fn song_lab_opens_from_view_and_prints_two_parts() {
+    let mut w = Window::new(1280., 720.);
+    let count = w.app.project.tracks.len();
+    w.click_at(w.find("View").center());
+    w.settle();
+    w.click_at(w.find("Song Lab").center());
+    w.settle();
+    assert!(w.app.lab.open);
+    w.click_at(w.find("Print bass + keys").center());
+    w.settle();
+    assert_eq!(w.app.project.tracks.len(), count + 2);
+    assert!(w.app.project.song_lab.harmony.is_some());
 }

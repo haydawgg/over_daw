@@ -179,6 +179,14 @@ impl DawApp {
                             self.command_item(ui, id, ui_time);
                         }
                         ui.separator();
+                        for id in [
+                            Id::DuplicateLinked,
+                            Id::LinkClips,
+                            Id::MakeIndependent,
+                        ] {
+                            self.command_item(ui, id, ui_time);
+                        }
+                        ui.separator();
                         for id in [Id::Split, Id::Join, Id::Rename] {
                             self.command_item(ui, id, ui_time);
                         }
@@ -188,6 +196,10 @@ impl DawApp {
                     ui.menu_button("View", |ui| {
                         ui.set_min_width(240.0);
                         let ctx = ui.ctx().clone();
+                        if ui.button("Song Lab · Prototype").clicked() {
+                            self.lab.open = true;
+                            ui.close();
+                        }
                         // The four workspaces, in the header's order.
                         let current = self.workspace();
                         for (workspace, id, label) in [

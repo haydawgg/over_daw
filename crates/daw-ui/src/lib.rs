@@ -63,6 +63,7 @@ mod reference;
 mod reliability;
 mod sample_browser;
 mod shortcuts;
+mod song_lab;
 mod spectrum;
 mod start_screen;
 mod starter_sounds;
@@ -295,6 +296,7 @@ struct DawApp {
     live_views: live_views::LiveViews,
     step_editor: step_editor::StepEditor,
     desk: pattern_desk::Desk,
+    lab: song_lab::Lab,
     studio: studio::Studio,
     shortcuts: shortcuts::Editor,
     palette: command_palette::Palette,
@@ -467,6 +469,7 @@ impl DawApp {
             live_views: Default::default(),
             step_editor: Default::default(),
             desk: Default::default(),
+            lab: Default::default(),
             studio: studio::Studio::new(settings.studio.clone()),
             shortcuts: shortcuts::Editor::new(settings.shortcuts.clone()),
             palette: Default::default(),
@@ -928,6 +931,7 @@ impl eframe::App for DawApp {
         self.draw_guide_window(&ctx, ui_time);
         self.draw_appearance_window(&ctx);
         self.draw_ideas_window(&ctx, ui_time);
+        self.draw_song_lab(&ctx);
         if self
             .capture
             .as_ref()
@@ -940,6 +944,7 @@ impl eframe::App for DawApp {
         }
         self.handle_dropped_files(&ctx, ui_time);
         self.show_file_workflows(&ctx, frame, ui_time);
+        self.report_phrase_news(ui_time);
         self.focus.end_pass(&ctx);
     }
 }

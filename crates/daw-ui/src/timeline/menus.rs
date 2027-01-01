@@ -220,6 +220,79 @@ pub(super) fn paste_menu_item(
         })
 }
 
+/// The linked-phrase entries, for a selection that holds MIDI clips.
+fn phrase_menu(
+    ui: &mut egui::Ui,
+    project: &Project,
+    group: &[ClipRef],
+    range: bool,
+) -> Option<ClipAction> {
+    let midi = group
+        .iter()
+        .filter(|(_, clip)| matches!(clip, SelectedClip::Midi(_)))
+        .count();
+    if midi == 0 {
+        return None;
+    }
+    let ctx = ui.ctx().clone();
+    let entry = |ui: &mut egui::Ui, id: Id, label: String, enabled: bool| {
+        ui.add_enabled(
+            enabled,
+            egui::Button::new(label).shortcut_text(id.shortcut(&ctx)),
+        )
+    };
+    let linked = clipboard::linked_count(project, group);
+    let mut action = None;
+    // A copy of a linked clip is linked anyway.
+    if linked < midi
+        && !range
+        && entry(
+            ui,
+            Id::DuplicateLinked,
+            Id::DuplicateLinked.menu_label().to_owned(),
+            true,
+        )
+        .on_hover_text("The copy plays the same phrase: change the notes in one and both change")
+        .clicked()
+    {
+        action = Some(ClipAction::DuplicateLinked);
+    }
+    if midi > 1 {
+        let sets = clipboard::linkable_sets(project, group);
+        let response = entry(
+            ui,
+            Id::LinkClips,
+            Id::LinkClips.menu_label().to_owned(),
+            sets.is_ok(),
+        );
+        if let Err(reason) = sets {
+            response.on_disabled_hover_text(reason);
+        } else if response
+            .on_hover_text("Clips that play the same notes become one phrase")
+            .clicked()
+        {
+            action = Some(ClipAction::LinkClips);
+        }
+    }
+    if linked > 0
+        && entry(
+            ui,
+            Id::MakeIndependent,
+            if group.len() > 1 {
+                format!("Make {linked} Independent")
+            } else {
+                "Make Independent".to_owned()
+            },
+            true,
+        )
+        .on_hover_text("Edit this clip on its own. The other copies stay linked")
+        .clicked()
+    {
+        action = Some(ClipAction::MakeIndependent);
+    }
+    action
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn clip_menu(
     ui: &mut egui::Ui,
@@ -326,6 +399,9 @@ pub(super) fn clip_menu(
         .clicked()
     {
         action = Some(ClipAction::Duplicate);
+    }
+    if let Some(phrase) = phrase_menu(ui, project, group, range_paste.is_some()) {
+        action = Some(phrase);
     }
     let repeats = if recording {
         Err(repeat::RECORDING)

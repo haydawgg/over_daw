@@ -165,6 +165,7 @@ pub(super) fn clips(
                     c.id = out;
                     c.reassign_note_ids(|| p.allocate_id());
                     p.track_mut(t).unwrap().clips.push(c);
+                    p.link_copy(id, out);
                 }
             }
             if audio {
@@ -311,6 +312,11 @@ pub(super) fn clips(
             }
             *focus = Some((t, Some(id)));
             return Ok(json!({"track_id":t,"clip_id":id,"muted":muted}));
+        }
+        "make_independent" if !audio => {
+            if !p.make_independent(id) {
+                return Err("This clip is not linked".into());
+            }
         }
         "delete" => {
             if audio {

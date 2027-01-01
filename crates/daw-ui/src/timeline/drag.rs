@@ -344,9 +344,14 @@ impl TimelineView {
                                     out.sequence_dirty |= self.auto_follow;
                                     mark_group_edit(out, &copies);
                                     out.status = Some(format!(
-                                        "Copied {} at {}",
+                                        "Copied {} at {}{}",
                                         clipboard::clips_label(project, &copies),
-                                        meter.position(first)
+                                        meter.position(first),
+                                        if clipboard::linked_count(project, &copies) > 0 {
+                                            " · linked"
+                                        } else {
+                                            ""
+                                        }
                                     ));
                                     self.selection = copies;
                                 }

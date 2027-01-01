@@ -51,6 +51,12 @@ long mixed sequences end to end.
   `record_snapshot`, `record_labeled_snapshot` or `begin_gesture` anywhere
   outside `daw-core/src/edit/`.
 - Say what the edit touched with `EditSync`; the adapter does the resync.
+- Linked phrases follow at the commit, not in each command. `EditLog` calls
+  `Project::follow_linked_phrases` with the pre-edit project, so a new note
+  tool needs no code for them. If an edit gives one copy a different start
+  (a split or a front trim), call `make_independent` for that clip. Hosts show
+  `take_phrase_news`, which says what followed and what was unlinked. The
+  rules are at the top of `daw-core/src/model/phrase_links.rs`.
 - Give a step a label when its description would otherwise be vague (a tool
   name, a co-producer action).
 

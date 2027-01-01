@@ -71,6 +71,14 @@ impl Project {
             notes.push(note);
             self.normalize_plugin_refs();
         }
+        self.validate_song_lab();
+        match self.repair_phrase_links() {
+            0 => {}
+            1 => notes.push("1 clip no longer matched its linked copies and is independent".into()),
+            n => notes.push(format!(
+                "{n} clips no longer matched their linked copies and are independent"
+            )),
+        }
         (self, notes)
     }
 

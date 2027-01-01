@@ -82,7 +82,9 @@ fn edit_menu(w: &mut Window, label: &str) {
     let at = |w: &Window, label: &str| {
         w.nodes
             .iter()
-            .find(|(s, _, _)| s == label || s.starts_with(&format!("{label} ")))
+            .filter(|(s, _, _)| s == label || s.starts_with(&format!("{label} ")))
+            // "Duplicate Ctrl+D", not "Duplicate Linked Alt+D".
+            .min_by_key(|(s, _, _)| s.len())
             .unwrap_or_else(|| {
                 panic!(
                     "No {label} in {:?}",

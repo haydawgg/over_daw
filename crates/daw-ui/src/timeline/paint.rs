@@ -376,6 +376,44 @@ pub(super) fn clip_preview_rect(cr: egui::Rect) -> egui::Rect {
     )
 }
 
+/// What a screen reader calls a clip.
+pub(super) fn linked_name(name: &str, copies: usize) -> std::borrow::Cow<'_, str> {
+    if copies == 0 {
+        name.into()
+    } else {
+        format!("{name}, linked phrase, {copies} copies").into()
+    }
+}
+
+/// Marks a clip whose notes follow its linked copies, at the start of its
+/// header. `lit` when the selected clip plays the same phrase. Returns the
+/// room left for the name.
+pub(super) fn paint_link_mark(
+    painter: &egui::Painter,
+    header: egui::Rect,
+    lit: bool,
+) -> egui::Rect {
+    const WIDTH: f32 = 17.0;
+    if header.width() < WIDTH + 3.0 {
+        return header;
+    }
+    let badge = egui::Rect::from_min_size(
+        header.min + egui::vec2(4.0, 1.5),
+        egui::vec2(WIDTH, (header.height() - 3.0).max(4.0)),
+    );
+    let (fill, ink) = if lit {
+        (theme::palette::HIGHLIGHT, theme::palette::TEXT_ON_LIGHT)
+    } else {
+        (
+            theme::alpha(theme::palette::SHADOW, 110),
+            theme::palette::HIGHLIGHT,
+        )
+    };
+    painter.rect_filled(badge, 3.0, fill);
+    theme::paint_icon(painter, theme::Icon::Link, badge.center(), 11.0, ink);
+    header.with_min_x(badge.right() - 1.0)
+}
+
 /// A clip's name in its header. `backing` keeps it readable over a preview.
 pub(super) fn paint_clip_title(
     painter: &egui::Painter,

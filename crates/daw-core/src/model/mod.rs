@@ -23,7 +23,9 @@ mod control_time;
 mod instrument;
 mod note_edit;
 mod persistence;
+mod phrase_links;
 mod pitch_inversion;
+pub use phrase_links::{PhraseLink, PhraseNews, Unlinked};
 mod placement;
 pub use placement::{ClipPlacement, TimelineClip};
 mod production;
@@ -33,7 +35,9 @@ pub use routing::{SubmixError, SubmixOutput};
 mod sanitize;
 mod sections;
 pub use sections::SongSection;
+mod song_lab;
 mod split;
+pub use song_lab::*;
 pub use split::RangePiece;
 mod take_stack;
 pub use take_stack::ReplacedClips;
@@ -188,9 +192,16 @@ impl DeviceComparison {
 /// Top-level DAW project document.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Project {
+    /// Optional prototype metadata. The playable events remain ordinary clips.
+    #[serde(default, skip_serializing_if = "SongLab::empty")]
+    pub song_lab: Shared<SongLab>,
     /// Optional stable identity for a user-enabled creative journal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal_id: Option<String>,
+    /// MIDI clips that share a phrase. They stay ordinary clips, so a version
+    /// that ignores this still plays all their notes.
+    #[serde(default, skip_serializing_if = "Project::no_phrase_links")]
+    pub phrase_links: Shared<Vec<PhraseLink>>,
     pub name: String,
     /// On-disk schema version (see [`CURRENT_FORMAT_VERSION`]).
     #[serde(default)]
@@ -587,6 +598,8 @@ impl Project {
 
         Self {
             journal_id: None,
+            song_lab: Default::default(),
+            phrase_links: Shared::default(),
             name: "OverDAW Starter".to_owned(),
             format_version: CURRENT_FORMAT_VERSION,
             transport: TransportState {

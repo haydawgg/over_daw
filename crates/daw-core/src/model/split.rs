@@ -354,6 +354,8 @@ impl Project {
         track.clips[pos] = left;
         track.clips.push(right);
         self.next_id = next_id;
+        // Neither half is the phrase any more, even if one holds all its notes.
+        self.make_independent(clip_id);
         Some(right_id)
     }
 

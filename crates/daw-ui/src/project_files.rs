@@ -1010,6 +1010,7 @@ impl DawApp {
         let _ = self.piano_roll.close_clip();
         self.timeline.reset_project_state();
         self.desk.reset_document();
+        self.lab = Default::default();
         self.timeline.cue_panel_open = false;
         self.studio.last_takes.clear();
         let strip_size = self.mixer.strip_size;

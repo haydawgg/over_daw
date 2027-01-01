@@ -3,7 +3,7 @@
 use daw_core::TelemetrySnapshot;
 use eframe::egui;
 
-use crate::{DawApp, EditorFocus, clipboard, theme};
+use crate::{DawApp, EditorFocus, SelectedClip, clipboard, theme};
 
 #[derive(Default)]
 pub(super) struct StatusBar {
@@ -139,6 +139,21 @@ impl DawApp {
     pub(super) fn set_undoable_status(&mut self, msg: impl Into<String>, ui_time: f64) {
         self.status_bar.info = Some((msg.into(), ui_time));
         self.status_bar.info_undoable = true;
+    }
+
+    /// Tells the user what this frame's edits did to linked phrases, after
+    /// the message of the edit itself when it has one.
+    pub(super) fn report_phrase_news(&mut self, ui_time: f64) {
+        let Some(news) = self.edits.take_phrase_news().message() else {
+            return;
+        };
+        match &mut self.status_bar.info {
+            Some((message, at)) if *at == ui_time => {
+                message.push_str(" · ");
+                message.push_str(&news);
+            }
+            _ => self.set_undoable_status(news, ui_time),
+        }
     }
 
     /// Status-pill state: `(message, allow_undo)`. Errors win over info
@@ -507,8 +522,24 @@ impl DawApp {
         );
     }
 
-    /// Status-bar summary of what is selected in the focused editor.
+    /// Status-bar summary of what is selected in the focused editor, and how
+    /// many clips an edit to it changes.
     fn selection_summary(&self) -> Option<String> {
+        let copies = match self.selected_clip {
+            Some(SelectedClip::Midi(id)) if self.focus.editor != EditorFocus::Mixer => {
+                self.project.linked_copies(id).len()
+            }
+            _ => 0,
+        };
+        let summary = self.selected_items();
+        if copies == 0 {
+            return summary;
+        }
+        let phrase = format!("linked phrase, {copies} copies");
+        Some(summary.map_or(phrase.clone(), |summary| format!("{summary} · {phrase}")))
+    }
+
+    fn selected_items(&self) -> Option<String> {
         let notes = match self.focus.editor {
             EditorFocus::PianoRoll => self.piano_roll.selection_summary(&self.project),
             EditorFocus::Mixer => return None,

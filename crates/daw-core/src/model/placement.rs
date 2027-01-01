@@ -47,9 +47,11 @@ impl Project {
                     c.id = self.allocate_id();
                     c.reassign_note_ids(|| self.allocate_id());
                 }
-                let id = c.id;
+                let copy = c.id;
                 self.track_mut(target)?.clips.push(c);
-                Some(id)
+                // A copy of a linked clip plays the same phrase.
+                self.link_copy(id, copy);
+                Some(copy)
             }
             TimelineClip::Audio(id) => {
                 let tempo = self.tempo_map();
