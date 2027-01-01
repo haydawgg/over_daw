@@ -186,7 +186,8 @@ impl DawApp {
                 "Share audio with AI clients",
             );
             ui.small("Any connected client can request repeated excerpts of the mix, stems and previews and may send them to a remote model. Resets when the server stops.");
-            ui.checkbox(
+            crate::theme::checkbox(
+                ui,
                 &mut self.coproducer.share_images,
                 "Share pictures of the sound with AI clients",
             );

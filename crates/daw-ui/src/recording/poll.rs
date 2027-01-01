@@ -169,7 +169,7 @@ impl DawApp {
         if recording {
             self.finish_recording_as_edit(ui_time);
         }
-        self.close_live_input();
+        self.abandon_live_input();
         self.recording.input_level = 0.;
         self.recording.input_testing = false;
         self.recording.monitor_audio = false;

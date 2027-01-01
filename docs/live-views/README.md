@@ -22,7 +22,7 @@ skipping starts outside an active loop. The progress bar follows the current sec
 If the pads span several pages, **Earlier pads** and **More pads** let you
 browse without moving the playhead. Browsing pauses page changes during playback.
 Click **Follow NOW** or use **Previous section** or **Next section** to resume
-following the current or queued section. Opening Perform closes the Library.
+following the current or queued section. Opening Perform closes the Browser.
 You can reopen it from the header.
 Choose **Arrange** or close Perform with **×** to restore the previous
 **Tracks**, **Split** or **Editor** layout.
