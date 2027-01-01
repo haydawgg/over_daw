@@ -246,6 +246,28 @@ pub(super) fn edit(
     Ok(json!({"track_id":t,"clip_id":c,"affected_all_repeats":repeats,"points":result}))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Glide {
+    track_id: u64,
+    clip_id: u64,
+    note_id: u64,
+    semitones: f64,
+    duration_ticks: u64,
+    steps: Option<u32>,
+    curve: Option<String>,
+    bend_range_semitones: Option<f64>,
+    #[serde(default)]
+    edit_all_repeats: bool,
+}
+
+struct GlidePlan {
+    start: u64,
+    off: u64,
+    range: f64,
+    edits: Vec<Value>,
+}
+
 /// A musical gesture expands to native MIDI events; it never changes the
 /// instrument's pitch range, tramples a bend, or rewrites a note.
 pub(super) fn glide(
@@ -253,26 +275,56 @@ pub(super) fn glide(
     args: &Map<String, Value>,
     focus: &mut Option<(u64, Option<u64>)>,
 ) -> Result<Value, String> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Glide {
-        track_id: u64,
-        clip_id: u64,
-        note_id: u64,
-        semitones: f64,
-        duration_ticks: u64,
-        steps: Option<u32>,
-        curve: Option<String>,
-        bend_range_semitones: Option<f64>,
-        #[serde(default)]
-        edit_all_repeats: bool,
-    }
     let q: Glide =
         serde_json::from_value(Value::Object(args.clone())).map_err(|e| e.to_string())?;
     let t = p
         .track(q.track_id)
         .filter(|t| t.accepts_clips())
         .ok_or("Choose an unfrozen instrument track")?;
+    let c = p.clip(q.track_id, q.clip_id).ok_or("No such MIDI clip")?;
+    let note_index = c
+        .notes
+        .iter()
+        .position(|n| n.id == q.note_id)
+        .ok_or("No such note in clip")?;
+    let plan = glide_plan(t, c, &c.notes[note_index], &q)?;
+
+    // Phrase links share controller data, not arrangement windows, neighboring
+    // notes, or receiving instruments. A glide safe here can detune another
+    // voice or lose its neutral reset at a linked placement.
+    let linked = p.linked_copies(c.id);
+    if !linked.is_empty() {
+        let linked: std::collections::HashSet<_> = linked.iter().copied().collect();
+        for row in p.tracks.iter().filter(|row| !row.is_frozen()) {
+            for copy in row
+                .clips
+                .iter()
+                .filter(|copy| copy.id != c.id && linked.contains(&copy.id))
+            {
+                if copy.editable_midi_ticks() <= plan.start {
+                    continue; // No generated point plays in this copy's window.
+                }
+                let note = copy
+                    .notes
+                    .get(note_index)
+                    .ok_or("Linked phrase note is missing")?;
+                glide_plan(row, copy, note, &q).map_err(|reason| format!(
+                    "Can't write this glide: linked clip “{}” (id {}) on “{}”: {reason} Make that copy independent to edit only this placement.",
+                    copy.name, copy.id, row.name))?;
+            }
+        }
+    }
+    let mut result = edit(p,json!({"track_id":q.track_id,"clip_id":q.clip_id,"edits":plan.edits,"edit_all_repeats":q.edit_all_repeats}).as_object().unwrap(),focus)?;
+    result["glide"] = json!({"note_id":q.note_id,"start_tick":plan.start,"reset_tick":plan.off,"semitones":q.semitones,"assumed_bend_range_semitones":plan.range});
+    Ok(result)
+}
+
+fn glide_plan(
+    t: &Track,
+    c: &daw_core::Clip,
+    n: &daw_core::MidiNote,
+    q: &Glide,
+) -> Result<GlidePlan, String> {
     if t.clap_instrument.as_ref().is_some_and(|c| {
         matches!(
             c.plugin_id.as_str(),
@@ -281,12 +333,6 @@ pub(super) fn glide(
     }) {
         return Err("This percussion instrument does not play pitch bend. Use a bend-capable synth or chromatic Sampler.".into());
     }
-    let c = p.clip(q.track_id, q.clip_id).ok_or("No such MIDI clip")?;
-    let n = c
-        .notes
-        .iter()
-        .find(|n| n.id == q.note_id)
-        .ok_or("No such note in clip")?;
     let ch = n.channel;
     // OverDAW’s ordinary synths may combine input channels into one voice
     // bank. Never assume that a different channel safely isolates held notes.
@@ -592,7 +638,13 @@ pub(super) fn glide(
         edits.push(point(tick, value));
     }
     edits.push(point(off, 0));
-    let mut r=edit(p,json!({"track_id":q.track_id,"clip_id":q.clip_id,"edits":edits,"edit_all_repeats":q.edit_all_repeats}).as_object().unwrap(),focus)?;
-    r["glide"] = json!({"note_id":q.note_id,"start_tick":start,"reset_tick":off,"semitones":q.semitones,"assumed_bend_range_semitones":range});
-    Ok(r)
+    if c.looped && c.length_ticks > span && !q.edit_all_repeats {
+        return Err("This source repeats; inspect list_midi_expression and set edit_all_repeats:true to edit every repeat".into());
+    }
+    Ok(GlidePlan {
+        edits,
+        start,
+        off,
+        range,
+    })
 }

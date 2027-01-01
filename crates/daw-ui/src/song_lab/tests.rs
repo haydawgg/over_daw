@@ -158,6 +158,71 @@ fn guide_strength_preserves_pickups_and_lengths() {
     assert!(moved.iter().all(|n| n.duration_ticks == 80));
 }
 
+#[test]
+fn follow_matches_the_nearest_real_attack_across_guide_wraps() {
+    let mut a = DawApp::new();
+    let p = &mut a.project;
+    let t = p.add_track("Follower").unwrap();
+    let c = p.add_clip(t, "Eight pulses", 0, 4 * 960).unwrap();
+    let g = p.add_clip(t, "Guide", 4000, 960).unwrap();
+    // After a cycle wraps the next attack may be closer than the last one.
+    p.add_note(t, g, 36, 100, 0, 30).unwrap();
+    for start in [0, 100, 500, 930, 1890, 3820] {
+        p.add_note(t, c, 42, 87, start, 15).unwrap();
+    }
+    let groove = arrange::Groove {
+        guide: (t, g),
+        target: (t, c),
+        strength: 50,
+        kick: true,
+    };
+    let starts = |p: &Project| {
+        p.clip(t, c)
+            .unwrap()
+            .notes
+            .iter()
+            .map(|n| n.start_tick)
+            .collect::<Vec<_>>()
+    };
+    let original = starts(&a.project);
+    a.lab_action(Action::Follow(groove)).unwrap();
+    assert_eq!(starts(&a.project), [0, 50, 500, 945, 1905, 3820]);
+    a.perform_undo(1.);
+    assert_eq!(starts(&a.project), original);
+
+    // A partial final repeat ends inside the proposed move: do not truncate
+    // or lose the extra occurrence of the pickup heard at tick 3840 + 930.
+    {
+        let clip = a.project.clip_mut(t, c).unwrap();
+        clip.looped = true;
+        clip.loop_length_ticks = Some(3840);
+        clip.length_ticks = 3840 + 948;
+    }
+    let edits = arrange::rhythm(&a.project, groove).unwrap();
+    assert!(
+        edits
+            .iter()
+            .all(|n| n.id != a.project.clip(t, c).unwrap().notes[3].id)
+    );
+    {
+        let clip = a.project.clip_mut(t, c).unwrap();
+        clip.looped = false;
+        clip.loop_length_ticks = None;
+        clip.length_ticks = 3840;
+    }
+
+    // Conversely, just after a wrap the nearest kick can be in the PREVIOUS cycle.
+    // Do not invent a negative-time kick before the follower has started.
+    a.project.clip_mut(t, g).unwrap().notes[0].start_tick = 936;
+    a.project.clip_mut(t, c).unwrap().notes[3].start_tick = 980;
+    a.lab_action(Action::Follow(arrange::Groove {
+        strength: 100,
+        ..groove
+    }))
+    .unwrap();
+    assert_eq!(starts(&a.project), [0, 100, 500, 936, 1896, 3816]);
+}
+
 fn recording(seconds: u64) -> (Project, Pair) {
     let mut p = Project::default();
     p.tracks.clear();

@@ -1170,8 +1170,9 @@ fn extend_tools(tools: &mut Vec<Value>) {
         let mut props = json!({"track":target,"clip_id":id,"operation":{"type":"string","enum":ops},"position":position,"length":{"description":"Musical duration for resize or stretch"}});
         if audio {
             props["gain"] = json!({"type":"number","minimum":0,"maximum":2});
-            props["fade_in"] = json!({"description":"Fade duration, 0 to clear"});
-            props["fade_out"] = props["fade_in"].clone();
+            props["fade_in"] =
+                json!({"description":"Fade duration from the clip start; 0 to clear."});
+            props["fade_out"] = json!({"description":"Fade duration back from the clip end; 0 to clear. For example, one bar ending on a downbeat uses the preceding bar."});
         }
         add(
             if audio {

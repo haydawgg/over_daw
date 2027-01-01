@@ -136,6 +136,39 @@ fn shares_recording(a: &AudioClip, b: &AudioClip) -> bool {
     files_of(a).any(|file| files_of(b).any(|other| other == file))
 }
 
+/// Source starts identify separate placements of the same recorded material.
+/// Use exact offsets: copying a clip copies these values, whereas splitting a
+/// recording advances its offset.
+fn starts_of(clip: &AudioClip) -> impl Iterator<Item = (&str, u64)> {
+    std::iter::once((clip.file_path.as_str(), clip.offset_secs.to_bits())).chain(
+        clip.takes
+            .iter()
+            .map(|t| (t.file_path.as_str(), t.offset_secs.to_bits())),
+    )
+}
+
+/// When the original is still in place, another copy outside the entire
+/// version is neither a nudged original nor the lead-in of a new take.
+fn outside_copies(placed: &[AudioClip], now: &[AudioClip]) -> HashSet<u64> {
+    let saved_by_id: BTreeMap<_, _> = placed.iter().map(|p| (p.id, p)).collect();
+    let mut anchored = HashSet::new();
+    for clip in now {
+        if let Some(saved) = saved_by_id.get(&clip.id)
+            && clip.start_tick == saved.start_tick
+        {
+            anchored.extend(starts_of(saved).filter(|s| starts_of(clip).any(|here| here == *s)));
+        }
+    }
+    now.iter()
+        .filter(|c| {
+            !saved_by_id.contains_key(&c.id)
+                && starts_of(c).any(|s| anchored.contains(&s))
+                && !placed.iter().any(|p| overlaps(p, c))
+        })
+        .map(|c| c.id)
+        .collect()
+}
+
 /// Finds one take in another list. Loop recording puts every pass in one
 /// file, so there the place in the file tells them apart. A pass alone in its
 /// file is the same take however far it was slipped.
@@ -729,6 +762,7 @@ impl Project {
 
         // The clips it replaces: pieces of the same recordings where they
         // belong, or nudged. A copy placed elsewhere in the song stays.
+        let outside_copies = outside_copies(&placed, &now);
         let places: Vec<WithTakes<'_>> = placed.iter().map(with_takes).collect();
         let member = |clip: &AudioClip| {
             placed
@@ -741,7 +775,10 @@ impl Project {
                         .any(|p| moved_by(p, &clip, &tempo).is_some_and(|by| by.abs() < BEAT))
                 }
         };
-        let members: Vec<&AudioClip> = now.iter().filter(|c| member(c)).collect();
+        let members: Vec<&AudioClip> = now
+            .iter()
+            .filter(|c| !outside_copies.contains(&c.id) && member(c))
+            .collect();
         let is_member = |id: u64| members.iter().any(|c| c.id == id);
 
         let mut next_id = self.next_id.max(1);
@@ -785,7 +822,9 @@ impl Project {
         };
         let muted_by_switch: Vec<u64> = others
             .iter()
-            .filter(|c| !c.muted && newer.clashes(c, was_muted(c.id)))
+            .filter(|c| {
+                !c.muted && !outside_copies.contains(&c.id) && newer.clashes(c, was_muted(c.id))
+            })
             .map(|c| c.id)
             .collect();
         drop(newer);

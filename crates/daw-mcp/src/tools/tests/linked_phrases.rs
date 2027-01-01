@@ -85,3 +85,78 @@ fn a_preview_includes_the_copies_and_applies_exactly_that() {
     assert_eq!(h.project.tracks, after.tracks);
     assert_eq!(h.project.linked_copies(a), [a, b]);
 }
+
+fn attempt_glide(h: &mut TestHost, track: u64, clip: u64) -> Result<Value, String> {
+    let note = h.project.clip(track, clip).unwrap().notes[0].id;
+    call_tool(
+        h,
+        "write_pitch_glide",
+        &json!({"track_id":track,"clip_id":clip,"note_id":note,
+        "semitones":2,"duration_ticks":360,"steps":6,"edit_all_repeats":true}),
+    )
+}
+
+#[test]
+fn glide_protects_unrelated_harmony_at_a_linked_placement() {
+    let (mut h, t, [a, b]) = linked();
+    let harmony = h.project.add_clip(t, "Harmony", 7680 + 180, 900).unwrap();
+    h.project.add_note(t, harmony, 76, 90, 0, 700).unwrap();
+    assert!(
+        attempt_glide(&mut h, t, b)
+            .unwrap_err()
+            .contains("overlaps")
+    );
+    let before = h.project.clone();
+    let err = attempt_glide(&mut h, t, a).unwrap_err();
+    assert!(err.contains("linked") && err.contains("overlaps"), "{err}");
+    assert_eq!(before, h.project);
+    assert!(h.preview.is_none());
+    call_tool(
+        &mut h,
+        "edit_clips",
+        &json!({"track":t,"clip_id":b,"operation":"make_independent"}),
+    )
+    .unwrap();
+    let safe = attempt_glide(&mut h, t, a).unwrap();
+    call_tool(
+        &mut h,
+        "apply_preview",
+        &json!({"preview_id":safe["preview_id"]}),
+    )
+    .unwrap();
+    assert_eq!(h.project.clip(t, a).unwrap().control_events.len(), 7);
+    assert!(h.project.clip(t, b).unwrap().control_events.is_empty());
+}
+
+#[test]
+fn glide_protects_a_linked_copies_final_partial_repeat_reset() {
+    let (mut h, t, [a, b]) = linked();
+    let copy = h.project.clip_mut(t, b).unwrap();
+    copy.looped = true;
+    copy.loop_length_ticks = Some(3840);
+    copy.length_ticks = 3840 + 400;
+    assert!(
+        attempt_glide(&mut h, t, b)
+            .unwrap_err()
+            .contains("partial repeat")
+    );
+    let err = attempt_glide(&mut h, t, a).unwrap_err();
+    assert!(
+        err.contains("linked") && err.contains("partial repeat"),
+        "{err}"
+    );
+    // Finishing the repeat gives the neutral reset room: all copies still follow.
+    h.project.clip_mut(t, b).unwrap().length_ticks = 3840 + 481;
+    let safe = attempt_glide(&mut h, t, a).unwrap();
+    call_tool(
+        &mut h,
+        "apply_preview",
+        &json!({"preview_id":safe["preview_id"]}),
+    )
+    .unwrap();
+    for id in [a, b] {
+        let events = &h.project.clip(t, id).unwrap().control_events;
+        assert_eq!(events.len(), 7);
+        assert_eq!((events[6].tick, events[6].value), (480, 0));
+    }
+}

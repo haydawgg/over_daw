@@ -92,28 +92,57 @@ pub(super) fn rhythm(p: &Project, g: Groove) -> Result<Vec<MidiNote>, &'static s
         return Err("No matching attacks. Try all notes.");
     }
     hits.sort_unstable();
+    let end = target.editable_midi_ticks();
+    let tail = if target.looped {
+        target.length_ticks % target.loop_cycle_ticks()
+    } else {
+        0
+    };
     let mut edits = Vec::new();
     for &n in &target.notes {
+        if n.start_tick >= end {
+            continue;
+        }
         let local = n.start_tick % cycle;
+        let base = n.start_tick - local;
         let pos = hits.partition_point(|&tick| tick < local);
-        let nearest = hits[pos.saturating_sub(1)..(pos + 1).min(hits.len())]
-            .iter()
-            .min_by_key(|&&tick| tick.abs_diff(local))
-            .copied()
-            .unwrap_or(local);
-        let distance = nearest.abs_diff(local);
+        // Search the repeated guide on the follower's timeline. At either
+        // edge of a cycle the nearest kick can be in the adjacent repetition.
+        let before = if pos > 0 {
+            base.checked_add(hits[pos - 1])
+        } else {
+            base.checked_sub(cycle)
+                .and_then(|b| b.checked_add(hits[hits.len() - 1]))
+        };
+        let after = if pos < hits.len() {
+            base.checked_add(hits[pos])
+        } else {
+            base.checked_add(cycle).and_then(|b| b.checked_add(hits[0]))
+        };
+        let Some(nearest) = before
+            .into_iter()
+            .chain(after)
+            .filter(|&t| t < end)
+            .min_by_key(|&t| t.abs_diff(n.start_tick))
+        else {
+            continue;
+        };
+        let distance = nearest.abs_diff(n.start_tick);
         // Preserve pickups farther than a sixteenth from the guide.
         if distance > u64::from(PPQ) / 4 {
             continue;
         }
         let amount = (distance * u64::from(g.strength) + 50) / 100;
-        let start_tick = if local < nearest {
-            n.start_tick.saturating_add(amount)
+        let start_tick = if n.start_tick < nearest {
+            n.start_tick + amount
         } else {
             n.start_tick - amount
         };
+        // Do not lose, reveal or shorten a gate in a partial final repeat.
+        let heard_tail = |t| tail.saturating_sub(t).min(n.duration_ticks);
         if start_tick != n.start_tick
-            && start_tick.saturating_add(n.duration_ticks) <= target.editable_midi_ticks()
+            && start_tick.saturating_add(n.duration_ticks) <= end
+            && heard_tail(start_tick) == heard_tail(n.start_tick)
         {
             edits.push(MidiNote { start_tick, ..n });
         }
