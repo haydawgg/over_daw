@@ -2854,6 +2854,35 @@ fn migrated_master_delay_switch_still_echoes() {
 
 #[test]
 fn auto_sampler_trims_only_zero_padding_after_the_requested_floor() {
+    assert_sample_instrument_auto_tail(daw_plugins::SAMPLER_ID, |left, right| {
+        // MIDI 48 plays an octave below the sampler's root of 60.
+        let state = daw_plugins::preset_state(daw_plugins::SAMPLER_ID, &[(5, 1.)]).unwrap();
+        daw_plugins::sampler::pack_full_state(&state, 4000, left, right)
+    });
+}
+
+#[test]
+fn auto_drum_rack_long_decay_does_not_pad_a_short_one_shot_with_silence() {
+    assert_sample_instrument_auto_tail(daw_plugins::DRUM_RACK_ID, |left, right| {
+        // The pad is cross-rate and down an octave. Its conservative 10 s
+        // decay report must not force 13.4 s of silence into a short print.
+        daw_plugins::update_pad_in_state(
+            &[],
+            usize::from(48 - daw_plugins::RACK_BASE_KEY),
+            &daw_plugins::DrumPadMeta {
+                pitch_semitones: -12.,
+                decay_secs: 10.,
+                ..Default::default()
+            },
+            Some((4000, left, right)),
+        )
+    });
+}
+
+fn assert_sample_instrument_auto_tail(
+    plugin_id: &str,
+    build_state: impl FnOnce(&[f32], &[f32]) -> Vec<u8>,
+) {
     const SR: u32 = 8000;
     let mut p = Project::demo_4bar();
     p.tracks.truncate(1);
@@ -2861,17 +2890,14 @@ fn auto_sampler_trims_only_zero_padding_after_the_requested_floor() {
     p.tracks[0].clips.clear();
     let clip = p.add_clip(track, "Late stereo tap", 0, 960).unwrap();
     p.add_note(track, clip, 48, 110, 900, 50).unwrap();
-    // The second tap is on the right only and follows a genuinely silent
-    // span. MIDI 48 transposes the custom sample an octave below root 60.
+    // The second tap is on the right only and follows a genuinely silent span.
     let mut right = vec![0.; 2000];
     right[100..200].fill(0.2);
     right[1450..1500].fill(0.1);
-    let state = daw_plugins::preset_state(daw_plugins::SAMPLER_ID, &[(5, 1.)]).unwrap();
-    let pcm = daw_plugins::sampler::pack_full_state(&state, 4000, &vec![0.; 2000], &right);
     p.tracks[0].clap_instrument = Some(daw_core::ClapPluginConfig {
         bundle_path: crate::clap_host::BUILTIN_BUNDLE_PATH.to_owned(),
-        plugin_id: daw_plugins::SAMPLER_ID.to_owned(),
-        state_blob: pcm.into(),
+        plugin_id: plugin_id.to_owned(),
+        state_blob: build_state(&vec![0.; 2000], &right).into(),
         ..Default::default()
     });
     let dir = tempfile::tempdir().unwrap();

@@ -564,9 +564,8 @@ pub fn decode_pad_peaks(state_blob: &[u8], pad_index: usize, buckets: usize) -> 
                             for frame in start..end {
                                 let left = sample_at(frame, 0).unwrap_or(0.0);
                                 let right = sample_at(frame, 1).unwrap_or(0.0);
-                                let mono = 0.5 * (left + right);
-                                lo = lo.min(mono);
-                                hi = hi.max(mono);
+                                lo = lo.min(left.min(right));
+                                hi = hi.max(left.max(right));
                             }
                             (lo, hi)
                         })
@@ -805,6 +804,16 @@ pub struct DrumRack {
 }
 
 impl DrumRack {
+    fn filter_settings(params: &[f32]) -> Option<(f32, f32)> {
+        let cutoff = params.get(CUTOFF).copied().unwrap_or(20_000.0);
+        let resonance = params
+            .get(RESONANCE)
+            .copied()
+            .unwrap_or(0.0)
+            .clamp(0.0, 0.9);
+        (cutoff < 19_900.0 || resonance > 0.01).then_some((cutoff, 0.707 + resonance))
+    }
+
     fn any_solo(&self) -> bool {
         self.pads.iter().any(|pad| pad.solo)
     }
@@ -1011,7 +1020,7 @@ impl Kernel for DrumRack {
         }
     }
 
-    fn tail_frames(&self, _params: &[f32]) -> u32 {
+    fn tail_frames(&self, params: &[f32]) -> u32 {
         // Longest voice a pad can still be ringing at song end: its
         // sample region (rate/pitch-adjusted) or its exponential decay
         // to −80 dB (decay_coefficient is calibrated to −60 dB over
@@ -1034,7 +1043,13 @@ impl Kernel for DrumRack {
             };
             tail = tail.max(sample_frames.max(decay_frames));
         }
-        tail.ceil() as u32
+        let voice_budget = tail.ceil() as u32;
+        // The summed rack filter is downstream of the voices: a short
+        // one-shot can excite an audible resonance long after its PCM ends.
+        let filter_budget = Self::filter_settings(params).map_or(0, |(cutoff, q)| {
+            Svf::ringout_frames(self.sample_rate, (cutoff, cutoff), (q, q))
+        });
+        voice_budget.saturating_add(filter_budget)
     }
 
     fn render(&mut self, params: &[f32], left: &mut [f32], right: &mut [f32]) {
@@ -1043,12 +1058,7 @@ impl Kernel for DrumRack {
             return;
         }
         let drive = params.get(DRIVE).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-        let cutoff = params.get(CUTOFF).copied().unwrap_or(20_000.0);
-        let resonance = params
-            .get(RESONANCE)
-            .copied()
-            .unwrap_or(0.0)
-            .clamp(0.0, 0.9);
+        let filter = Self::filter_settings(params);
         let master = db_to_gain(
             params
                 .get(MASTER_LEVEL)
@@ -1056,12 +1066,9 @@ impl Kernel for DrumRack {
                 .unwrap_or(0.0)
                 .clamp(-24.0, 6.0),
         );
-        let filter_on = cutoff < 19_900.0 || resonance > 0.01;
-        if filter_on {
-            self.filter_l
-                .set(cutoff, 0.707 + resonance, self.sample_rate);
-            self.filter_r
-                .set(cutoff, 0.707 + resonance, self.sample_rate);
+        if let Some((cutoff, q)) = filter {
+            self.filter_l.set(cutoff, q, self.sample_rate);
+            self.filter_r.set(cutoff, q, self.sample_rate);
         } else {
             // Bypassed filter must not keep stale state for re-enable.
             self.filter_l.reset();
@@ -1156,7 +1163,7 @@ impl Kernel for DrumRack {
         }
         for index in 0..frames {
             let (mut l, mut r) = (left[index], right[index]);
-            if filter_on {
+            if filter.is_some() {
                 l = self.filter_l.process(l).low;
                 r = self.filter_r.process(r).low;
             }
@@ -1210,6 +1217,36 @@ mod tests {
             &pad_meta(frames as u32, 48_000),
             Some((48_000, &left, &right)),
         )
+    }
+
+    #[test]
+    fn rack_tail_includes_the_filter_after_a_short_one_shot() {
+        for sr in [44_100, 48_000, 96_000] {
+            let hit = vec![0.5; 96];
+            let state =
+                update_pad_in_state(&[], 0, &pad_meta(96, 48_000), Some((48_000, &hit, &hit)));
+            let mut rack = DrumRack::new(sr as f32, 256);
+            rack.load_extra(&state);
+            let mut params: Vec<f32> = PARAMS.iter().map(|s| s.default as f32).collect();
+            let dry_budget = rack.tail_frames(&params) as usize;
+            assert!((dry_budget as f32 - 0.002 * sr as f32).abs() <= 1.);
+            params[CUTOFF] = 42.;
+            params[RESONANCE] = 0.89;
+            let automatic = rack.tail_frames(&params) as usize;
+            rack.note_on(RACK_BASE_KEY, 1.);
+            let mut left = vec![0.; sr as usize / 2];
+            let mut right = vec![0.; left.len()];
+            rack.render(&params, &mut left, &mut right);
+            assert!(left[dry_budget..].iter().any(|v| v.abs() > 0.01));
+            assert!(automatic < left.len());
+            assert!(
+                left[automatic..]
+                    .iter()
+                    .chain(&right[automatic..])
+                    .all(|v| v.abs() < 1e-6),
+                "the padded independent render still rings beyond the reported tail at {sr} Hz"
+            );
+        }
     }
 
     #[test]

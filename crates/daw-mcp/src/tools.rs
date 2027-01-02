@@ -1892,6 +1892,15 @@ fn action_set_track_mix(
         resolve_track_id(project, args, "track")?
     };
 
+    // These controls are baked into the freeze print, unlike mute, solo and
+    // routing. Do not park invisible edits that only sound after unfreezing.
+    if project.track(track_id).is_some_and(|t| t.is_frozen())
+        && ["volume", "pan", "input_trim_db", "stereo_width"]
+            .iter()
+            .any(|key| args.contains_key(*key))
+    {
+        return Err("Unfreeze this track before changing volume, pan, input trim or stereo width; these controls are baked into its rendered audio.".into());
+    }
     if args.contains_key("mono")
         || (args.contains_key("solo") && project.track(track_id).unwrap().is_return())
     {
@@ -1906,6 +1915,11 @@ fn action_set_track_mix(
         } else {
             Some(resolve_track_id_value(project, bus_val)?)
         };
+        if let Some(bus_id) = bus_id
+            && project.track(track_id).and_then(|t| t.output_bus) != Some(bus_id)
+        {
+            mixing::check_audio_route(project, bus_id, track_id)?;
+        }
         if !project.set_output_bus(track_id, bus_id) {
             // Only fail if caller attempted to point at a non-empty invalid bus that differs.
             if bus_id.is_some() && project.track(track_id).and_then(|t| t.output_bus) != bus_id {
@@ -1977,6 +1991,9 @@ fn action_set_track_mix(
                     &format!("send to return {return_id}"),
                     disable_automation,
                 )?;
+            }
+            if level > 0.0 {
+                mixing::check_audio_route(project, return_id, track_id)?;
             }
             if !project.set_send_level_and_tap(track_id, return_id, level, pre) {
                 return Err(format!(

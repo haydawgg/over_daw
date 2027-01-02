@@ -119,6 +119,33 @@ fn chord_changes_are_atomic_and_preserve_custom_bars() {
 }
 
 #[test]
+fn chord_updates_keep_player_cues_and_refresh_only_generated_names() {
+    let mut a = DawApp::new();
+    a.lab_action(Action::Print(blank())).unwrap();
+    let mut h = a.project.song_lab.harmony.unwrap();
+    let (bass, b) = h.parts[0];
+    let (keys, k) = h.parts[1];
+    a.project.clip_mut(bass, b[0]).unwrap().name = "shuttle".into();
+    a.project.clip_mut(keys, k[1]).unwrap().name = "loom".into();
+    a.project.clip_mut(keys, k[2]).unwrap().notes[0].velocity = 37;
+    let original = a.project.clone();
+    h.chords[0] = (2, true);
+    h.chords[1] = (9, false);
+    h.locked[2] = true;
+    a.lab_action(Action::Print(h)).unwrap();
+    let reopened = reopen(&a.project);
+    assert_eq!(reopened.clip(bass, b[0]).unwrap().name, "shuttle");
+    assert_eq!(reopened.clip(keys, k[1]).unwrap().name, "loom");
+    assert_eq!(reopened.clip(keys, k[0]).unwrap().name, "Dm");
+    assert_eq!(reopened.clip(bass, b[1]).unwrap().name, "A");
+    assert_eq!(reopened.clip(keys, k[2]), original.clip(keys, k[2]));
+    assert_eq!(reopened.clip(keys, k[1]).unwrap().notes[0].pitch, 69);
+    assert_eq!(reopened.clip(bass, b[0]).unwrap().notes[0].pitch, 38);
+    a.perform_undo(1.);
+    assert_eq!(a.project, original);
+}
+
+#[test]
 fn chord_players_follow_a_copied_intro_in_mixed_meter_without_unlocking_custom_bars() {
     let mut a = DawApp::new();
     let initial_bar = a.project.signature_map().bar_tick(1);

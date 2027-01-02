@@ -863,7 +863,9 @@ stage_performance({"feel":"laid_back","intensity":0.7,"seed":42,"phrase_bars":4,
 - For pitched parts, optional `articulation` keeps original gates by default.
   `short` reduces duration, `connected` extends toward the next written
   onset across small gaps and `strum` spreads a chord from low to high.
-  Edits that introduce same-pitch crossings or overlaps are rejected.
+  Edits that introduce same-pitch crossings or overlaps are rejected, including
+  against other MIDI clips on the same track and in linked copies. If a pickup
+  rings into a second clip, try less intensity or shorten its gate first.
 
 **Try just the interaction.** Each `stage_ensemble` part specifies `follow`.
 Use `lock` to move toward the nearest attack within `window_ms`,

@@ -190,9 +190,8 @@ pub mod sampler {
             let (mut lo, mut hi) = (f32::INFINITY, f32::NEG_INFINITY);
             for frame in from..to {
                 let (l, r) = read(frame);
-                let mono = (l + r) * 0.5;
-                lo = lo.min(mono);
-                hi = hi.max(mono);
+                lo = lo.min(l.min(r));
+                hi = hi.max(l.max(r));
             }
             out.push((lo.clamp(-1.0, 1.0), hi.clamp(-1.0, 1.0)));
         }

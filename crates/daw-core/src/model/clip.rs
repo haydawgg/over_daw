@@ -327,9 +327,10 @@ impl Clip {
             .collect()
     }
 
-    /// The sequence builder can stop at its own event budget without first
-    /// materializing all the expanded occurrences of every clip.
-    pub(super) fn iter_note_occurrences(&self) -> impl Iterator<Item = (&MidiNote, u64, u64, u64)> {
+    /// Stream (note, repetition index, local start, local end) in source-note
+    /// order. Consumers can stop at their event budget without allocating
+    /// the expanded clip or rescanning hidden source notes on every repeat.
+    pub fn iter_note_occurrences(&self) -> impl Iterator<Item = (&MidiNote, u64, u64, u64)> {
         let window = self.midi_occurrence_window();
         let length = self.length_ticks;
         self.notes.iter().flat_map(move |note| {
