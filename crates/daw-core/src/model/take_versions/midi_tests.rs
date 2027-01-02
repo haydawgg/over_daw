@@ -334,12 +334,7 @@ fn rearticulating_a_held_note_is_kept_when_another_version_plays() {
     let sustained = heard(&p, t);
     let clip = clips(&p, t)[0];
     let id = clip.id;
-    let note = clip
-        .notes
-        .iter()
-        .find(|n| n.duration_ticks == BAR)
-        .unwrap()
-        .clone();
+    let note = *clip.notes.iter().find(|n| n.duration_ticks == BAR).unwrap();
     let half = note.duration_ticks / 2;
     edit(&mut p, |p| {
         assert!(p.resize_note(t, id, note.id, half));
