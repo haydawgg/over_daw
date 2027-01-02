@@ -445,6 +445,9 @@ type NoteOf = (u64, u8, u8, Option<u8>);
 #[derive(Default)]
 struct Played {
     notes: HashMap<NoteOf, Vec<(i64, i64)>>,
+    // The start of every note, and whether it had to be played there.
+    // A positive slice boundary can start a fragment of an earlier note.
+    attacks: HashMap<(NoteOf, i64), bool>,
     points: HashSet<(u64, i64, u16, Option<u8>, i16)>,
 }
 
@@ -467,8 +470,11 @@ impl Played {
                 for (at, notes) in [(shown_at, notes), (source.start, hidden.0)] {
                     for n in notes {
                         let start = at + n.start_tick as i64;
+                        let key = (source.id, n.pitch, n.velocity, n.channel);
+                        let explicit = start != shown_at || shown_at <= 0;
+                        *all.attacks.entry((key, start)).or_default() |= explicit;
                         all.notes
-                            .entry((source.id, n.pitch, n.velocity, n.channel))
+                            .entry(key)
                             .or_default()
                             .push((start, start + n.duration_ticks as i64));
                     }
@@ -505,7 +511,11 @@ impl Played {
                     .iter()
                     .all(|&(a, b)| known.iter().any(|&(from, to)| from <= a && b <= to))
             })
-        }) && other.points.iter().all(|p| self.points.contains(p))
+        }) && other
+            .attacks
+            .iter()
+            .all(|(at, &explicit)| !explicit || self.attacks.contains_key(at))
+            && other.points.iter().all(|p| self.points.contains(p))
     }
 }
 

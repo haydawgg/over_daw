@@ -327,6 +327,62 @@ fn an_overdub_is_kept_when_another_version_plays() {
 }
 
 #[test]
+fn rearticulating_a_held_note_is_kept_when_another_version_plays() {
+    let (mut p, t, a) = built();
+    swipe(&mut p, t, 2, 0, 8);
+    let b = p.save_take_version(t, "B").unwrap();
+    let sustained = heard(&p, t);
+    let clip = clips(&p, t)[0];
+    let id = clip.id;
+    let note = *clip.notes.iter().find(|n| n.duration_ticks == BAR).unwrap();
+    let half = note.duration_ticks / 2;
+    edit(&mut p, |p| {
+        assert!(p.resize_note(t, id, note.id, half));
+        p.add_note_with_channel(
+            t,
+            id,
+            note.pitch,
+            note.velocity,
+            note.start_tick + half,
+            note.duration_ticks - half,
+            note.channel,
+        )
+        .unwrap();
+    });
+    let pulsed = heard(&p, t);
+    assert_eq!(pulsed.0.len(), sustained.0.len() + 1);
+    assert_eq!(p.playing_take_version(t), Some((b, true)));
+
+    assert_eq!(switch(&mut p, t, a).kept.as_deref(), Some("B edited"));
+    let kept = p.track(t).unwrap().take_versions.saved.last().unwrap().id;
+    let mut p = reopen(&p);
+    switch(&mut p, t, kept);
+    assert_eq!(heard(&p, t), pulsed);
+    switch(&mut p, t, b);
+    assert_eq!(heard(&p, t), sustained);
+}
+
+#[test]
+fn an_identical_version_and_a_trim_boundary_do_not_invent_an_attack() {
+    let (mut p, t, a) = built();
+    let sound = heard(&p, t);
+    let twin = p.save_take_version(t, "Twin").unwrap();
+    assert_eq!(switch(&mut p, t, a).kept, None);
+    assert_eq!(switch(&mut p, t, twin).kept, None);
+
+    // The new first tick of this clip cuts through a note that started
+    // halfway through the first bar, not a deliberate second strike.
+    let id = clips(&p, t)[0].id;
+    edit(&mut p, |p| {
+        assert!(p.trim_clip_left(t, id, BAR - 80));
+    });
+    assert_ne!(heard(&p, t), sound);
+    assert_eq!(switch(&mut p, t, a).kept, None);
+    assert_eq!(heard(&p, t), sound);
+    assert_eq!(version_names(&p, t), ["A", "Twin"]);
+}
+
+#[test]
 fn choosing_takes_and_removing_notes_need_no_extra_version() {
     let (mut p, t, a) = built();
     for take in [2, 0, 1] {

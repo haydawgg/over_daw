@@ -1614,34 +1614,24 @@ impl AudioBufferCache {
                 b.joins_previous = true;
             }
         }
-        for index in 0..clips.len().saturating_sub(1) {
-            let (a_end, b_start, b_end, same_track) = {
-                let a = &clips[index];
-                let b = &clips[index + 1];
-                (
-                    a.end_tick,
-                    b.start_tick,
-                    b.end_tick,
-                    a.track_id == b.track_id,
-                )
-            };
-            if !same_track || a_end <= b_start {
-                continue;
-            }
-            let a_start = clips[index].start_tick;
-            if b_start <= a_start || a_end >= b_end {
-                continue;
-            }
-            let overlap = a_end - b_start;
-            if overlap > clips[index].fade_out_ticks {
-                clips[index].fade_out_offset_ticks = 0;
-                clips[index].fade_out_ticks = overlap;
-                clips[index].fade_out_curve = daw_core::FadeCurve::EqualPower;
-            }
-            if overlap > clips[index + 1].fade_in_ticks {
-                clips[index + 1].fade_in_offset_ticks = 0;
-                clips[index + 1].fade_in_ticks = overlap;
-                clips[index + 1].fade_in_curve = daw_core::FadeCurve::EqualPower;
+        for track in clips.chunk_by_mut(|a, b| a.track_id == b.track_id) {
+            let pairs: Vec<_> =
+                daw_core::audio_crossfade_pairs(track.iter().map(|c| (c.start_tick, c.end_tick)))
+                    .collect();
+            for (i, j) in pairs {
+                let (before, rest) = track.split_at_mut(j);
+                let (a, b) = (&mut before[i], &mut rest[0]);
+                let overlap = a.end_tick - b.start_tick;
+                if overlap > a.fade_out_ticks {
+                    a.fade_out_offset_ticks = 0;
+                    a.fade_out_ticks = overlap;
+                    a.fade_out_curve = daw_core::FadeCurve::EqualPower;
+                }
+                if overlap > b.fade_in_ticks {
+                    b.fade_in_offset_ticks = 0;
+                    b.fade_in_ticks = overlap;
+                    b.fade_in_curve = daw_core::FadeCurve::EqualPower;
+                }
             }
         }
 
@@ -1985,6 +1975,45 @@ mod tests {
             .unwrap();
         assert_eq!(a_sched.fade_out_ticks, 960);
         assert_eq!(a_sched.fade_out_curve, daw_core::FadeCurve::SmoothS);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn completed_accents_do_not_remove_a_later_crossfade() {
+        let path = std::env::temp_dir().join(format!(
+            "overdaw_accent_crossfade_{}.wav",
+            std::process::id()
+        ));
+        std::fs::write(&path, make_test_wav_bytes(8_000, 8_000)).unwrap();
+        let mut project = Project::demo_4bar();
+        let track = project.tracks[0].id;
+        let mut add = |name, start, len| {
+            project
+                .add_audio_clip(track, name, path.to_string_lossy(), start, len)
+                .unwrap()
+        };
+        let first = add("Outgoing swell", 0, 9_600);
+        let accent = add("Early accent", 1_920, 480);
+        let accent2 = add("Another early accent", 3_840, 240);
+        let last = add("Incoming swell", 7_680, 7_680);
+        let mut cache = AudioBufferCache::default();
+        let (full, warnings) = cache.build_schedule(&project);
+        assert!(warnings.is_empty());
+        let fades = |schedule: &AudioClipSchedule, id| {
+            let c = schedule.clips.iter().find(|c| c.clip_id == id).unwrap();
+            (c.fade_in_ticks, c.fade_out_ticks)
+        };
+        // Neither short accent reaches the seam [7680,9600). Whether the
+        // scheduler includes them must not change the later audio.
+        let (range, warnings) =
+            cache.build_export_schedule_for_tracks(&project, 7_680, 9_600, &[track]);
+        assert!(warnings.is_empty());
+        assert_eq!(fades(&range, first), (0, 1_920));
+        assert_eq!(fades(&range, last), (1_920, 0));
+        assert_eq!(fades(&full, first), fades(&range, first));
+        assert_eq!(fades(&full, last), fades(&range, last));
+        assert_eq!(fades(&full, accent), (0, 0));
+        assert_eq!(fades(&full, accent2), (0, 0));
         let _ = std::fs::remove_file(&path);
     }
 

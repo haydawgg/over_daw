@@ -882,16 +882,17 @@ impl TimelineView {
             }
             // Automatic crossfade X-zones for overlapping neighbors.
             {
-                let mut sorted: Vec<&daw_core::AudioClip> =
-                    project.tracks[track_idx].audio_clips.iter().collect();
+                let mut sorted: Vec<&daw_core::AudioClip> = project.tracks[track_idx]
+                    .audio_clips
+                    .iter()
+                    .filter(|clip| !clip.muted)
+                    .collect();
                 sorted.sort_by_key(|ac| (ac.start_tick, ac.id));
-                for pair in sorted.windows(2) {
-                    let (a, b) = (pair[0], pair[1]);
-                    let a_end = a.start_tick.saturating_add(a.length_ticks);
-                    let b_end = b.start_tick.saturating_add(b.length_ticks);
-                    if a_end <= b.start_tick || b.start_tick <= a.start_tick || a_end >= b_end {
-                        continue;
-                    }
+                for (i, j) in daw_core::audio_crossfade_pairs(
+                    sorted.iter().map(|c| (c.start_tick, c.end_tick())),
+                ) {
+                    let (a, b) = (sorted[i], sorted[j]);
+                    let a_end = a.end_tick();
                     let x0 = lane_rect.left() + b.start_tick as f32 * px_per_tick;
                     let x1 = lane_rect.left() + a_end as f32 * px_per_tick;
                     let zone = egui::Rect::from_min_max(

@@ -940,3 +940,54 @@ fn a_plan_finds_the_hook_heard_before_its_lead_in() {
     assert_eq!(plan["start_tick"], 10 * 3840);
     assert_eq!(plan["brief"]["incomplete"], false);
 }
+
+#[test]
+fn a_callback_requires_a_complete_earlier_four_attack_phrase() {
+    let boundary = 4 * 3840;
+    for lead in [120, 720, 721] {
+        let mut h = TestHost::default();
+        h.project.tracks.clear();
+        h.project.markers.clear();
+        h.project.add_section(0, "Before");
+        let section = h.project.add_section(boundary, "Answer");
+        let track = h.project.add_track("Bell").unwrap();
+        let clip = h
+            .project
+            .add_clip(track, "Spans entry", 0, 8 * 3840)
+            .unwrap();
+        let first = boundary - lead;
+        for start in [first, boundary + 3840, boundary + 2 * 3840] {
+            for (i, pitch) in [66, 72, 69, 61].iter().enumerate() {
+                h.project
+                    .add_note(track, clip, *pitch, 89, start + i as u64 * 240, 180)
+                    .unwrap();
+            }
+        }
+        let before = h.project.clone();
+        let plan = call_tool(
+            &mut h,
+            "plan_arrangement",
+            &json!({
+                "marker_id":section, "track":track, "goal":"callback"
+            }),
+        )
+        .unwrap();
+        assert_eq!(h.project, before);
+        // A pickup can be discovered as a motif in the overall window. Only
+        // when all four attacks precede the marker is it an earlier callback.
+        assert!(
+            plan["motifs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["source_tick"] == first)
+        );
+        if lead > 720 {
+            assert_eq!(plan["plan"]["anchor"]["source_tick"], first);
+            assert_eq!(plan["plan"]["candidate_tracks"], json!([track]));
+        } else {
+            assert!(plan["plan"]["anchor"].is_null(), "{plan}");
+            assert_eq!(plan["plan"]["candidate_tracks"], json!([]));
+        }
+    }
+}

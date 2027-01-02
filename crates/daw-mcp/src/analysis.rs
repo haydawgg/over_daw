@@ -788,6 +788,23 @@ fn bounce_with_stem_renderers(
                 && is_audible
                 && expects_signal(track)
                 && crate::tools::fader_may_open_during(project, track, [start_tick, end_tick])
+                && !outside::silent_without_outside_inserts(
+                    render_project.as_ref(),
+                    track.id,
+                    |dry| {
+                        let path = scratch.join(format!("before-inserts-{}.wav", track.id));
+                        // A remaining sidechain can itself need a file plug-in.
+                        // Don't load it into the app just to check for a rest.
+                        let summary = if outside::needed(dry, tap) {
+                            job.and_then(|j| j.outside(dry, tap))
+                                .and_then(|r| r.render(dry, &path, stem_cfg, stem_opts, tap).ok())
+                        } else {
+                            render_stem(dry, &path, stem_cfg, stem_opts, &[track.id]).ok()
+                        };
+                        let _ = std::fs::remove_file(path);
+                        summary
+                    },
+                )
                 && let Some(reason) = gaps.silent(project, track)
             {
                 stem_failures.push(failure("plugin", reason));

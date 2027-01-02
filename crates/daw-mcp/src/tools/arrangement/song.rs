@@ -24,6 +24,7 @@ struct Cell {
     track: u64,
     melodic: bool,
     first: Attack,
+    first_last_attack: u64,
     shape: Shape,
     unit: u64,
     last: u64,
@@ -74,6 +75,7 @@ fn cells(track: u64, notes: &[Attack], meter: &SignatureMap) -> Vec<Cell> {
             track,
             melodic,
             first: n,
+            first_last_attack: last,
             shape,
             unit,
             last: 0,
@@ -336,7 +338,11 @@ pub(in crate::tools) fn read(
             .flat_map(|s| s.tracks.iter().copied())
             .collect();
         let after = &slices[i].tracks;
-        let anchor = motifs.iter().find(|c| c.melodic && c.first.tick < at);
+        // A pickup that first completes on or after this marker is not yet
+        // an earlier four-attack phrase, even if the section later repeats it.
+        let anchor = motifs
+            .iter()
+            .find(|c| c.melodic && c.first_last_attack < at);
         let (idea, tracks) = match args["goal"].as_str().unwrap() {
             "lift" => {
                 let kit: Vec<_> = before
@@ -363,6 +369,10 @@ pub(in crate::tools) fn read(
                     .filter(|&&t| anchor.is_none_or(|c| c.track != t))
                     .copied()
                     .collect(),
+            ),
+            _ if anchor.is_none() => (
+                "No complete earlier melodic cell was identified. Choose an earlier phrase by ear, or introduce a new idea.",
+                vec![],
             ),
             _ => (
                 "Answer an earlier phrase in a gap. Keep the opening intervals and vary the landing.",

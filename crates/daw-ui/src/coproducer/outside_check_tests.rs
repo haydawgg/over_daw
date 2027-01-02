@@ -328,6 +328,77 @@ fn a_silent_instrument_is_not_a_clean_check() {
     assert_eq!(job["report"]["loudness"]["verdict"], "unmeasured");
 }
 
+/// The rest is in the recording itself, not a missing licence or a broken
+/// insert. The other tracks in that passage still have valid mix levels.
+#[test]
+fn a_rest_in_recorded_audio_is_measurable_with_a_working_file_insert() {
+    let Some(bundle) =
+        with_bundle("a_rest_in_recorded_audio_is_measurable_with_a_working_file_insert")
+    else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("one-strike.wav");
+    let rate = 24_000;
+    let mut clip = hound::WavWriter::create(
+        &path,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: rate,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .unwrap();
+    for i in 0..rate * 4 {
+        let v = if i < rate / 8 {
+            (10_000. * (i as f32 * 0.08).sin()) as i16
+        } else {
+            0
+        };
+        clip.write_sample(v).unwrap();
+    }
+    clip.finalize().unwrap();
+    let mut app = DawApp::new();
+    app.coproducer.read_only = false;
+    app.project = song();
+    let track = app.project.add_track("One strike, then rest").unwrap();
+    app.project
+        .add_audio_clip(track, "Take", path.to_str().unwrap(), 0, 3_840)
+        .unwrap();
+    let measure = |app: &mut DawApp, a, b| {
+        let id = start(app, json!({"start_tick":a, "end_tick":b, "fresh":true}));
+        finish(app, &id)
+    };
+    let reference = measure(&mut app, 960, 1_920);
+    assert_eq!(reference["status"], "complete");
+    assert!(
+        reference["report"]["mix"]["peak_amplitude"]
+            .as_f64()
+            .unwrap()
+            > 0.01
+    );
+
+    app.project
+        .track_mut(track)
+        .unwrap()
+        .clap_effects
+        .push(plugin(&bundle, daw_plugins::EQ_ID, "Working EQ"));
+    app.project.normalize_plugin_refs();
+    let played = measure(&mut app, 0, 960);
+    assert_eq!(played["status"], "complete");
+    let rest = measure(&mut app, 960, 1_920);
+    assert_eq!(
+        rest["status"], "complete",
+        "{}",
+        rest["report"]["not_measured"]
+    );
+    assert_eq!(rest["report"]["not_measured"], json!([]));
+    for key in ["mix", "loudness", "headroom"] {
+        assert_eq!(reference["report"][key], rest["report"][key], "{key}");
+    }
+}
+
 #[test]
 fn recording_stops_the_renders_and_cancel_ends_them() {
     let Some(bundle) = with_bundle("recording_stops_the_renders_and_cancel_ends_them") else {

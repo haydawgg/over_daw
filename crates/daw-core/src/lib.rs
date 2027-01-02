@@ -5,6 +5,7 @@
 //! timing conversions, serialization, MIDI codec, and history stack can be
 //! unit-tested quickly in isolation.
 
+mod audio_crossfades;
 pub mod command;
 pub mod edit;
 pub mod file_io;
@@ -23,6 +24,7 @@ pub mod time;
 pub mod track_template;
 pub mod voice;
 
+pub use audio_crossfades::audio_crossfade_pairs;
 pub use command::{
     ANALYZER_SAMPLES, AudioClipSchedule, CHASE_CHECKPOINT_EVENTS, Command, ControlChaseIndex,
     ControlEvent, DecodedAudio, FIELD_BAND_EDGES, FIELD_BANDS, Garbage, LiveMidiEvent,
