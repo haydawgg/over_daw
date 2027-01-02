@@ -79,6 +79,10 @@ Pass this object to `batch`. Each range is global, includes the start and
 excludes the end. These checks preserve project routing, devices and mixer
 settings as well as protected events. Overlapping audio, loops, patterns,
 takes and trimmed sources are conservatively protected as whole clips.
+A controller stays where it was last left, also across clips. A bend, pedal,
+mod wheel, program or bend range changed before a protected range must be back
+at the song's value when that range starts. The error names the track, the
+value and what to put back. A track that plays nothing in the range is free.
 A linked edit reaching another protected phrase fails before publishing the
 option. Separating a copy changes link membership. Discuss it before using
 `make_independent`. Check audible spill independently on desktop.
