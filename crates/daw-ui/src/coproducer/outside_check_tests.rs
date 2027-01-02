@@ -311,14 +311,18 @@ fn a_silent_instrument_is_not_a_clean_check() {
     };
     let mut p = song();
     p.tracks[0].clap_instrument = Some(plugin(&bundle, "org.overdaw.test.silent", "Demo Synth"));
+    // Either plug-in can be the silent one, so both are named.
+    p.tracks[0]
+        .clap_effects
+        .push(plugin(&bundle, daw_plugins::DELAY_ID, "Echo"));
     p.normalize_plugin_refs();
     let job = check(&p);
     assert_eq!(job["status"], "partial", "{job}");
-    let messages = messages(&job["report"]);
-    assert_eq!(messages.len(), 1);
-    assert!(
-        messages[0].starts_with("Lead wasn't measured: it came out silent. Check Demo Synth's"),
-        "{messages:?}"
+    assert_eq!(
+        messages(&job["report"]),
+        [
+            "Lead wasn't measured: it came out silent. Check the settings, licence and sound files of Demo Synth and Echo."
+        ]
     );
     assert_eq!(measured(&job["report"]), 2);
     assert_eq!(job["report"]["loudness"]["verdict"], "unmeasured");

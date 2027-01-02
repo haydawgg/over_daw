@@ -211,9 +211,20 @@ impl Gaps {
             Fault::DidNotOpen => format!("{plugin_name} didn't open for the check."),
             Fault::Stopped => format!("{plugin_name} stopped working during the check."),
             Fault::Timing => format!("{plugin_name} changed its delay during the check."),
-            Fault::Silent => format!(
-                "it came out silent. Check {plugin_name}'s settings, licence and sound files."
-            ),
+            // Any of them can be the silent one.
+            Fault::Silent => {
+                let mut names: Vec<_> = track.into_iter().flat_map(on_track).map(name).collect();
+                names.dedup();
+                let names = match names.as_slice() {
+                    [first @ .., last] if !first.is_empty() => {
+                        format!("{} and {last}", first.join(", "))
+                    }
+                    _ => plugin_name.clone(),
+                };
+                format!(
+                    "it came out silent. Check the settings, licence and sound files of {names}."
+                )
+            }
         };
         self.0.push(NotMeasured {
             message: format!("{place} wasn't measured: {what}"),
