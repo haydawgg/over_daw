@@ -6,6 +6,7 @@ use std::path::PathBuf;
 mod expression_placement;
 mod interchange_review;
 mod numeric_selectors;
+mod protected_arrival;
 mod recorded_takes;
 mod song_session;
 mod voice_setup;
