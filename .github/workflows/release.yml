@@ -230,6 +230,21 @@ jobs:
           sudo apt-get install -y "$new"
           dpkg-query -W overdaw | grep 1.4.99
 
+      # The program inside the AppImage, driven by its own capture script.
+      - name: Record, save, reopen and export in the installed app (Linux)
+        id: walk
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+          WGPU_BACKEND: vulkan
+          WALK_TIMEOUT: '240'
+        run: |
+          set -eux
+          sudo apt-get install -y libasound2-plugins xvfb xauth mesa-vulkan-drivers ffmpeg pulseaudio pulseaudio-utils
+          xvfb-run -a -s '-screen 0 1440x960x24' bash scripts/test15/run15.sh squashfs-root/AppRun "$RUNNER_TEMP/new-features"
+          xvfb-run -a -s '-screen 0 1440x960x24' bash scripts/walk-beat-to-export.sh squashfs-root/AppRun "$RUNNER_TEMP/beat-lead"
+
       - uses: actions/upload-artifact@v4
         with:
           name: overdaw-${{ matrix.target }}
