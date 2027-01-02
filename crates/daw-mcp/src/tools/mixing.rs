@@ -2,17 +2,56 @@
 use super::*;
 
 pub(super) fn check_route(p: &Project, target: u64, source: u64) -> Result<(), String> {
-    // Include muted/bypassed edges. Enabling them later must remain safe.
-    if p.track(source).is_none() {
-        return Err("Unknown detector track".into());
+    check_dependency(p, target, source, false)
+}
+
+/// A new output or send can close the very same detector loop as mounting the
+/// insert last. Purely audio routing remains the responsibility of Project.
+pub(super) fn check_audio_route(p: &Project, target: u64, source: u64) -> Result<(), String> {
+    // The core already checks ordinary bus/send loops. Don't walk the graph
+    // a second time in a session without any external detector edges.
+    if !p.tracks.iter().any(|t| {
+        t.clap_effects
+            .iter()
+            .any(|fx| fx.sidechain_track_id.is_some())
+            || t.modulators.iter().any(|m| {
+                matches!(
+                    &m.source,
+                    daw_core::ModSource::EnvFollower {
+                        source_track_id: Some(_),
+                        ..
+                    }
+                )
+            })
+    }) {
+        return Ok(());
     }
-    let mut stack = vec![source];
+    check_dependency(p, target, source, true)
+}
+
+fn check_dependency(
+    p: &Project,
+    target: u64,
+    source: u64,
+    require_detector: bool,
+) -> Result<(), String> {
+    if p.track(source).is_none() {
+        return Err("Unknown source track".into());
+    }
+    // Keep both states: a second path to the same upstream bus may contain
+    // a detector edge even if the first one contained only audio edges.
+    let mut stack = vec![(source, false)];
     let mut seen = std::collections::HashSet::new();
-    while let Some(id) = stack.pop() {
-        if id == target {
-            return Err("This detector connection creates a routing cycle".into());
+    while let Some((id, via_detector)) = stack.pop() {
+        if id == target && (via_detector || !require_detector) {
+            let message = if require_detector {
+                "This route creates a cycle through an existing detector"
+            } else {
+                "This connection creates a routing cycle"
+            };
+            return Err(message.into());
         }
-        if !seen.insert(id) {
+        if !seen.insert((id, via_detector)) {
             continue;
         }
         // A follower can outlive the track it listened to. The engine reads
@@ -20,17 +59,21 @@ pub(super) fn check_route(p: &Project, target: u64, source: u64) -> Result<(), S
         let Some(t) = p.track(id) else {
             continue;
         };
-        if t.is_vca() {
+        if t.is_vca() && !require_detector {
             return Err("A VCA has no audio detector output".into());
         }
-        stack.extend(t.clap_effects.iter().filter_map(|fx| fx.sidechain_track_id));
+        stack.extend(
+            t.clap_effects
+                .iter()
+                .filter_map(|fx| fx.sidechain_track_id.map(|s| (s, true))),
+        );
         for m in &t.modulators {
             if let daw_core::ModSource::EnvFollower {
                 source_track_id: Some(s),
                 ..
             } = &m.source
             {
-                stack.push(*s);
+                stack.push((*s, true));
             }
         }
         stack.extend(
@@ -38,10 +81,14 @@ pub(super) fn check_route(p: &Project, target: u64, source: u64) -> Result<(), S
                 .iter()
                 .filter(|x| {
                     x.output_bus == Some(id)
-                        || x.sends.iter().any(|s| s.return_id == id)
-                        || x.send_automation.iter().any(|s| s.return_id == id)
+                        || x.sends
+                            .iter()
+                            .any(|s| s.return_id == id && (!require_detector || s.level > 0.0))
+                        || x.send_automation
+                            .iter()
+                            .any(|s| s.return_id == id && (!require_detector || s.lane.enabled))
                 })
-                .map(|x| x.id),
+                .map(|x| (x.id, via_detector)),
         );
     }
     Ok(())
@@ -222,6 +269,64 @@ mod tests {
         assert!(check_route(&h.project, bass, gone).is_err());
         assert!(check_route(&h.project, kick, bass).is_err());
     }
+    #[test]
+    fn adding_bus_or_return_after_its_detector_cannot_create_feedback() {
+        let mut h = tests_host();
+        let bass = h.project.tracks[0].id;
+        let drums = h.project.tracks[1].id;
+        let group = h.project.add_group_track("Pulse").unwrap();
+        let room = h.project.add_return_track("Room").unwrap();
+        assert!(h.project.set_output_bus(drums, Some(group)));
+        call_tool(
+            &mut h,
+            "mount_plugin",
+            &json!({"track":bass,"plugin":"compressor","slot":"effect","sidechain_source":group}),
+        )
+        .unwrap();
+        let keyed = h.project.clone();
+        let route = json!({"track":bass,"output_bus":group});
+        assert!(call_tool(&mut h, "set_track_mix", &route).is_err());
+        assert_eq!(h.project, keyed);
+        // A different, ordinary downstream bus is valid. Disconnecting the detector
+        // also makes the same original output legal.
+        let other = h.project.add_group_track("Keys").unwrap();
+        call_tool(
+            &mut h,
+            "set_track_mix",
+            &json!({"track":bass,"output_bus":other}),
+        )
+        .unwrap();
+        call_tool(
+            &mut h,
+            "set_sidechain",
+            &json!({"track":bass,"source_track":null}),
+        )
+        .unwrap();
+        call_tool(&mut h, "set_track_mix", &route).unwrap();
+        assert_eq!(h.project.track(bass).unwrap().output_bus, Some(group));
+
+        // A silent pre-fader tap is only configuration. Raising it to an audible
+        // level after setting the room as detector must not close a cycle either.
+        call_tool(
+            &mut h,
+            "set_sidechain",
+            &json!({"track":bass,"source_track":room}),
+        )
+        .unwrap();
+        let send =
+            |level| json!({"track":bass, "sends":[{"return":room,"level":level,"pre_fader":true}]});
+        call_tool(&mut h, "set_track_mix", &send(0.0)).unwrap();
+        let silent_tap = h.project.clone();
+        assert!(call_tool(&mut h, "set_track_mix", &send(0.1)).is_err());
+        assert_eq!(h.project, silent_tap);
+        call_tool(
+            &mut h,
+            "set_track_mix",
+            &json!({"track":drums,"sends":[{"return":room,"level":0.12}]}),
+        )
+        .unwrap();
+    }
+
     fn tests_host() -> super::super::tests::TestHost {
         let mut h = super::super::tests::TestHost::default();
         h.project.add_track("Bass").unwrap();

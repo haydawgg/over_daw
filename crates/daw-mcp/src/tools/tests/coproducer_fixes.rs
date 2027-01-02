@@ -923,3 +923,81 @@ fn harmony_and_sketch_ignore_named_but_empty_rack_slots() {
     assert_eq!(s["candidates"], control["candidates"]);
     assert_eq!(a["key_estimate"], "D minor");
 }
+
+#[test]
+fn frozen_print_rejects_baked_mixer_edits_without_parking_hidden_changes() {
+    let mut h = TestHost::default();
+    let t = h.project.tracks[0].id;
+    let print = h
+        .project
+        .add_audio_clip(t, "Printed mix", "take.wav", 0, 3840)
+        .unwrap();
+    let strip = h.project.track_mut(t).unwrap();
+    let i = strip
+        .audio_clips
+        .iter()
+        .position(|c| c.id == print)
+        .unwrap();
+    strip.frozen = Some(strip.audio_clips.remove(i));
+    let before = h.project.clone();
+    for (tool, args) in [
+        (
+            "set_track_mix",
+            json!({"track":t,"name":"not renamed","volume":0.,"disable_automation":true}),
+        ),
+        ("set_track_mix", json!({"track":t,"pan":-1.})),
+        ("set_track_mix", json!({"track":t,"stereo_width":0.})),
+        ("set_track_mix", json!({"track":t,"input_trim_db":-24.})),
+        (
+            "edit_automation",
+            json!({"track":t,"lane":"volume","points":[{"position":0,"value":0.}]}),
+        ),
+        (
+            "edit_automation",
+            json!({"track":t,"lane":"pan","enabled":false}),
+        ),
+        (
+            "edit_automation",
+            json!({"track":t,"lane":"parameter","slot":"instrument","param_id":0,"points":[{"position":0,"value":0.3}]}),
+        ),
+    ] {
+        let direct = call_tool(&mut h, tool, &args).unwrap_err();
+        assert!(
+            direct.to_ascii_lowercase().contains("unfreeze"),
+            "{tool}: {direct}"
+        );
+        for preview in [true, false] {
+            let response = call_tool(
+                &mut h,
+                "batch",
+                &json!({"dry_run":preview,
+                "actions":[{"tool":"set_track_mix","args":{"track":t,"name":"not renamed"}},{"tool":tool,"args":args}]}),
+            );
+            assert!(
+                response
+                    .unwrap_err()
+                    .to_ascii_lowercase()
+                    .contains("unfreeze")
+            );
+        }
+        assert_eq!(h.project, before);
+        assert_eq!(h.edits.undo_len(), 0);
+    }
+    call_tool(
+        &mut h,
+        "set_track_mix",
+        &json!({"track":t,"muted":true,"solo":true,"name":"Printed"}),
+    )
+    .unwrap();
+    assert!(h.project.track(t).unwrap().muted);
+    assert!(h.project.track(t).unwrap().solo);
+    call_tool(
+        &mut h,
+        "set_track_mix",
+        &json!({"track":"master","volume":0.6}),
+    )
+    .unwrap();
+    h.project.track_mut(t).unwrap().frozen = None;
+    call_tool(&mut h, "set_track_mix", &json!({"track":t,"volume":0.})).unwrap();
+    assert_eq!(h.project.track(t).unwrap().volume, 0.);
+}

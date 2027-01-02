@@ -398,6 +398,32 @@ pub(super) fn stage(
         &mut Roles,
     ) -> Result<Value, String>,
 ) -> Result<Value, String> {
+    stage_checked(
+        host,
+        actions,
+        sync,
+        label,
+        alternative,
+        (brief, |_: &Project, _: &Project| Ok(())),
+        execute,
+    )
+}
+
+/// Validate an opt-in invariant on the exact resolved project, before the
+/// alternative is installed or any previous preview is displaced.
+pub(super) fn stage_checked<E, V>(
+    host: &mut impl LiveHostBackend,
+    actions: &[Value],
+    sync: EditSync,
+    label: String,
+    alternative: bool,
+    (brief, validate): (Brief, V),
+    execute: E,
+) -> Result<Value, String>
+where
+    E: FnOnce(&mut Project, &mut Option<(u64, Option<u64>)>, &mut Roles) -> Result<Value, String>,
+    V: FnOnce(&Project, &Project) -> Result<(), String>,
+{
     // Check before taking the selected preview or changing any receipts.
     if alternative && host.memory().others.len() >= 3 {
         let mut occupied: Vec<_> = host
@@ -438,6 +464,7 @@ pub(super) fn stage(
     let news = after.follow_linked_phrases(&before);
     super::add_phrase_news(&mut result, &news);
     after.normalize_derived_state();
+    validate(&before, &after)?;
     brief.preserve.check(&before, &after)?;
     if !brief.preserve.empty() {
         result["preserve"] = json!(brief.preserve);

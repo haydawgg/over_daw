@@ -344,9 +344,10 @@ impl Clip {
             .collect()
     }
 
-    /// The sequence builder can stop at its own event budget without first
-    /// materializing all the expanded occurrences of every clip.
-    pub(super) fn iter_note_occurrences(&self) -> impl Iterator<Item = (&MidiNote, u64, u64, u64)> {
+    /// Stream (note, repetition index, local start, local end) in source-note
+    /// order. Consumers can stop at their event budget without allocating
+    /// the expanded clip or rescanning hidden source notes on every repeat.
+    pub fn iter_note_occurrences(&self) -> impl Iterator<Item = (&MidiNote, u64, u64, u64)> {
         let window = self.midi_occurrence_window();
         let length = self.length_ticks;
         self.notes.iter().flat_map(move |note| {
@@ -1026,6 +1027,26 @@ impl AudioClip {
         }
         let elapsed = tempo.tick_to_seconds(tick) - tempo.tick_to_seconds(cycle_start);
         self.offset_secs + elapsed * self.direct_playback_rate(tempo, cycle_start, cycle_end, cycle)
+    }
+
+    /// Mapping used by takes from a different file. They do not inherit the active
+    /// recording's warp pins or a window derived from those pins by a prior cut.
+    pub(super) fn mapping_for_other_takes(&self) -> Option<Self> {
+        if (self.warp_markers.is_empty() && self.unwarped_take_window.is_none())
+            || !self
+                .takes
+                .iter()
+                .any(|take| take.file_path != self.file_path)
+        {
+            return None;
+        }
+        let mut plain = self.clone();
+        plain.warp_markers.clear();
+        if let Some((follow, seconds)) = plain.unwarped_take_window.take() {
+            plain.follow_tempo = follow;
+            plain.source_window_secs = (seconds > 0.0).then_some(seconds);
+        }
+        Some(plain)
     }
 
     /// Whether the clip needs a pitch-shifting render.

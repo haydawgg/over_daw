@@ -87,18 +87,7 @@ impl Project {
         // Switching to another recording before or after splitting must
         // yield the same cursor and window, including on a second split.
         let mut unwarped_delta = delta;
-        if (!clip.warp_markers.is_empty() || clip.unwarped_take_window.is_some())
-            && clip
-                .takes
-                .iter()
-                .any(|take| take.file_path != clip.file_path)
-        {
-            let mut plain = clip.clone();
-            plain.warp_markers.clear();
-            if let Some((follow, seconds)) = plain.unwarped_take_window.take() {
-                plain.follow_tempo = follow;
-                plain.source_window_secs = (seconds > 0.0).then_some(seconds);
-            }
+        if let Some(plain) = clip.mapping_for_other_takes() {
             let start = plain.source_secs_at_tick(from, tempo);
             unwarped_delta = plain.edit_source_origin(from, tempo, start) - plain.offset_secs;
             let duration = Self::source_secs_at_interval_end(&plain, tempo, from, to) - start;

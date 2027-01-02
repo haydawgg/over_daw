@@ -537,13 +537,19 @@ fn beat_ticks(
 ) -> Option<Vec<u64>> {
     let mut ticks = vec![downbeat_tick; count];
     for i in (0..downbeat).rev() {
-        let next = ticks[i + 1];
-        let beat = felt_beat_ticks(meter.at(next.saturating_sub(1)));
-        ticks[i] = next.checked_sub(beat)?;
+        // An imported meter change can end the preceding bar partway
+        // through a felt beat. Count from that bar's start, not from its end.
+        let before = ticks[i + 1].checked_sub(1)?;
+        let bar_start = meter.bar_tick(meter.bar_index(before));
+        let beat = felt_beat_ticks(meter.at(before));
+        ticks[i] = bar_start + (before - bar_start) / beat * beat;
     }
     for i in downbeat + 1..count {
         let last = ticks[i - 1];
-        ticks[i] = last.saturating_add(felt_beat_ticks(meter.at(last)));
+        let bar_end = meter.bar_tick(meter.bar_index(last).saturating_add(1));
+        ticks[i] = last
+            .saturating_add(felt_beat_ticks(meter.at(last)))
+            .min(bar_end);
     }
     Some(ticks)
 }

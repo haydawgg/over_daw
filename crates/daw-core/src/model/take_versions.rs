@@ -213,8 +213,17 @@ fn takes_at(clip: &AudioClip, at: u64, tempo: &TempoMap) -> Vec<AudioTake> {
     if stretched && !(clip.start_tick..clip.end_tick()).contains(&at) {
         return Vec::new();
     }
-    let mapped = clip.source_secs_at_tick(at, tempo) - clip.offset_secs;
-    let plain = tempo.tick_to_seconds(at) - tempo.tick_to_seconds(clip.start_tick);
+    // A later take on a restored piece must start at the same physical source
+    // cursor as an ordinary split. On a repitched pass this is not wall time.
+    let delta = |mapping: &AudioClip| {
+        let nominal = mapping.source_secs_at_tick(at, tempo);
+        mapping.edit_source_origin(at, tempo, nominal) - mapping.offset_secs
+    };
+    let mapped = delta(clip);
+    let plain = clip
+        .mapping_for_other_takes()
+        .as_ref()
+        .map_or(mapped, delta);
     takes.retain_mut(|take| {
         take.offset_secs += if take.file_path == clip.file_path {
             mapped

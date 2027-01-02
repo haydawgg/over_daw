@@ -954,13 +954,12 @@ pub fn window_peaks(audio: &DecodedAudio, sample: &SampleRef, buckets: usize) ->
         .map(|bucket| {
             let from = bucket * frames / buckets;
             let to = ((bucket + 1) * frames / buckets).max(from + 1).min(frames);
-            left[from..to].iter().zip(&right[from..to]).fold(
-                (0.0_f32, 0.0_f32),
-                |(lo, hi), (l, r)| {
-                    let mono = (l + r) * 0.5;
-                    (lo.min(mono), hi.max(mono))
-                },
-            )
+            left[from..to]
+                .iter()
+                .zip(&right[from..to])
+                .fold((0.0_f32, 0.0_f32), |(lo, hi), (l, r)| {
+                    (lo.min(l.min(*r)), hi.max(l.max(*r)))
+                })
         })
         .collect()
 }
@@ -977,6 +976,44 @@ mod tests {
             left.iter().map(|s| -s).collect(),
             Vec::new(),
         ))
+    }
+
+    #[test]
+    fn sampler_and_drum_waveforms_show_stereo_energy_in_every_storage_form() {
+        // Discard the bookends: a peak outside the referenced window must not
+        // mask a flat display. Inside are a side-only attack, a right-only
+        // accent, and silence. Their envelopes are known without a mono sum.
+        let left = [1., -0.75, 0.25, 0., 0., 0., 0., -1.];
+        let right = [-1., 0.75, -0.25, -0.5, 0.875, 0., 0., 1.];
+        let audio = DecodedAudio::from_channels(48_000, left.to_vec(), right.to_vec(), vec![]);
+        let reference = SampleRef {
+            path: "side.wav".into(),
+            start_frame: 1,
+            frames: 6,
+        };
+        let left = &left[1..7];
+        let right = &right[1..7];
+        let sampler = daw_plugins::sampler::pack_sample_state(48_000, left, right);
+        let rack = daw_plugins::update_pad_in_state(
+            &[],
+            1,
+            &daw_plugins::DrumPadMeta::default(),
+            Some((48_000, left, right)),
+        );
+        let expected = [(-0.75, 0.75), (-0.5, 0.875), (0., 0.)];
+        for (format, envelope) in [
+            ("referenced window", window_peaks(&audio, &reference, 3)),
+            (
+                "embedded sampler",
+                daw_plugins::host_api::sampler::peaks(&sampler, 3),
+            ),
+            (
+                "embedded drum pad",
+                daw_plugins::decode_pad_peaks(&rack, 1, 3),
+            ),
+        ] {
+            assert_eq!(envelope, expected, "{format}");
+        }
     }
 
     fn rack(pads: &[(&str, &str, u32, u32)]) -> Vec<u8> {

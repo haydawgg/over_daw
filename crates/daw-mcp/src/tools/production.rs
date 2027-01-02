@@ -364,6 +364,11 @@ pub(super) fn mix(p: &mut Project, a: &Args) -> Result<Value, String> {
 
 pub(super) fn automation(p: &mut Project, a: &Args, focus: &mut Focus) -> Result<Value, String> {
     let (id, role) = resolve_target_slot(p, a)?;
+    // All lanes offered by this tool (volume, pan and device parameters)
+    // drive the underlying source, not its frozen playback.
+    if p.track(id).is_some_and(|t| t.is_frozen()) {
+        return Err("Unfreeze this track before editing its volume, pan or plug-in automation; these lanes are baked into its rendered audio.".into());
+    }
     let meter = p.signature_map();
     let key = a
         .get("lane")

@@ -363,6 +363,7 @@ impl Project {
             }
             draft.validate_loop_budgets().map_err(|_| refused)?;
         }
+        draft.align_chord_players();
         *self = draft;
         Ok(())
     }

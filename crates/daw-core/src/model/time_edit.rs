@@ -442,6 +442,7 @@ impl Project {
         }
         normalize_tempo_points(&mut self.tempo_points);
         crate::normalize_signature_points(&mut self.signature_points);
+        self.align_chord_players();
         true
     }
 
@@ -664,6 +665,7 @@ impl Project {
                 }
             }
         }
+        self.align_chord_players();
         true
     }
 
@@ -1146,6 +1148,7 @@ impl Project {
                 crate::normalize_signature_points(&mut self.signature_points);
             }
         }
+        self.align_chord_players();
         true
     }
 }
