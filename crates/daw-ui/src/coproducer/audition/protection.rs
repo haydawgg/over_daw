@@ -4,6 +4,11 @@ use super::*;
 use std::path::Path;
 
 fn outside(mut project: Project, [start, end]: [u64; 2]) -> Project {
+    // Directions may be staged on opposite sides of a listen or seek. The
+    // playback cursor and running flag are not arrangement edits. Keep
+    // comparing the actual conductor, loop/punch settings and outside PCM.
+    project.transport.playhead_tick = 0;
+    project.transport.playing = false;
     // Allocating IDs for new notes inside the selection is harmless.
     project.next_id = 0;
     // Only strip interior points when both bounding points survive.
@@ -928,6 +933,30 @@ mod tests {
             projects[2].clip(track, clip).unwrap().notes[1].start_tick,
             1120
         );
+    }
+
+    #[test]
+    fn review_directions_staged_at_different_play_positions_preserve_the_same_bars() {
+        let mut original = Project::default();
+        let track = original.add_track("Rain on brass").unwrap();
+        let clip = original.add_clip(track, "Eight bars", 0, 26_880).unwrap();
+        original.add_note(track, clip, 67, 79, 0, 355).unwrap();
+        original.add_note(track, clip, 65, 87, 6792, 490).unwrap();
+        let range = [6720, 13_440];
+        let baseline = outside(original.clone(), range);
+        let mut direction = original;
+        // Only the second attack changes; listening between proposing A and B
+        // does not alter the arrangement or the protected master.
+        direction.clip_mut(track, clip).unwrap().notes[1].velocity = 53;
+        direction.transport.playhead_tick = 17_740;
+        direction.transport.playing = true;
+        assert!(outside(direction.clone(), range) == baseline);
+        // The conductor and notes in the first bar remain protected.
+        let mut changed_tempo = direction.clone();
+        changed_tempo.transport.bpm += 1.0;
+        assert!(outside(changed_tempo, range) != baseline);
+        direction.clip_mut(track, clip).unwrap().notes[0].velocity = 42;
+        assert!(outside(direction, range) != baseline);
     }
 
     #[test]

@@ -152,6 +152,35 @@ pub(super) fn needed(project: &Project, tap: Tap) -> bool {
             .any(|track| on_track(track).next().is_some())
 }
 
+/// If only the inserts come from files, their silence does not prove that
+/// a plug-in failed: the recording or stock instrument can be quiet there.
+/// Check the *same* stem before those inserts, without touching the session.
+/// An outside instrument has no equivalent dry performance for this test.
+pub(super) fn silent_without_outside_inserts(
+    project: &Project,
+    id: u64,
+    measure: impl FnOnce(&Project) -> Option<ExportSummary>,
+) -> bool {
+    let Some(track) = project.track(id) else {
+        return false;
+    };
+    if track.clap_instrument.as_ref().is_some_and(is_outside)
+        || !track.clap_effects.iter().any(is_outside)
+    {
+        return false;
+    }
+    let mut dry = project.clone();
+    let Some(track) = dry.track_mut(id) else {
+        return false;
+    };
+    for effect in &mut track.clap_effects {
+        if is_outside(effect) {
+            effect.bypassed = true;
+        }
+    }
+    measure(&dry).is_some_and(|s| s.peak_amplitude < super::SILENCE_PEAK_THRESHOLD)
+}
+
 pub(super) fn name(cfg: &ClapPluginConfig) -> &str {
     match cfg.plugin_name.as_str() {
         "" => &cfg.plugin_id,

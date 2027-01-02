@@ -861,8 +861,9 @@ stage_performance({"feel":"laid_back","intensity":0.7,"seed":42,"phrase_bars":4,
   changes affect all repeats. They can lead other parts. Only plain MIDI
   can follow. Check `performance[].held_at_boundary` and `staged`.
 - For pitched parts, optional `articulation` keeps original gates by default.
-  `short` reduces duration, `connected` extends toward the next written
-  onset across small gaps and `strum` spreads a chord from low to high.
+  `short` reduces duration, `connected` extends across small gaps toward
+  the next attack after timing edits (an unselected attack stays put), and
+  `strum` spreads a chord from low to high.
   Edits that introduce same-pitch crossings or overlaps are rejected, including
   against other MIDI clips on the same track and in linked copies. If a pickup
   rings into a second clip, try less intensity or shorten its gate first.

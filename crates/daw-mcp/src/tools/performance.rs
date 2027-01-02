@@ -288,13 +288,19 @@ fn notes(
     if !ids.is_empty() && c.notes.iter().filter(|n| ids.contains(&n.id)).count() != ids.len() {
         return Err("Unknown target note ID".into());
     }
-    let mut edits = vec![];
+    // Keep one proposal per source note so articulation sees the actual final
+    // attacks, including notes left at their original onset by the boundary,
+    // role or note-ID filter.
+    let mut proposed = c.notes.to_vec();
+    let mut to_connect = Vec::new();
     let mut held = 0;
     let mut starts: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
-    for n in &c.notes {
-        starts.entry(n.start_tick).or_default().push(n.pitch);
+    if art == "strum" {
+        for n in &c.notes {
+            starts.entry(n.start_tick).or_default().push(n.pitch);
+        }
     }
-    for old in &c.notes {
+    for (i, old) in c.notes.iter().enumerate() {
         if !ids.is_empty() && !ids.contains(&old.id) {
             continue;
         }
@@ -326,15 +332,6 @@ fn notes(
                     .round()
                     .max(1.) as u64
             }
-            "connected" => {
-                if let Some((&t, _)) = starts.range((old.start_tick + 1)..).next() {
-                    let gap = (c.start_tick + t).saturating_sub(next);
-                    if gap > n.duration_ticks && gap - n.duration_ticks <= 240 {
-                        n.duration_ticks +=
-                            ((gap - n.duration_ticks) as f64 * f.amount).round() as u64;
-                    }
-                }
-            }
             "strum" => {
                 let rank = starts[&old.start_tick]
                     .iter()
@@ -352,30 +349,49 @@ fn notes(
             continue;
         }
         n.start_tick = next - c.start_tick;
-        if n != *old {
-            edits.push(n);
+        proposed[i] = n;
+        if art == "connected" {
+            to_connect.push(i);
+        }
+    }
+    if !to_connect.is_empty() {
+        let onsets: BTreeSet<_> = proposed
+            .iter()
+            .map(|n| n.start_tick)
+            .filter(|&at| at < c.length_ticks)
+            .collect();
+        for i in to_connect {
+            let n = &mut proposed[i];
+            if let Some(&next) = onsets.range((n.start_tick + 1)..).next() {
+                let gap = next.saturating_sub(n.end_tick());
+                if gap <= 240 {
+                    n.duration_ticks += (gap as f64 * f.amount).round() as u64;
+                }
+            }
         }
     }
     // Existing same-key overlaps are legal (recorded layers and retriggers).
     // A shorter, nested note can hide an older, longer release from a
     // neighbour-only check. Compare against every originally clear gate
     // without a quadratic scan of the clip. Some devices share channels.
-    let by_id: HashMap<_, _> = edits.iter().map(|n| (n.id, n)).collect();
     let gates = c
         .notes
         .iter()
-        .map(|n| {
-            let proposed = by_id.get(&n.id).copied().copied().unwrap_or(*n);
-            GateEdit {
-                pitch: n.pitch,
-                start: n.start_tick,
-                end: n.end_tick(),
-                new_start: proposed.start_tick,
-                new_end: proposed.end_tick(),
-            }
+        .zip(&proposed)
+        .map(|(old, new)| GateEdit {
+            pitch: old.pitch,
+            start: old.start_tick,
+            end: old.end_tick(),
+            new_start: new.start_tick,
+            new_end: new.end_tick(),
         })
         .collect();
     check_gate_order(gates)?;
+    let edits = proposed
+        .into_iter()
+        .zip(&c.notes)
+        .filter_map(|(new, old)| (new != *old).then_some(new))
+        .collect();
     Ok((edits, held))
 }
 
@@ -779,6 +795,54 @@ mod tests {
             assert_eq!(notes[0].duration_ticks < 960, behavior == "leave_space");
             assert_eq!(notes[1].velocity < 100, behavior == "complement");
             call_tool(&mut h, "undo", &json!({})).unwrap();
+        }
+    }
+
+    #[test]
+    fn connected_articulation_follows_the_final_sounding_attacks() {
+        for last_pitch in [60, 67] {
+            let mut host = TestHost::default();
+            let track = host.project.add_track("reed").unwrap();
+            let clip = host.project.add_clip(track, "breaths", 0, 3840).unwrap();
+            let first = host.project.add_note(track, clip, 60, 94, 0, 800).unwrap();
+            host.project
+                .add_note(track, clip, last_pitch, 88, 982, 770)
+                .unwrap();
+            host.project
+                .add_note(track, clip, 74, 79, 1898, 360)
+                .unwrap();
+            let mut part =
+                json!({"track":track,"clip_id":clip,"role":"keys","articulation":"connected"});
+            for selected in [true, false] {
+                if selected {
+                    part["note_ids"] = json!([first]);
+                } else {
+                    part.as_object_mut().unwrap().remove("note_ids");
+                }
+                let proposal = call_tool(
+                    &mut host,
+                    "stage_performance",
+                    &json!({"feel":"tight","parts":[part]}),
+                )
+                .unwrap();
+                call_tool(
+                    &mut host,
+                    "apply_preview",
+                    &json!({"preview_id":proposal["preview_id"]}),
+                )
+                .unwrap();
+                let notes = &host.project.clip(track, clip).unwrap().notes;
+                assert_eq!(notes[0].end_tick(), notes[1].start_tick);
+                if selected {
+                    assert_eq!(notes[1].start_tick, 982); // Honor unselected attacks.
+                    assert_eq!(notes[1].duration_ticks, 770);
+                } else {
+                    assert_eq!(notes[1].start_tick, 960); // Earlier attack.
+                    assert_eq!(notes[1].end_tick(), notes[2].start_tick);
+                    assert_eq!(notes[2].start_tick, 1920); // Later attack.
+                }
+                call_tool(&mut host, "undo", &json!({})).unwrap();
+            }
         }
     }
 
