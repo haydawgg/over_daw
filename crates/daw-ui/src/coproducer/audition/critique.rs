@@ -12,6 +12,7 @@ pub(super) struct Brief {
     pub exact: bool,
     pub letter: char,
     pub goals: Vec<MusicalIntent>,
+    pub preserve: daw_mcp::tools::Preserve,
     pub proposal: Project,
 }
 

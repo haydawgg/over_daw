@@ -134,6 +134,8 @@ impl Jobs {
         let mut status = job.status(false).ok()?;
         if job.revision != revision || status["status"] == "stale" {
             status["status"] = json!("stale");
+            // A check that never finished has no passage to repeat.
+            status["can_recheck"] = json!(job.work.lock().report.is_some());
             return Some((status, None));
         }
         let report = job.work.lock().report.clone();
@@ -823,6 +825,63 @@ mod tests {
         assert_ne!(again["job_id"], second["job_id"]);
         assert_eq!(report["report"]["render"]["start_tick"], 120);
         assert_eq!(report["report"]["render"]["end_tick"], 360);
+    }
+    #[test]
+    fn a_muted_track_is_not_limited_coverage() {
+        let mut h = TestHost::default();
+        let muted = h.project.tracks[0].id;
+        let heard = h.project.add_track("Keys").unwrap();
+        let clip = h.project.add_clip(heard, "Riff", 0, 1920).unwrap();
+        h.project.add_note(heard, clip, 60, 90, 0, 480).unwrap();
+        h.project.track_mut(muted).unwrap().muted = true;
+        let mut coverage = |extra: Value| {
+            let mut args = json!({"action":"start","start_tick":0,"end_tick":480,"tail_secs":0});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            let job = call(&mut h, args);
+            let result = finish(&mut h, &job["job_id"]);
+            assert_eq!(result["status"], "complete", "{result}");
+            result["report"]["musical_review"]["audio_coverage"].clone()
+        };
+        let whole = coverage(json!({}));
+        assert_eq!(whole["inaudible_tracks_skipped"], json!([muted]));
+        assert_eq!(whole["unmeasured_count"], 0);
+        assert_eq!(whole["limited"], false, "{whole}");
+        let part = coverage(json!({"stem_track_ids":[muted]}));
+        assert_eq!(part["unmeasured_count"], 1);
+        assert_eq!(part["limited"], true, "{part}");
+    }
+    #[test]
+    fn only_a_finished_check_offers_a_recheck() {
+        let mut h = TestHost::default();
+        for finished in [false, true] {
+            let job = call(
+                &mut h,
+                json!({"action":"start","start_tick":0,"end_tick":240,"tail_secs":0}),
+            );
+            if finished {
+                assert_eq!(finish(&mut h, &job["job_id"])["status"], "complete");
+            } else {
+                call(&mut h, json!({"action":"cancel","job_id":job["job_id"]}));
+                finish(&mut h, &job["job_id"]);
+            }
+            call_tool(
+                &mut h,
+                "set_tempo_meter_loop",
+                &json!({"bpm":if finished {90} else {80}}),
+            )
+            .unwrap();
+            let revision = h.edit_revision();
+            let (status, _) = h.memory().analysis.latest(revision).unwrap();
+            assert_eq!(status["status"], "stale");
+            assert_eq!(status["can_recheck"], finished);
+            let recheck = json!({"action":"recheck","job_id":job["job_id"]});
+            assert_eq!(
+                call_tool(&mut h, "analysis_job", &recheck).is_ok(),
+                finished
+            );
+        }
     }
     #[test]
     fn same_size_replacement_expires_cached_media() {

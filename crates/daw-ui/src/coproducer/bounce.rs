@@ -3,6 +3,7 @@
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
 
+use daw_core::Project;
 use daw_mcp::protocol::tool_call_response;
 use daw_mcp::transport::LiveRpcEnvelope;
 use eframe::egui;
@@ -184,45 +185,126 @@ impl DawApp {
     }
 }
 
+/// The proposal a listening question can be compared on.
+#[derive(Clone, Copy)]
+pub(super) struct Listen<'a> {
+    id: &'a str,
+    locked: bool,
+    grouped: bool,
+}
+impl<'a> Listen<'a> {
+    pub fn to(p: &'a daw_mcp::tools::BatchPreview) -> Self {
+        Self {
+            id: p.id(),
+            locked: p.combined_range().is_some(),
+            grouped: p.grouped(),
+        }
+    }
+    /// One proposal gets a quick listen. Comparing a group also verifies the
+    /// rest of the song, and that may replace a proposal with a repaired one.
+    fn request(self, cue: &Value) -> Value {
+        let mut request = if self.locked {
+            json!({"action":"prepare","matched":true})
+        } else {
+            cue["audition"].clone()
+        };
+        request["preview_id"] = json!(self.id);
+        if !self.locked && self.grouped {
+            request["compare_all"] = json!(true);
+        }
+        request
+    }
+}
+
 /// Previous and latest refer to completed renders, never live meter values.
 /// Present a record of the last render, never claim it describes unrendered edits.
 pub(super) fn review_panel(
     ui: &mut egui::Ui,
+    project: &Project,
     report: &Value,
-    preview: Option<(&str, bool)>,
+    preview: Option<Listen<'_>>,
 ) -> Option<Value> {
     let review = &report["musical_review"];
     let cues = review["cues"].as_array()?;
     let mut listen = None;
-    ui.collapsing(format!("Listening notes · last render ({})",cues.len()),|ui|{
+    ui.collapsing(format!("Listening notes · last render ({})", cues.len()), |ui| {
         ui.weak("Listening questions, not a grade. Stage a revision to A/B it against the original.");
-        if cues.is_empty(){ui.label("No cues in the measured range. That is not a quality verdict.");}
-        if review["event_coverage_limited"]==true || review["audio_coverage"]["limited"]==true {
+        if cues.is_empty() {
+            ui.label("No cues in the measured range. That is not a quality verdict.");
+        }
+        if review["events_skipped"] == true || review["audio_coverage"]["limited"] == true {
             ui.weak("Limited coverage. Unmeasured parts may still need attention.");
         }
-        let highlights=review["highlights"].as_array().unwrap_or(cues);
-        for (i,c) in highlights.iter().enumerate(){
-            let label=match c["code"].as_str(){Some("kick_bass_pocket")=>"Kick / bass pocket",Some("short_hat_choke")=>"Short hat accent",Some("return_phrase")=>"Returning phrase",Some("mono_translation")=>"Small-speaker balance",Some("possible_low_masking")=>"Low-end overlap",_=>"Listening cue"};
-            ui.push_id(i,|ui|{
-                let at=c["position"].as_str().unwrap_or("Passage");
-                let source=if c["source"]=="project_events" {"Score"}else{"Measured stems"};
-                ui.strong(format!("{at} · {label}"));
-                ui.small(format!("{source} · Tracks {}",c["track_ids"]));
-                ui.label(c["listen_for"].as_str().unwrap_or(""));
-                if let Some((id,locked))=preview && ui.add(crate::theme::Button::new(if locked {"Prepare A/B in locked range"}else{"Prepare A/B here"}).small()).clicked(){
-                    let mut request=if locked {json!({"action":"prepare","matched":true})}else{c["audition"].clone()};
-                    request["preview_id"]=json!(id);if !locked {request["compare_all"]=json!(true);}listen=Some(request);
-                }
-            });
+        let highlights = review["highlights"].as_array().unwrap_or(cues);
+        for (i, cue) in highlights.iter().enumerate() {
+            ui.push_id(i, |ui| draw_cue(ui, project, cue, preview, &mut listen));
         }
-        if cues.len()>highlights.len(){
-            ui.collapsing("All listening questions",|ui|{
-                for cue in cues {ui.label(format!("{} · {}",cue["position"].as_str().unwrap_or("Passage"),cue["listen_for"].as_str().unwrap_or_default()));}
+        let rest: Vec<_> = cues.iter().filter(|c| !highlights.contains(c)).collect();
+        if !rest.is_empty() {
+            ui.collapsing("More listening questions", |ui| {
+                for (i, cue) in rest.into_iter().enumerate() {
+                    ui.push_id(i, |ui| draw_cue(ui, project, cue, preview, &mut listen));
+                }
             });
         }
     });
     listen
 }
+
+fn draw_cue(
+    ui: &mut egui::Ui,
+    project: &Project,
+    cue: &Value,
+    preview: Option<Listen<'_>>,
+    listen: &mut Option<Value>,
+) {
+    let label = match cue["code"].as_str() {
+        Some("kick_bass_pocket") => "Kick / bass pocket",
+        Some("short_hat_choke") => "Short hat accent",
+        Some("return_phrase") => "Returning phrase",
+        Some("mono_translation") => "Small-speaker balance",
+        Some("possible_low_masking") => "Low-end overlap",
+        _ => "Listening cue",
+    };
+    let (position, source, tracks) = cue_evidence(project, cue);
+    ui.strong(format!("{position} · {label}"));
+    ui.small(format!("{source} · {tracks}"));
+    ui.label(cue["listen_for"].as_str().unwrap_or(""));
+    if let Some(preview) = preview {
+        let caption = if preview.locked {
+            "Prepare A/B in locked range"
+        } else {
+            "Prepare A/B here"
+        };
+        if ui.add(crate::theme::Button::new(caption).small()).clicked() {
+            *listen = Some(preview.request(cue));
+        }
+    }
+}
+
+/// Where a cue is, what it was read from, and the names of its tracks.
+pub(super) fn cue_evidence<'a>(
+    project: &Project,
+    cue: &'a Value,
+) -> (&'a str, &'static str, String) {
+    let position = cue["position"].as_str().unwrap_or("Passage");
+    let source = if cue["source"] == "project_events" {
+        "Score"
+    } else {
+        "Measured stems"
+    };
+    let tracks = cue["track_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_u64)
+        .filter_map(|id| project.track(id))
+        .map(|t| t.name.as_str())
+        .collect::<Vec<_>>()
+        .join(" + ");
+    (position, source, tracks)
+}
+
 pub(super) fn draw_report(ui: &mut egui::Ui, report: &Value) {
     let range = report["range"].as_str().unwrap_or("Mix");
     let label = if report["partial"] == true {
@@ -386,6 +468,40 @@ mod tests {
     use super::*;
     use crate::coproducer::tests::{finish, submit};
     use crate::project_files::ProjectAction;
+
+    #[test]
+    fn a_cue_only_listens_to_one_proposal_but_compares_a_group() {
+        let cue = json!({"position":"2:1:000","source":"rendered_stems","track_ids":[1],
+            "audition":{"action":"prepare","start":"3840t","bars":1,"matched":true}});
+        let one = Listen {
+            id: "a",
+            locked: false,
+            grouped: false,
+        };
+        let request = one.request(&cue);
+        assert_eq!(request["preview_id"], "a");
+        assert_eq!(request["bars"], 1);
+        // Verifying may swap in a repaired proposal: never from "listen here".
+        assert!(request.get("compare_all").is_none());
+        let group = Listen {
+            grouped: true,
+            ..one
+        };
+        assert_eq!(group.request(&cue)["compare_all"], true);
+        let locked = Listen {
+            locked: true,
+            ..group
+        };
+        assert!(locked.request(&cue).get("start").is_none());
+
+        let mut project = Project::default();
+        let bass = project.add_track("Bass").unwrap();
+        let cue = json!({"position":"2:1:000","source":"project_events","track_ids":[bass,9999]});
+        assert_eq!(
+            cue_evidence(&project, &cue),
+            ("2:1:000", "Score", "Bass".to_owned())
+        );
+    }
 
     fn report(peak: f64) -> Value {
         json!({

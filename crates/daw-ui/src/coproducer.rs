@@ -24,7 +24,7 @@ use daw_engine::DiscoveredClapPlugin;
 use daw_engine::clap_host::{ClapPluginRole, ClapTrackCommand};
 use daw_mcp::default_discovery_path;
 use daw_mcp::plugins::{ParamDto, inspect_builtin_params};
-use daw_mcp::protocol::{handle_request, tool_call_response};
+use daw_mcp::protocol::{handle_request, plain_text, tool_call_response};
 use daw_mcp::tools::{
     EditSync, HostRuntimeStatus, LiveHostBackend, PluginParamEdit, PluginScanStatus,
     ProjectMutation, TrackPeakDto, TransportCommand,
@@ -753,11 +753,11 @@ impl DawApp {
                 .preview
                 .as_ref()
                 .filter(|_| self.coproducer.trial.is_none())
-                .map(|p| (p.id(), p.combined_range().is_some()));
-            if let Some(args) = bounce::review_panel(ui, &report, chosen)
+                .map(bounce::Listen::to);
+            if let Some(args) = bounce::review_panel(ui, &self.project, &report, chosen)
                 && let Err(reason) = self.audition(ctx, &args)
             {
-                self.coproducer.last_error = Some(reason);
+                self.coproducer.last_error = Some(plain_text(&reason));
             }
         }
     }

@@ -292,6 +292,49 @@ mod tests {
         assert_eq!(app.project, before);
     }
 
+    /// Two options change bar 3 and are compared on the lead-in, a bar they
+    /// protect. Nothing may be rewritten there, and both stay on offer.
+    #[test]
+    fn a_repair_never_rewrites_protected_bars_or_ends_the_comparison() {
+        let mut app = DawApp::new();
+        let ctx = egui::Context::default();
+        app.coproducer.enabled = true;
+        app.coproducer.read_only = false;
+        app.ensure_coproducer_at(&ctx, || None);
+        let track = app.project.tracks[0].id;
+        let clip = app.project.add_clip(track, "Song", 0, 11520).unwrap();
+        for at in [0, 3840, 4800, 7680] {
+            app.project.add_note(track, clip, 60, 85, at, 480).unwrap();
+        }
+        let mut ids = Vec::new();
+        for velocity in [100, 65] {
+            let args = json!({"dry_run":true,"keep_previous":true,"preserve":{"ranges":[[0,7680]]},
+                "actions":[{"tool":"edit_midi_notes","args":{"track":track,"clip_id":clip,
+                    "start_from":"3.1.1","velocity":velocity}}]});
+            ids.push(rpc(&mut app, &ctx, "batch", args).unwrap()["preview_id"].clone());
+        }
+        let prepare = json!({"action":"prepare","preview_id":ids[1],"compare_all":true,"start":"2.1.1","bars":1});
+        app.audition_with(&ctx, &prepare, |job, _| {
+            daw_mcp::analysis::bounce_and_analyze_project(&job.project, None, &job.args)
+        })
+        .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        let status = loop {
+            let poll = json!({"action":"status","preview_id":ids[1]});
+            let s = rpc(&mut app, &ctx, "audition_preview", poll).unwrap();
+            if s["status"] != "rendering" {
+                break s;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        };
+        assert_eq!(status["status"], "ready", "{status}");
+        assert_eq!(status["preview_ids"], json!(ids));
+        for direction in status["comparison"]["directions"].as_array().unwrap() {
+            assert!(direction["apply_blocker"].is_string(), "{direction}");
+        }
+    }
+
     #[test]
     fn propose_only_allows_staging_and_local_acceptance_but_never_client_writes() {
         let mut app = DawApp::new();

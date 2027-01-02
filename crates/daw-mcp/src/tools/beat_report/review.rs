@@ -52,6 +52,9 @@ pub(crate) fn review_events(
         .flat_map(|t| collect(t, &g, &mut budget))
         .collect();
     *details = musicianship(p, &g, &parts, intent, reference);
+    // Notes that were never read, as opposed to the sampling below, which
+    // compares one pair of sections and a few instruments on every song.
+    details["events_skipped"] = json!(lim != last || budget.truncated || p.tracks.len() > 128);
     let mut out = vec![];
     let (section_cues, section_limit) = crate::tools::arrangement::review(p, start, end);
     let mut kicks: Vec<_> = parts

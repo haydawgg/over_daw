@@ -1132,10 +1132,17 @@ fn bounce_with_stem_renderers(
             .iter()
             .filter(|id| !measured_ids.contains(id))
             .count();
-        report["audio_coverage"]["unmeasured_count"] = json!(missing);
-        if missing > 0 || !stem_failures.is_empty() || stem_budget_exhausted {
-            report["audio_coverage"]["limited"] = json!(true);
-        }
+        let coverage = &mut report["audio_coverage"];
+        coverage["unmeasured_count"] = json!(missing);
+        // A muted or bypassed track has no cues to give. Only a part that
+        // went unmeasured limits what this check can say.
+        coverage["limited"] = json!(
+            missing > 0
+                || !stem_failures.is_empty()
+                || stem_budget_exhausted
+                || coverage["truncated"] == true
+                || coverage["incomplete_mix"] == true
+        );
         report
     });
     // The Master was fully rendered and decoded before any diagnostic

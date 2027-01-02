@@ -24,6 +24,7 @@ impl DawApp {
             return;
         }
         if let Err(e) = self.combine_directions(ctx, &args) {
+            let e = plain_text(&e);
             self.coproducer.record_activity(&e);
             self.set_status(e, true, self.last_ui_time);
         }
