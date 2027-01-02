@@ -11,7 +11,7 @@ fn verdict(report: &Value, measured: usize, eligible: u64) -> (String, String) {
     let partial = report["partial"] == true
         || (measured as u64) < eligible
         || report["musical_review"]["audio_coverage"]["limited"] == true
-        || report["musical_review"]["event_coverage_limited"] == true;
+        || report["musical_review"]["events_skipped"] == true;
     let over = report["mix"]["true_peak_dbtp"]
         .as_f64()
         .is_some_and(|db| db > 0.);
@@ -49,6 +49,7 @@ impl DawApp {
     fn production_tool(&mut self, name: &str, args: Value) -> Result<Value, String> {
         let ui_time = self.last_ui_time;
         daw_mcp::tools::call_tool(&mut DawAppMcpAdapter { app: self, ui_time }, name, &args)
+            .map_err(|e| plain_text(&e))
     }
     pub(super) fn draw_production_review(&mut self, ui: &mut egui::Ui) {
         ui.separator();
@@ -98,7 +99,7 @@ impl DawApp {
                 }
             } else if state == "stale" {
                 ui.weak("The project changed. Check the section again.");
-                if ui.button("Recheck same passage").clicked() {
+                if status["can_recheck"] == true && ui.button("Recheck same passage").clicked() {
                     action = Some(json!({"action":"recheck","job_id":id}));
                 }
             } else {
@@ -137,21 +138,7 @@ impl DawApp {
                 if let Some(questions) = review["highlights"].as_array().filter(|q| !q.is_empty()) {
                     ui.label(theme::micro_heading("Listen for"));
                     for cue in questions {
-                        let position = cue["position"].as_str().unwrap_or("Passage");
-                        let source = if cue["source"] == "project_events" {
-                            "Score"
-                        } else {
-                            "Measured stems"
-                        };
-                        let tracks = cue["track_ids"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_u64)
-                            .filter_map(|id| self.project.track(id))
-                            .map(|t| t.name.as_str())
-                            .collect::<Vec<_>>()
-                            .join(" + ");
+                        let (position, source, tracks) = bounce::cue_evidence(&self.project, cue);
                         if ui.link(format!("{position} · {tracks}")).clicked() {
                             seek = cue["range_ticks"][0].as_u64();
                         }
@@ -267,7 +254,7 @@ impl DawApp {
                     listen["preview_id"] = proposal["preview_id"].clone();
                     self.audition(ui.ctx(), &listen)
                 });
-            self.coproducer.last_error = result.err();
+            self.coproducer.last_error = result.err().map(|e| plain_text(&e));
         }
         if let Some(reference) = &self.coproducer.reference {
             let blind = reference.is_blind();
@@ -321,6 +308,13 @@ mod tests {
         assert_eq!(head(&hot, 4), "1 thing to check");
         assert!(verdict(&hot, 4, 4).1.ends_with("peaks over 0 dB"));
         assert_eq!(verdict(&report(0, false), 0, 0).0, "No tracks to compare");
+        // Cues sample one pair of sections, so a song with more is still
+        // fully checked. Notes that were never read are not.
+        let mut sections = report(0, false);
+        sections["musical_review"]["event_coverage_limited"] = json!(true);
+        assert_eq!(head(&sections, 4), "Nothing stood out");
+        sections["musical_review"]["events_skipped"] = json!(true);
+        assert_eq!(head(&sections, 4), "Nothing stood out so far");
         let mut capped = report(2, false);
         capped["musical_review"]["production"]["total"] = json!(9);
         let (headline, detail) = verdict(&capped, 4, 4);

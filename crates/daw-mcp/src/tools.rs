@@ -72,7 +72,7 @@ pub use preview::{
     accept_preview, accept_reviewed_preview,
 };
 pub use preview::{
-    DirectionPart, MidiVoice, NoteRemap, PartNote, PhraseNote, Refinement, RoleOverride,
+    DirectionPart, MidiVoice, NoteRemap, PartNote, PhraseNote, Preserve, Refinement, RoleOverride,
     SessionMemory, discard_preview, phrase_feedback, select_preview, stage_combination,
 };
 pub use sample_search::{search_sample_library, search_sample_library_cancellable};

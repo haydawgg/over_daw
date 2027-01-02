@@ -393,6 +393,7 @@ impl DawApp {
             Request::Combine(args) => {
                 if let Err(e) = checked.and_then(|()| self.combine_directions(ctx, &args).map(drop))
                 {
+                    let e = plain_text(&e);
                     self.coproducer.record_activity(&e);
                     self.set_status(e, true, ui_time);
                 }
@@ -407,6 +408,7 @@ impl DawApp {
             }) {
                 Ok(()) => self.cancel_audition(),
                 Err(e) => {
+                    let e = plain_text(&e);
                     self.coproducer.record_activity(&e);
                     self.set_status(e, true, ui_time);
                 }

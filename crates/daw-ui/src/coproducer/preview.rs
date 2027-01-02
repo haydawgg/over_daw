@@ -251,14 +251,14 @@ impl DawApp {
                     && let Some((status,Some(report)))=self.coproducer.memory.analysis.latest(rev)
                     && status["status"]=="complete"
                     && let Some(p)=self.coproducer.preview.as_ref().filter(|p|p.is_current(rev,&self.project))
-                    && let Some(args)=bounce::review_panel(ui,&report,Some((p.id(),p.combined_range().is_some())))
+                    && let Some(args)=bounce::review_panel(ui,&self.project,&report,Some(bounce::Listen::to(p)))
                 {
                     let ui_time=self.last_ui_time;
                     let verified=daw_mcp::tools::call_tool(&mut DawAppMcpAdapter{app:self,ui_time},"analysis_job",&json!({"action":"result","job_id":status["job_id"]}));
                     self.coproducer.last_error=verified.and_then(|v|{
                         if v["status"]!="complete" {return Err("Check this passage again before listening.".into());}
                         self.audition(ui.ctx(),&args).map(|_|())
-                    }).err();
+                    }).err().map(|e|plain_text(&e));
                 }
                 let Some(preview) = &self.coproducer.preview else {
                     return;
@@ -444,6 +444,7 @@ impl DawApp {
             let ui_time = self.last_ui_time;
             let mut adapter = DawAppMcpAdapter { app: self, ui_time };
             if let Err(error) = accept_reviewed_preview(&mut adapter, &id, &overrides) {
+                let error = plain_text(&error);
                 self.coproducer.record_activity(&error);
                 self.set_status(error, true, ui_time);
             } else {

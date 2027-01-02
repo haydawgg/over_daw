@@ -300,6 +300,10 @@ pub(super) fn report(
         args.get("groove_reference_track").and_then(Value::as_u64),
         &mut details,
     );
+    let skipped = details
+        .as_object_mut()
+        .and_then(|d| d.remove("events_skipped"))
+        .unwrap_or_default();
     cues.extend(listen_cues(p, bounds, stems));
     let meter = p.signature_map();
     for cue in &mut cues {
@@ -335,7 +339,7 @@ pub(super) fn report(
     }
     let duration =
         p.tempo_map().tick_to_seconds(bounds.1) - p.tempo_map().tick_to_seconds(bounds.0);
-    json!({"highlights":highlights(&cues,args),"musicianship":details,"range_ticks":[bounds.0,bounds.1],"cues":cues,"event_coverage_limited":score_partial,
+    json!({"highlights":highlights(&cues,args),"musicianship":details,"range_ticks":[bounds.0,bounds.1],"cues":cues,"event_coverage_limited":score_partial,"events_skipped":skipped,
         "audio_coverage":{"limited":partial || duration>SECONDS as f64 || stems.len()<eligible,
             "unmeasured_count":eligible.saturating_sub(stems.len()),"eligible_source_tracks":eligible,"measured_stems":stems.len(),"seconds_limit":SECONDS,"truncated":duration>SECONDS as f64,"incomplete_mix":partial},
         "interpretation":"No audio was sent to a model. Event evidence describes the score; isolated dry-stem measurements are not the processed Master mix. The route filter limits cue windows when possible; downstream processing and bounded scans may require conservative evidence. Missing cues are not a pass.",
@@ -435,6 +439,17 @@ mod tests {
         assert_eq!(ranked.len(), 3);
         assert_eq!(ranked[0]["code"], "short_hat_choke");
         assert_eq!(ranked[1]["code"], "kick_bass_pocket");
+    }
+    #[test]
+    fn sampling_sections_is_not_the_same_as_skipping_notes() {
+        let mut p = Project::demo_4bar();
+        for bar in 0..3 {
+            p.add_section(bar * 3840, "Part");
+        }
+        let v = report(&p, (0, 4 * 3840), &[], 1, false, &Map::new());
+        assert_eq!(v["event_coverage_limited"], true);
+        assert_eq!(v["events_skipped"], false);
+        assert!(v["musicianship"].get("events_skipped").is_none());
     }
     #[test]
     fn review_without_stems_is_not_a_clean_bill_of_health() {

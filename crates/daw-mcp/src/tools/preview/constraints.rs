@@ -3,7 +3,7 @@ use super::*;
 
 #[derive(Clone, Default, serde::Deserialize, serde::Serialize)]
 #[serde(default, deny_unknown_fields)]
-pub(in crate::tools) struct Preserve {
+pub struct Preserve {
     track_ids: Vec<u64>,
     ranges: Vec<[u64; 2]>,
 }
@@ -35,6 +35,10 @@ impl Preserve {
     // sources stay indivisible so repeats, trims and takes cannot hide changes.
     fn projection(&self, mut p: Project) -> Project {
         p.next_id = 0;
+        // A revision starts from a proposal staged earlier. Playing or seeking
+        // the song in between is listening, not an edit.
+        p.transport.playing = false;
+        p.transport.playhead_tick = 0;
         p.phrase_links = Default::default();
         for t in &mut p.tracks {
             if self.track_ids.contains(&t.id) {
@@ -56,6 +60,12 @@ impl Preserve {
             });
         }
         p
+    }
+
+    /// Whether `after` leaves everything protected in `before` as it was.
+    #[must_use]
+    pub fn allows(&self, before: &Project, after: &Project) -> bool {
+        self.check(before, after).is_ok()
     }
 
     pub(super) fn check(&self, before: &Project, after: &Project) -> Result<(), String> {

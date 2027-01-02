@@ -768,6 +768,7 @@ pub(super) fn verify(
             if candidate == base
                 || candidate.edit_budget_error(&base).is_err()
                 || outside(candidate.clone(), range) != baseline
+                || !briefs[i - 1].preserve.allows(&base, &candidate)
             {
                 continue;
             }
@@ -844,6 +845,7 @@ pub(super) fn verify(
             .any(|j| i != j && verdicts[j].blocked.is_none() && score(&phrase, j) < 15)
             || candidate.edit_budget_error(&base).is_err()
             || outside(candidate.clone(), range) != baseline
+            || !briefs[i - 1].preserve.allows(&base, &candidate)
             || intents[i - 1].check(&original_phrase, &phrase).is_err()
         {
             continue;
@@ -898,6 +900,7 @@ mod tests {
                 locked_parent: None,
                 exact: false,
                 letter,
+                preserve: Default::default(),
                 goals: vec![MusicalIntent {
                     track,
                     goal: MusicalGoal::Rhythm,
@@ -1095,6 +1098,7 @@ mod tests {
                 exact: false,
                 letter: 'A',
                 goals: vec![],
+                preserve: Default::default(),
                 proposal: base.clone(),
             }],
             [0, 3840],
@@ -1239,6 +1243,7 @@ mod tests {
             exact: false,
             letter: 'A',
             goals: Vec::new(),
+            preserve: Default::default(),
             proposal: proposed,
         }];
         let verdicts = verify(
@@ -1289,6 +1294,7 @@ mod tests {
                 exact: false,
                 letter: 'A',
                 goals: vec![],
+                preserve: Default::default(),
                 proposal,
             }],
             range,

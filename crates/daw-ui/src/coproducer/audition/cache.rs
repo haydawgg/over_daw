@@ -192,6 +192,7 @@ mod tests {
                 exact: true,
                 letter: 'A',
                 goals: vec![],
+                preserve: Default::default(),
                 proposal: new.clone(),
             };
             render_comparison(

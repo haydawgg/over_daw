@@ -120,6 +120,7 @@ impl DawApp {
                 letter: p.direction(),
                 exact: true,
                 goals: p.intent().to_vec(),
+                preserve: p.preserve().clone(),
                 proposal: p.original_proposal().clone(),
                 locked_parent: if target {
                     Some((parent.projects().1.clone(), edit))
