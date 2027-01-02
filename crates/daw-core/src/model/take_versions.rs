@@ -35,6 +35,8 @@ const MAX_VERSION_NAME_CHARS: usize = 60;
 const BEAT: i64 = PPQ as i64;
 /// Two passes of one file this close together are one take, slipped.
 const SAME_TAKE_SECS: f64 = 0.25;
+/// Two places in a file this close together are the same place.
+const SAME_PLACE_SECS: f64 = 5.0e-4;
 
 /// The versions of one track, and the one last saved or switched to.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -209,9 +211,29 @@ fn takes_at(clip: &AudioClip, at: u64, tempo: &TempoMap) -> Vec<AudioTake> {
         }
         return takes;
     }
-    let stretched = clip.follow_tempo || !clip.warp_markers.is_empty();
-    if stretched && !(clip.start_tick..clip.end_tick()).contains(&at) {
+    let Some((mapped, plain)) = cut_at(clip, at, tempo) else {
         return Vec::new();
+    };
+    takes.retain_mut(|take| {
+        take.offset_secs += if take.file_path == clip.file_path {
+            mapped
+        } else {
+            plain
+        };
+        let keep = take.offset_secs > -SAME_PLACE_SECS;
+        take.offset_secs = take.offset_secs.max(0.0);
+        keep
+    });
+    takes
+}
+
+/// How much further into its file a take of `clip` starts when the clip is cut
+/// at song tick `at`: for takes in the file that plays, and for the others.
+/// `None` where a loop or a stretch makes that ambiguous.
+fn cut_at(clip: &AudioClip, at: u64, tempo: &TempoMap) -> Option<(f64, f64)> {
+    let stretched = clip.follow_tempo || !clip.warp_markers.is_empty();
+    if clip.looped || stretched && !(clip.start_tick..clip.end_tick()).contains(&at) {
+        return None;
     }
     // A later take on a restored piece must start at the same physical source
     // cursor as an ordinary split. On a repitched pass this is not wall time.
@@ -224,17 +246,7 @@ fn takes_at(clip: &AudioClip, at: u64, tempo: &TempoMap) -> Vec<AudioTake> {
         .mapping_for_other_takes()
         .as_ref()
         .map_or(mapped, delta);
-    takes.retain_mut(|take| {
-        take.offset_secs += if take.file_path == clip.file_path {
-            mapped
-        } else {
-            plain
-        };
-        let keep = take.offset_secs > -5.0e-4;
-        take.offset_secs = take.offset_secs.max(0.0);
-        keep
-    });
-    takes
+    Some((mapped, plain))
 }
 
 /// A clip and the takes it offers.

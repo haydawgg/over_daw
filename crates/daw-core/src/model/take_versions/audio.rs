@@ -75,9 +75,18 @@ impl VersionClip for AudioClip {
         let start = tempo.tick_to_seconds(saved.start_tick);
         let plain = !saved.follow_tempo && saved.warp_markers.is_empty();
         let expected = |slip: f64| -> i64 {
+            // A cut of a repitched take starts further on in the file, or less
+            // far, than the time before the cut.
+            let slip = slip / saved.cut_rate(tempo);
             if !plain && (0.0..saved.source_duration_secs(tempo) - 1.0e-6).contains(&slip) {
                 let offset = saved.tick_offset_at_source_secs(saved.offset_secs + slip, tempo);
                 return saved.start_tick.saturating_add(offset) as i64;
+            }
+            // `now` starts earlier in the recording: count back at its own speed.
+            let stretched = now.follow_tempo || !now.warp_markers.is_empty();
+            if stretched && (0.0..now.source_duration_secs(tempo) - 1.0e-6).contains(&-slip) {
+                let offset = now.tick_offset_at_source_secs(now.offset_secs - slip, tempo);
+                return saved.start_tick as i64 - offset as i64;
             }
             let at = start + slip;
             if at < 0.0 {
@@ -86,10 +95,30 @@ impl VersionClip for AudioClip {
                 tempo.seconds_to_tick(at) as i64
             }
         };
+        // Where both clips play the same part of a recording at the same moment,
+        // nothing moved, however either was cut, pitched or stretched.
+        let both = saved.start_tick.max(now.start_tick);
+        let cuts = (both < saved.end_tick().min(now.end_tick()))
+            .then(|| cut_at(saved, both, tempo).zip(cut_at(now, both, tempo)))
+            .flatten();
+        let in_place = |old: &AudioTake, new: &AudioTake| {
+            let place = |clip: &AudioClip, take: &AudioTake, (own, other): (f64, f64)| {
+                let own_file = take.file_path == clip.file_path;
+                take.offset_secs + if own_file { own } else { other }
+            };
+            cuts.is_some_and(|(before, after)| {
+                (place(saved, old, before) - place(now, new, after)).abs() < SAME_PLACE_SECS
+            })
+        };
         let mut candidates = Vec::new();
         for old in old_takes {
             for new in new_takes {
-                if old.file_path == new.file_path {
+                if old.file_path != new.file_path {
+                    continue;
+                }
+                if in_place(old, new) {
+                    candidates.push(0);
+                } else {
                     candidates
                         .push(now.start_tick as i64 - expected(new.offset_secs - old.offset_secs));
                 }
@@ -134,9 +163,15 @@ impl VersionClip for AudioClip {
         let finder = TakeFinder::new(under.iter().copied().chain([clip]));
         // Whether `take`, cut to start at `at`, reaches the whole clip.
         let everywhere = |take: &AudioTake, at: u64| {
-            let lead = tempo.tick_to_seconds(at) - tempo.tick_to_seconds(clip.start_tick);
+            let lead = cut_at(clip, at, tempo).map_or(0.0, |(own, other)| {
+                if take.file_path == clip.file_path {
+                    own
+                } else {
+                    other
+                }
+            });
             finder.find(&takes_at(clip, at, tempo), take).is_some()
-                || take.offset_secs - lead > -5.0e-4
+                || take.offset_secs - lead > -SAME_PLACE_SECS
                     && under
                         .iter()
                         .all(|c| finder.find(&takes_at(c, at, tempo), take).is_some())
@@ -267,8 +302,9 @@ impl Heard {
         plain.recording_errors = 0;
         plain.unwarped_take_window = None;
         Self {
-            source_end: clip.offset_secs + tempo.tick_to_seconds(clip.end_tick())
-                - tempo.tick_to_seconds(clip.start_tick),
+            source_end: clip.offset_secs
+                + (tempo.tick_to_seconds(clip.end_tick()) - tempo.tick_to_seconds(clip.start_tick))
+                    * clip.cut_rate(tempo),
             fade_in: fade(
                 clip.fade_in_ticks,
                 clip.fade_in_offset_ticks,
