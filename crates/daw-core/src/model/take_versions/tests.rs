@@ -802,3 +802,47 @@ fn a_later_copy_of_a_short_take_keeps_its_own_choice() {
         assert_eq!(heard_at(&p, t, start + len + 1)[0].0, "low.wav");
     }
 }
+
+#[test]
+fn restoring_comp_keeps_newer_recording_at_its_playing_cursor() {
+    for (semitones, second_cursor) in [(12, 4.0), (-12, 1.0), (0, 2.0)] {
+        let (mut p, t) = session();
+        record(&mut p, t, "copper.wav", 0, 2);
+        record(&mut p, t, "cedar.wav", 0, 2);
+        let set_pitch = |p: &mut Project| {
+            for clip in &mut p.track_mut(t).unwrap().audio_clips {
+                clip.stretch_mode = StretchMode::Repitch;
+                clip.pitch_semitones = semitones;
+            }
+        };
+        set_pitch(&mut p);
+        let whole = p.save_take_version(t, "Whole pass").unwrap();
+        swipe(&mut p, t, 0, 1, 2);
+        let split = p.save_take_version(t, "Split comp").unwrap();
+        switch(&mut p, t, whole);
+        record(&mut p, t, "glass.wav", 0, 2);
+        set_pitch(&mut p);
+        let [pass] = clips(&p, t) else {
+            panic!("new capture must be continuous");
+        };
+        assert_eq!(pass.file_path, "glass.wav");
+        let reference =
+            Project::audio_unlooped_slice(pass, BAR, 2 * BAR, &p.tempo_map(), pass.id).unwrap();
+        assert_eq!(reference.offset_secs, second_cursor);
+        p = reopen(&p);
+        switch(&mut p, t, split);
+        let second = clips(&p, t).iter().find(|c| c.start_tick == BAR).unwrap();
+        let third = second
+            .takes
+            .iter()
+            .position(|v| v.file_path == "glass.wav")
+            .unwrap();
+        let id = second.id;
+        assert!(p.set_audio_clip_take(t, id, third));
+        assert_eq!(
+            p.audio_clip(t, id).unwrap().offset_secs,
+            reference.offset_secs,
+            "{semitones} semitones"
+        );
+    }
+}

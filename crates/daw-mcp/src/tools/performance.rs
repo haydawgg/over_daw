@@ -361,30 +361,160 @@ fn notes(
     // neighbour-only check. Compare against every originally clear gate
     // without a quadratic scan of the clip. Some devices share channels.
     let by_id: HashMap<_, _> = edits.iter().map(|n| (n.id, n)).collect();
-    let after = |n: &MidiNote| by_id.get(&n.id).copied().copied().unwrap_or(*n);
-    let mut ordered: Vec<_> = c.notes.iter().collect();
-    ordered.sort_by_key(|n| (n.pitch, n.start_tick));
-    for key in ordered.chunk_by(|a, b| a.pitch == b.pitch) {
+    let gates = c
+        .notes
+        .iter()
+        .map(|n| {
+            let proposed = by_id.get(&n.id).copied().copied().unwrap_or(*n);
+            GateEdit {
+                pitch: n.pitch,
+                start: n.start_tick,
+                end: n.end_tick(),
+                new_start: proposed.start_tick,
+                new_end: proposed.end_tick(),
+            }
+        })
+        .collect();
+    check_gate_order(gates)?;
+    Ok((edits, held))
+}
+
+// A sequencer track shares voices across its placements. A check inside
+// `notes` can't see a pickup held in another clip or a linked phrase on a
+// different track. Check the actual propagated, bounded playback windows.
+#[derive(Clone, Copy)]
+struct GateEdit {
+    pitch: u8,
+    start: u64,
+    end: u64,
+    new_start: u64,
+    new_end: u64,
+}
+
+fn check_gate_order(mut gates: Vec<GateEdit>) -> Result<(), String> {
+    // Check every originally clear gate, not only the previous attack.
+    // Equal old starts do not impose an arbitrary ordering on a unison.
+    gates.sort_unstable_by_key(|g| (g.pitch, g.start, g.new_start));
+    for key in gates.chunk_by(|a, b| a.pitch == b.pitch) {
         if key.len() < 2 {
             continue;
         }
         let mut releases = key.to_vec();
-        releases.sort_unstable_by_key(|n| n.end_tick());
+        releases.sort_unstable_by_key(|g| g.end);
         let mut releases = releases.into_iter().peekable();
-        let mut latest_end = 0;
-        let mut previous_start = 0;
-        for &old in key {
-            while let Some(n) = releases.next_if(|n| n.end_tick() <= old.start_tick) {
-                latest_end = latest_end.max(after(n).end_tick());
+        let (mut last_start, mut max_end) = (0, 0);
+        for g in key {
+            while let Some(prior) = releases.next_if(|p| p.end <= g.start) {
+                max_end = max_end.max(prior.new_end);
             }
-            let start = after(old).start_tick;
-            if start < previous_start || start < latest_end {
-                return Err("That timing would cross or overlap repeated pitches. Try less intensity or shorter gates.".into());
+            if g.new_start < last_start || g.new_start < max_end {
+                return Err("That timing would cross or overlap repeated pitches on the same track. Try less intensity or shorten the neighbouring gate.".into());
             }
-            previous_start = start;
+            last_start = g.new_start;
         }
     }
-    Ok((edits, held))
+    Ok(())
+}
+
+type TimedGate = (u8, u64, u64);
+
+fn gates(c: &Clip, owners: &[u8; 128], remaining: usize) -> Result<Vec<TimedGate>, String> {
+    let mut result: Vec<_> = c
+        .iter_note_occurrences()
+        .filter(|(n, _, _, _)| owners[usize::from(n.pitch)] > 1)
+        .take(remaining + 1)
+        .map(|(n, _, from, to)| {
+            (
+                n.pitch,
+                c.start_tick.saturating_add(from),
+                c.start_tick.saturating_add(to),
+            )
+        })
+        .collect();
+    if result.len() > remaining {
+        return Err("Too many overlapping MIDI notes to verify this performance safely. Choose a shorter passage.".into());
+    }
+    result.sort_unstable();
+    Ok(result)
+}
+
+fn check_track_overlaps(before: &Project, after: &Project) -> Result<(), String> {
+    // Performance edits do not add, move, reorder or remove tracks/placements.
+    for (old_track, track) in before.tracks.iter().zip(&after.tracks) {
+        if track.clips.len() < 2 || daw_core::Shared::ptr_eq(old_track, track) {
+            continue;
+        }
+        let mut clips: Vec<_> = old_track
+            .clips
+            .iter()
+            .zip(&track.clips)
+            .filter(|(_, c)| !c.muted && !c.notes.is_empty())
+            .collect();
+        clips.sort_unstable_by_key(|(_, c)| c.start_tick);
+        let mut groups = clips.as_slice();
+        while let Some((_, first)) = groups.first() {
+            let mut end = first.start_tick.saturating_add(first.length_ticks);
+            let mut count = 1;
+            while let Some((_, c)) = groups.get(count) {
+                if c.start_tick >= end {
+                    break;
+                }
+                end = end.max(c.start_tick.saturating_add(c.length_ticks));
+                count += 1;
+            }
+            let (group, rest) = groups.split_at(count);
+            groups = rest;
+            // A velocity-only pass never changes a gate conflict.
+            if group.len() < 2
+                || group.iter().all(|(a, b)| {
+                    a.notes.len() == b.notes.len()
+                        && a.notes.iter().zip(&b.notes).all(|(x, y)| {
+                            (x.pitch, x.start_tick, x.duration_ticks)
+                                == (y.pitch, y.start_tick, y.duration_ticks)
+                        })
+                })
+            {
+                continue;
+            }
+            let mut owners = [0u8; 128];
+            for (a, b) in group {
+                let mut present = [false; 128];
+                for n in a.notes.iter().chain(&b.notes) {
+                    present[usize::from(n.pitch)] = true;
+                }
+                for (count, seen) in owners.iter_mut().zip(present) {
+                    *count = count.saturating_add(u8::from(seen));
+                }
+            }
+            if owners.iter().all(|n| *n < 2) {
+                continue;
+            }
+            let mut pairs = Vec::new();
+            for &(a, b) in group {
+                // Compare bounded playback occurrences, not hidden source
+                // notes, including partial and looped placements.
+                let left = daw_core::MAX_COMPILED_NOTE_EVENTS.saturating_sub(pairs.len());
+                let old = gates(a, &owners, left)?;
+                let new = gates(b, &owners, left)?;
+                // Each voice's source order within a placement was checked
+                // above. Steps may regenerate IDs; per-pitch ordering is stable.
+                if old.len() != new.len() || old.iter().zip(&new).any(|(x, y)| x.0 != y.0) {
+                    return Err("This timing changes which repeated pitches play in overlapping MIDI clips. Make the phrase independent or use a smaller adjustment.".into());
+                }
+                pairs.extend(old.into_iter().zip(new).map(
+                    |((pitch, start, end), (_, new_start, new_end))| GateEdit {
+                        pitch,
+                        start,
+                        end,
+                        new_start,
+                        new_end,
+                    },
+                ));
+            }
+            check_gate_order(pairs)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn stage(
@@ -426,14 +556,14 @@ pub(super) fn stage(
         description: "Compare the pulse, accents and space between parts with Original. Pattern edits affect every repeat.".into(),
         ..Default::default()
     };
-    preview::stage(
+    preview::stage_checked(
         host,
         &[json!({"tool":tool,"args":args})],
         EditSync::SEQUENCE,
         label,
         true,
-        brief,
-        |p, focus, _| {
+        (brief, check_track_overlaps),
+        |p: &mut Project, focus: &mut Option<(u64, Option<u64>)>, _: &mut preview::Roles| {
             let mut rows = vec![];
             for part in parts {
                 let t = part["track"].as_u64().unwrap();
@@ -479,16 +609,28 @@ pub(super) fn stage(
                     let mut leader = None;
                     if let Some(a) = part.get("follow") {
                         let key = (a["track"].as_u64().unwrap(), a["clip_id"].as_u64().unwrap());
-                        if let Some(role) = targets.get(&key) {
+                        // Linked phrase propagation happens after staging the parts. A named
+                        // guide can therefore change even if it is not itself a target.
+                        let linked = p.linked_copies(key.1);
+                        for (&target, &role) in &targets {
+                            if target != key && !linked.contains(&target.1) {
+                                continue;
+                            }
                             // A kit may supply its fixed kick to a simultaneous bass edit.
-                            let fixed = *role == Some("drums")
+                            // Use the edited track's drum map: linked placements can use
+                            // different instruments, so the guide's map need not match.
+                            let fixed = role == Some("drums")
                                 && a["pitch"].as_u64().is_some_and(|pitch| {
-                                    p.track(key.0).is_some_and(|tr| {
+                                    p.track(target.0).is_some_and(|tr| {
                                         DrumMap::new(tr).class(pitch as u8) == Some("kick")
                                     })
                                 });
-                            if !fixed || key == (t, id) {
-                                return Err("Choose an unchanged leader or specify a fixed kick pitch on a separate drum part".into());
+                            if !fixed || target == (t, id) {
+                                return Err(if target == key {
+                                    "Choose an unchanged leader or specify a fixed kick pitch on a separate drum part."
+                                } else {
+                                    "The guide would change through a linked phrase. Make the edited copy independent, or choose an unchanged guide."
+                                }.into());
                             }
                         }
                         if a["behavior"] == "leave_space" && part["articulation"] == "connected" {
@@ -706,6 +848,86 @@ mod tests {
         let notes = &h.project.clip(b, line).unwrap().notes;
         assert_eq!((notes[0].start_tick, notes[0].duration_ticks), (720, 90));
         assert_eq!((notes[1].start_tick, notes[1].duration_ticks), (960, 120));
+    }
+
+    #[test]
+    fn tight_protects_other_same_track_placements_and_linked_occurrences() {
+        let mut h = TestHost::default();
+        let t = h.project.add_track("Glass").unwrap();
+        let solo = h.project.add_track("Parallel counterphrase").unwrap();
+        let pickup = h.project.add_clip(t, "held pickup", 0, 3840).unwrap();
+        h.project.add_note(t, pickup, 66, 86, 0, 974).unwrap();
+        let answer = h.project.add_clip(t, "overdub", 720, 1920).unwrap();
+        let n = h.project.add_note(t, answer, 66, 110, 260, 620).unwrap();
+        let shadow = h.project.add_clip(solo, "same phrase", 720, 1920).unwrap();
+        let copy = h.project.add_note(solo, shadow, 66, 110, 260, 620).unwrap();
+        h.project.link_phrases(&[answer, shadow]).unwrap();
+        let plan = |t, c, n, intensity| {
+            json!({"feel":"tight","intensity":intensity,
+            "parts":[{"track":t,"clip_id":c,"note_ids":[n],"role":"keys"}]})
+        };
+        let before = h.project.clone();
+        for (track, clip, note) in [(t, answer, n), (solo, shadow, copy)] {
+            assert!(
+                call_tool(&mut h, "stage_performance", &plan(track, clip, note, 1.0))
+                    .unwrap_err()
+                    .contains("overlap")
+            );
+            assert_eq!(h.project, before);
+        }
+        let safe = call_tool(&mut h, "stage_performance", &plan(solo, shadow, copy, 0.3)).unwrap();
+        assert!(safe["preview_id"].is_string());
+        // A rejected second proposal must not discard the original safe one.
+        assert!(call_tool(&mut h, "stage_performance", &plan(t, answer, n, 1.0)).is_err());
+        call_tool(
+            &mut h,
+            "apply_preview",
+            &json!({"preview_id":safe["preview_id"]}),
+        )
+        .unwrap();
+        for (track, clip) in [(t, answer), (solo, shadow)] {
+            assert_eq!(
+                h.project.clip(track, clip).unwrap().notes[0].start_tick + 720,
+                974
+            );
+        }
+        call_tool(&mut h, "undo", &json!({})).unwrap();
+        h.project.clip_mut(t, pickup).unwrap().muted = true;
+        assert!(call_tool(&mut h, "stage_performance", &plan(solo, shadow, copy, 1.0)).is_ok());
+    }
+
+    #[test]
+    fn cross_clip_check_uses_loop_visibility_and_the_final_combined_edits() {
+        let mut h = TestHost::default();
+        let t = h.project.add_track("Glass").unwrap();
+        let a = h.project.add_clip(t, "pickup", 0, 970).unwrap();
+        h.project.add_note(t, a, 66, 80, 0, 14).unwrap();
+        {
+            let c = h.project.clip_mut(t, a).unwrap();
+            c.looped = true;
+            c.loop_length_ticks = Some(480);
+        }
+        let b = h.project.add_clip(t, "answer", 720, 1920).unwrap();
+        h.project.add_note(t, b, 66, 100, 260, 620).unwrap();
+        let plan = json!({"feel":"tight","parts":[{"track":t,"clip_id":b,"role":"keys"}]});
+        assert!(
+            call_tool(&mut h, "stage_performance", &plan)
+                .unwrap_err()
+                .contains("overlap")
+        );
+        // The two whole cycles ending at 960 don't include the next attack.
+        h.project.clip_mut(t, a).unwrap().length_ticks = 960;
+        assert!(call_tool(&mut h, "stage_performance", &plan).is_ok());
+        let c = h.project.clip_mut(t, a).unwrap();
+        c.looped = false;
+        c.length_ticks = 1200;
+        c.notes[0].duration_ticks = 974;
+        // A single combined proposal both shortens the pickup and moves
+        // the answer to 960. It must not reject an intermediate overlap.
+        let both = json!({"feel":"tight","parts":[
+            {"track":t,"clip_id":b,"role":"keys"},
+            {"track":t,"clip_id":a,"role":"keys","articulation":"short"}]});
+        assert!(call_tool(&mut h, "stage_performance", &both).is_ok());
     }
 
     #[test]

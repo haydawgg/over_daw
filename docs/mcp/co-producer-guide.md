@@ -863,7 +863,9 @@ stage_performance({"feel":"laid_back","intensity":0.7,"seed":42,"phrase_bars":4,
 - For pitched parts, optional `articulation` keeps original gates by default.
   `short` reduces duration, `connected` extends toward the next written
   onset across small gaps and `strum` spreads a chord from low to high.
-  Edits that introduce same-pitch crossings or overlaps are rejected.
+  Edits that introduce same-pitch crossings or overlaps are rejected, including
+  against other MIDI clips on the same track and in linked copies. If a pickup
+  rings into a second clip, try less intensity or shorten its gate first.
 
 **Try just the interaction.** Each `stage_ensemble` part specifies `follow`.
 Use `lock` to move toward the nearest attack within `window_ms`,
@@ -871,7 +873,8 @@ Use `lock` to move toward the nearest attack within `window_ms`,
 toward a gap of `window_ms` before the next attack. The default window is
 35 ms. Strength defaults to 0.65. The global intensity scales edits.
 Use an unchanged leader or specify a protected kick pitch in a separate
-drum part. Leaders use written attacks in song time.
+drum part. A linked sibling of an edited part can also move the guide. Make the
+edited copy independent if the guide must stay fixed. Leaders use written attacks in song time.
 
 ```text
 stage_ensemble({"parts":[{"track":12,"clip_id":102,"role":"bass","follow":{"track":11,"clip_id":101,"pitch":36,"behavior":"leave_space","window_ms":25,"strength":0.8}}]})

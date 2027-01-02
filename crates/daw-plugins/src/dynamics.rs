@@ -101,20 +101,7 @@ impl<const AHEAD: bool> Kernel for DynamicEq<AHEAD> {
         // settings so an automated last-block frequency jump cannot crop it.
         let (f0, f1) = self.control[0].bounds(p[0]);
         let (q0, q1) = self.control[1].bounds(p[1]);
-        let clamp = |f: f32| f.max(10.).min(self.rate * 0.49);
-        let edge = clamp(f0).min(self.rate * 0.5 - clamp(f1));
-        let x = std::f64::consts::TAU * f64::from(edge) / f64::from(self.rate);
-        // For the bilinear SVF the underdamped pole radius satisfies
-        // -ln(r) >= sin(w)/(2Q); for the slower real pole, >= Q*sin(w).
-        // sin(w) = sin(x) >= x - x³/6 for the folded frequency x in [0,π/2].
-        // Use the slower damping endpoint and reserve 120 dB of decay.
-        let q_factor = if q0 < 0.5 {
-            (2. * q1).max(1. / q0)
-        } else {
-            2. * q1
-        };
-        let sin_lower = x * (1. - x * x / 6.);
-        (2. + (6. * std::f64::consts::LN_10 * f64::from(q_factor) / sin_lower).ceil()) as u32
+        Svf::ringout_frames(self.rate, (f0, f1), (q0, q1))
     }
 
     fn publish_meter(&self) -> u32 {

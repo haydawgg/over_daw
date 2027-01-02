@@ -660,3 +660,34 @@ fn type_zero_keeps_multiple_channels_and_480_ppq_expression() {
     assert_eq!(clip.control_events[1].channel, Some(2));
     assert_eq!(clip.control_events[0].kind, K::ControlChange(1));
 }
+
+#[test]
+fn guarded_phrase_allows_expression_after_the_final_protected_tick() {
+    let mut h = bare();
+    let t = h.project.add_track("Leads").unwrap();
+    let c = h
+        .project
+        .add_clip(t, "Single performance", 960, 15360)
+        .unwrap();
+    for at in [0, 4000, 8400, 12000] {
+        h.project.add_note(t, c, 65, 80, at, 500).unwrap();
+    }
+    // A point before a protected passage can be chased into its first note.
+    // In contrast, events at or after the end cannot bend earlier audio.
+    let original = h.project.clone();
+    let batch = |tick: u64| {
+        json!({
+            "dry_run":true,"keep_previous":true,"preserve":{"ranges":[[4000,6000],[7500,9000]]},
+            "actions":[{"tool":"edit_midi_expression","args":request(t,c,vec![bend(1,tick,3000)])}]
+        })
+    };
+    for local_tick in [0, 5000, 7000, 8039] {
+        let failure = call(&mut h, "batch", batch(local_tick)).unwrap_err();
+        assert!(failure.contains("protected material"), "{failure}");
+    }
+    assert_eq!(h.project, original);
+    let plan = call(&mut h, "batch", batch(8040)).unwrap();
+    assert_eq!(h.project, original);
+    apply(&mut h, &plan);
+    assert_eq!(h.project.clip(t, c).unwrap().control_events[0].tick, 8040);
+}

@@ -161,6 +161,8 @@ or trimmed data requires `discard_clip_data: true` to erase that material.
 | `apply_groove` | Align target MIDI starts to the nearest source notes. Choose `source_track`, `source_clip`, optional `source_pitch`, `window_ticks` and `strength`. Repetitions share the edited source. |
 | `mix_snapshot` | Capture or recall mixer settings in project slot A or B. Capture overwrites that slot. Preview a recall to compare mixes. |
 
+On a frozen track, `set_track_mix` can still mute, solo, rename and route the printed audio. Unfreeze first to change its volume, pan, stereo width or input trim, or to use `edit_automation` on that track. Otherwise the entire edit is rejected, including in a batch.
+
 `set_plugin_params` rejects the whole edit if any target has an enabled
 automation lane with points. This applies to track and master plug-ins,
 including built-ins in a batch. To use manual values, pass

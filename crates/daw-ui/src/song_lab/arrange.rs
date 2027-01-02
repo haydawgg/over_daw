@@ -188,6 +188,7 @@ pub(super) fn print_parts(p: &mut Project, mut next: Harmony) -> Result<(), &'st
             if !(8..=1_000_000).contains(&len) {
                 return Err("Unsupported bar length.");
             }
+            let chord = next.chords[i];
             let id = if let Some(prev) = old {
                 let id = prev.parts[part].1[i];
                 next.parts[part].1[i] = id;
@@ -216,15 +217,19 @@ pub(super) fn print_parts(p: &mut Project, mut next: Harmony) -> Result<(), &'st
                         "A player bar has custom edits. Lock that bar or detach the parts first.",
                     );
                 }
-                p.clip_mut(track, id).ok_or("Missing clip.")?.notes.clear();
+                let clip = p.clip_mut(track, id).ok_or("Missing clip.")?;
+                // A musician may rename either player independently. Only
+                // carry the generated chord label forward if it still owns it.
+                if clip.name == chord_name(prev.chords[i]) {
+                    clip.name = chord_name(chord);
+                }
+                clip.notes.clear();
                 id
             } else {
-                p.add_clip(track, "Player", at, len)
+                p.add_clip(track, chord_name(chord), at, len)
                     .ok_or("Cannot add a player clip.")?
             };
             next.parts[part].1[i] = id;
-            let chord = next.chords[i];
-            p.clip_mut(track, id).ok_or("Missing clip.")?.name = chord_name(chord);
             for (pitch, start, duration, velocity) in score(chord, part == 0, len) {
                 p.add_note(track, id, pitch, velocity, start, duration)
                     .ok_or("Unable to add notes.")?;

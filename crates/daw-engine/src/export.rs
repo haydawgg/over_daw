@@ -320,17 +320,20 @@ fn mounted_tail_frames(
     mut chains: std::collections::HashMap<u64, u64>,
     mut reported: impl FnMut(u64, &mut LoadedClapPlugin) -> Result<u32, ClapHostError>,
 ) -> Result<(u64, u64), ExportError> {
-    // The sampler's advertised tail must cover every possible input key and
-    // bend, even when this song never plays its slowest note. Keep that safe
-    // render budget, but distinguish it from silence requested by the user
-    // or budgeted by other processors. Only the sampler-only excess is trimmable.
-    let is_sampler = |p: &LoadedClapPlugin| {
-        p.plugin_id == daw_plugins::SAMPLER_ID
-            && crate::clap_host::is_builtin_bundle(Path::new(&p.bundle_path))
+    // Both built-in sample instruments report safe upper bounds, not the
+    // duration actually played: the sampler budgets for its slowest key;
+    // a rack pad's decay may outlast its entire recording. Render that full
+    // budget, but do not *write* an exactly silent suffix attributable only
+    // to these instruments. Preserve user padding and other processors' tails.
+    let has_trimmable_tail = |p: &LoadedClapPlugin| {
+        matches!(
+            p.plugin_id.as_str(),
+            daw_plugins::SAMPLER_ID | daw_plugins::DRUM_RACK_ID
+        ) && crate::clap_host::is_builtin_bundle(Path::new(&p.bundle_path))
     };
     let mut other = plugins
         .iter()
-        .any(|(_, _, p)| is_sampler(p))
+        .any(|(_, _, p)| has_trimmable_tail(p))
         .then(|| chains.clone());
     let (mut master, mut other_master) = (0, 0);
     for (id, _, plugin) in plugins {
@@ -346,7 +349,7 @@ fn mounted_tail_frames(
             chains.entry(*id).or_insert(0)
         };
         *chain = add_plugin_tail(*chain, amount, cap);
-        if !is_sampler(plugin)
+        if !has_trimmable_tail(plugin)
             && let Some(other) = &mut other
         {
             let chain = if at_master {
