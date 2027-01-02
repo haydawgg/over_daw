@@ -366,6 +366,60 @@ fn recording_stops_the_renders_and_cancel_ends_them() {
     }
 }
 
+/// A connected AI app is told that it can compare ideas in such a song, and
+/// the comparison renders them with the plug-in in place.
+#[test]
+fn ideas_compare_in_a_song_with_a_plugin_from_a_file() {
+    let Some(bundle) = with_bundle("ideas_compare_in_a_song_with_a_plugin_from_a_file") else {
+        return;
+    };
+    let mut app = DawApp::new();
+    app.coproducer.read_only = false;
+    app.project = song();
+    app.project.tracks[0]
+        .clap_effects
+        .push(plugin(&bundle, daw_plugins::DELAY_ID, "Theirs"));
+    app.project.normalize_plugin_refs();
+    let call = |app: &mut DawApp, name: &str, args: Value| {
+        daw_mcp::tools::call_tool(&mut DawAppMcpAdapter { app, ui_time: 1. }, name, &args).unwrap()
+    };
+    let context = call(&mut app, "get_overdaw_context", json!({}));
+    assert_eq!(context["access"]["native_devices_only"], false);
+    assert_eq!(context["access"]["can_compare"], true);
+    let review = context["next"]["review"].as_str().unwrap();
+    assert!(review.starts_with("audition_preview"), "{review}");
+
+    let track = app.project.tracks[0].id;
+    let clip = app.project.tracks[0].clips[0].id;
+    let ids = [40, 70].map(|velocity| {
+        let args = json!({"dry_run":true,"keep_previous":true,"actions":[{"tool":"edit_midi_notes",
+            "args":{"track":track,"clip_id":clip,"all":true,"velocity":velocity}}]});
+        call(&mut app, "batch", args)["preview_id"].clone()
+    });
+    let prepare =
+        json!({"action":"prepare","preview_id":ids[1],"compare_all":true,"matched":true,"bars":1});
+    app.audition_with(&egui::Context::default(), &prepare, |job, _| {
+        let lead = &job.project.tracks[0];
+        assert_eq!(lead.clap_effects[0].plugin_name, "Theirs");
+        daw_mcp::analysis::bounce_and_analyze_project(&job.project, None, &job.args)
+    })
+    .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let status = loop {
+        let poll = json!({"action":"status","preview_id":ids[1]});
+        let status = app
+            .audition_with(&egui::Context::default(), &poll, |_, _| unreachable!())
+            .unwrap();
+        if status["status"] != "rendering" {
+            break status;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert_eq!(status["status"], "ready", "{status}");
+    assert_eq!(status["preview_ids"], json!(ids));
+}
+
 /// Starts the song's only file plug-in as the running app would.
 fn go_live(app: &mut DawApp, slot: (u64, ClapPluginRole)) -> daw_engine::AudioEngine {
     use crate::plugin_probe::{PluginProbes, probe_key};
