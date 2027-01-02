@@ -34,7 +34,6 @@ impl Preserve {
     // spanning clips retain every gate touching a protected interval. Complex
     // sources stay indivisible so repeats, trims and takes cannot hide changes.
     fn projection(&self, mut p: Project) -> Project {
-        let protected_end = self.ranges.iter().map(|range| range[1]).max().unwrap_or(0);
         p.next_id = 0;
         // A revision starts from a proposal staged earlier. Playing or seeking
         // the song in between is listening, not an edit.
@@ -56,16 +55,16 @@ impl Preserve {
                         self.intersects(c.start_tick.saturating_add(n.start_tick), n.duration_ticks)
                     });
                     c.notes.sort_by_key(|n| n.id);
-                    // MIDI controller values are chased forward. Preserve points
-                    // before and within every guard, including ordering, but a
-                    // later point cannot change an earlier protected performance.
+                    // Preserve the points within every guard, including their
+                    // order. A later point cannot change an earlier performance,
+                    // and what earlier points leave on is compared on arrival.
                     if c.trimmed_notes.is_empty()
                         && c.trimmed_takes.is_empty()
                         && c.trimmed_control_events.is_empty()
                         && c.trim_chase_ids.is_empty()
                     {
                         c.control_events.retain(|point| {
-                            c.start_tick.saturating_add(point.tick) < protected_end
+                            self.intersects(c.start_tick.saturating_add(point.tick), 1)
                         });
                     }
                 }
@@ -81,7 +80,7 @@ impl Preserve {
         self.check(before, after).is_ok()
     }
 
-    pub(super) fn check(&self, before: &Project, after: &Project) -> Result<(), String> {
+    pub(in crate::tools) fn check(&self, before: &Project, after: &Project) -> Result<(), String> {
         if self.empty() {
             return Ok(());
         }
@@ -98,6 +97,13 @@ impl Preserve {
             return Err(crate::protocol::recovery(
                 "preservation_conflict",
                 "This proposal affects protected material, routing or global settings. Inspect linked copies and spanning clips. Choose a narrower change.",
+                Some("preserve"),
+            ));
+        }
+        if let Some(reason) = arrival::conflict(before, after, &self.ranges) {
+            return Err(crate::protocol::recovery(
+                "preservation_conflict",
+                reason,
                 Some("preserve"),
             ));
         }

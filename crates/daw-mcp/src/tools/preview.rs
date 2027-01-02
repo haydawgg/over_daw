@@ -1,6 +1,7 @@
 //! One active batch with opt-in alternatives. The project shares unchanged tracks
 //! with history, and the resolved result survives catalog and selection changes.
 use super::*;
+mod arrival;
 mod combine;
 pub(super) mod constraints;
 pub use constraints::Preserve;
