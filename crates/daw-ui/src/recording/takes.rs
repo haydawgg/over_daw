@@ -13,6 +13,24 @@ pub(super) fn replaced_text(replaced: daw_core::ReplacedClips) -> String {
     }
 }
 
+/// How many versions `track` has.
+pub(super) fn version_count(project: &Project, track: u64) -> usize {
+    let track = project.track(track);
+    track.map_or(0, |t| t.take_versions.saved.len())
+}
+
+/// Status suffix for a comp that was kept as a version, now that `track` has
+/// more than the `before` ones.
+pub(super) fn kept_text(project: &Project, track: u64, before: usize) -> String {
+    project
+        .track(track)
+        .filter(|t| t.take_versions.saved.len() > before)
+        .and_then(|t| t.take_versions.saved.last())
+        .map_or_else(String::new, |version| {
+            format!("; what you had is kept as version “{}”", version.name)
+        })
+}
+
 impl DawApp {
     /// Writes `samples` to a WAV file and places them as an audio clip at
     /// `start_tick`. With `forced_path` the picker already confirmed the
@@ -187,12 +205,7 @@ impl DawApp {
                 clip.offset_secs = *take_offsets.last().unwrap_or(&0.0);
             }
         }
-        let versions = |project: &Project| {
-            project
-                .track(track_id)
-                .map_or(0, |t| t.take_versions.saved.len())
-        };
-        let kept = versions(&self.project);
+        let versions = version_count(&self.project, track_id);
         let mut replaced = self.project.replace_audio_under(track_id, clip_id);
         if let Some(pickup) = pickup {
             if let Some(clip) = self.project.audio_clip_mut(track_id, pickup) {
@@ -206,15 +219,7 @@ impl DawApp {
             replaced.stacked_takes += under.stacked_takes;
             replaced.muted += under.muted;
         }
-        let mut replaced = replaced_text(replaced);
-        if versions(&self.project) > kept
-            && let Some(version) = self
-                .project
-                .track(track_id)
-                .and_then(|t| t.take_versions.saved.last())
-        {
-            replaced += &format!("; what you had is kept as version “{}”", version.name);
-        }
+        let replaced = replaced_text(replaced) + &kept_text(&self.project, track_id, versions);
         self.audio_cache.insert(path, decoded);
         self.selected_track_id = Some(track_id);
         self.selected_clip = Some(SelectedClip::Audio(clip_id));

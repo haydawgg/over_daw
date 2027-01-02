@@ -187,6 +187,29 @@ impl Project {
                 moved.sort_by_key(|x| x.start_tick);
                 moved
             });
+            row.change_version_midi(|mut clips| {
+                for cut in [a, b, c] {
+                    clips = clips
+                        .into_iter()
+                        .flat_map(|x| {
+                            let inside = x.start_tick < cut
+                                && cut < x.start_tick.saturating_add(x.length_ticks);
+                            let halves = inside.then(|| {
+                                Self::split_midi_at(&mut allocate, &x, cut - x.start_tick)
+                            });
+                            match halves.flatten() {
+                                Some((left, right)) => vec![left, right],
+                                None => vec![x],
+                            }
+                        })
+                        .collect();
+                }
+                for x in &mut clips {
+                    x.start_tick = shift(x.start_tick);
+                }
+                clips.sort_by_key(|x| x.start_tick);
+                clips
+            });
             draft.next_id = next_id;
         }
         let lane = |l: &mut AutomationLane| {

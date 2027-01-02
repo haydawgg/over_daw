@@ -153,6 +153,19 @@ pub struct MidiTake {
     pub control_events: Vec<MidiControlPoint>,
 }
 
+/// Which MIDI recording a clip or take was cut from, and where the clip
+/// begins in it. This is for MIDI what file and offset are for audio: notes
+/// change when they are edited, so they cannot say which take they are.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MidiSource {
+    /// Zero while unknown, as in takes recorded by OverDAW 1.4 and earlier.
+    pub id: u64,
+    /// Ticks from the start of the recording to the clip's content start
+    /// ([`Clip::content_start`]). Negative in front of the recording.
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub start: i64,
+}
+
 /// One alternate recorded pass of an audio clip: a window into a source file
 /// (loop passes share one continuous WAV with different offsets).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -206,6 +219,10 @@ pub struct Clip {
     pub takes: Vec<MidiTake>,
     #[serde(default)]
     pub active_take: usize,
+    /// Where the takes come from, in the order of `takes`. Without takes, at
+    /// most one: where the clip itself comes from. See [`Clip::source`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<MidiSource>,
     /// Muted clips stay on the timeline but produce no playback.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub muted: bool,
@@ -528,6 +545,57 @@ impl Clip {
         true
     }
 
+    /// The song tick where the content starts, hidden front included.
+    #[must_use]
+    pub fn content_start(&self) -> i64 {
+        self.start_tick as i64 - self.offset_ticks as i64
+    }
+
+    /// Where take `index` comes from, or the clip itself when it has no
+    /// takes. Its ID is zero when that is not known. A clip that was never
+    /// cut is its own recording, named by its own ID.
+    #[must_use]
+    pub fn source(&self, index: usize) -> MidiSource {
+        match (self.takes.is_empty(), &self.sources[..]) {
+            (true, [only]) if only.id != 0 => *only,
+            (true, _) => MidiSource {
+                id: self.id,
+                start: 0,
+            },
+            (false, sources) => sources.get(index).copied().unwrap_or_default(),
+        }
+    }
+
+    /// Notes that the content now starts `ticks` later in its recordings.
+    pub(super) fn advance_sources(&mut self, ticks: i64) {
+        if ticks == 0 {
+            return;
+        }
+        if self.takes.is_empty() {
+            self.sources = vec![self.source(0)];
+        } else {
+            self.sources.resize(self.takes.len(), MidiSource::default());
+        }
+        for source in &mut self.sources {
+            source.start = source.start.saturating_add(ticks);
+        }
+    }
+
+    /// Forgets every take but the playing one.
+    pub fn flatten_takes(&mut self) {
+        if self.takes.is_empty() {
+            return;
+        }
+        let playing = self.source(self.active_take);
+        self.sources.clear();
+        if playing.id != 0 {
+            self.sources.push(playing);
+        }
+        self.trimmed_takes.clear();
+        self.takes.clear();
+        self.active_take = 0;
+    }
+
     /// Assigns fresh IDs while keeping the two pieces of a note crossing the trim boundary linked.
     /// Controller points get fresh IDs from the same allocation.
     pub fn reassign_note_ids(&mut self, mut allocate: impl FnMut() -> u64) {
@@ -632,6 +700,8 @@ impl Clip {
             .offset_ticks
             .saturating_add(next.saturating_sub(self.start_tick))
             .saturating_sub(shift);
+        // Silence put in front moves where the content starts.
+        self.advance_sources(-i64::try_from(leading_silence).unwrap_or(i64::MAX));
         let trim = MidiTrim {
             old_offset: self.offset_ticks,
             offset,
@@ -771,6 +841,10 @@ fn is_zero_i8(value: &i8) -> bool {
 
 fn is_zero_f32(value: &f32) -> bool {
     *value == 0.0
+}
+
+fn is_zero_i64(value: &i64) -> bool {
+    *value == 0
 }
 
 fn is_zero_u64(value: &u64) -> bool {

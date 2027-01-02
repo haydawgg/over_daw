@@ -63,6 +63,8 @@ impl Versions {
                     || old.id == new.id
                         && old.take_versions == new.take_versions
                         && old.audio_clips == new.audio_clips
+                        && old.clips == new.clips
+                        && old.midi_output_channel == new.midi_output_channel
             })
         {
             return known.playing;
@@ -87,7 +89,7 @@ impl Versions {
 
 /// Whether the take lanes of `track` start with the versions row.
 pub(super) fn has_row(track: &Track) -> bool {
-    track.audio_clips.iter().any(|c| c.takes.len() > 1)
+    track.has_take_choice()
 }
 
 /// Height of the expanded take lanes of `track`.
@@ -210,7 +212,7 @@ pub(super) fn version_menu(
         .on_disabled_hover_text(if unchanged {
             "This version already has what plays now"
         } else {
-            "Versions need an audio clip with two or more takes"
+            "Versions need a clip with two or more takes"
         })
         .clicked()
     {
@@ -220,7 +222,7 @@ pub(super) fn version_menu(
     action
 }
 
-const SAVE_HINT: &str = "Remember which take plays where, with its edits, fades and levels";
+const SAVE_HINT: &str = "Remember which take plays where, with its edits, as it sounds now";
 
 fn play_hint(name: &str, changed: bool) -> String {
     if changed {
@@ -591,7 +593,12 @@ impl TimelineView {
             VersionAction::Switch(id, missing) => {
                 let name = name_of(project, id);
                 let unsaved = !matches!(self.versions.playing(project, track), Some((_, false)));
-                let before = project.track(track).map(|t| t.audio_clips.clone());
+                let clips = |project: &Project| {
+                    project
+                        .track(track)
+                        .map(|t| (t.audio_clips.clone(), t.clips.clone()))
+                };
+                let before = clips(project);
                 let result = project
                     .switch_take_version(track, id, |file| missing.iter().any(|m| m == file));
                 let bars = |start, end| bars(project, start, end);
@@ -599,6 +606,7 @@ impl TimelineView {
                     Ok(done) => {
                         out.discrete_edited = true;
                         out.audio_clips_dirty = true;
+                        out.sequence_dirty = true;
                         let mut text = format!("“{track_name}” plays version {name}");
                         for (start, end) in done.brought_back.into_iter().take(3) {
                             text +=
@@ -609,9 +617,9 @@ impl TimelineView {
                             1 => text += "; 1 newer clip in its place was muted",
                             n => text += &format!("; {n} newer clips in its place were muted"),
                         }
-                        if unsaved
-                            && before.as_ref() != project.track(track).map(|t| &t.audio_clips)
-                        {
+                        if let Some(kept) = done.kept {
+                            text += &format!(". What you had is kept as version “{kept}”");
+                        } else if unsaved && before != clips(project) {
                             text += ". Undo brings back what was playing";
                         }
                         text

@@ -106,6 +106,56 @@ fn joined_takes(pieces: &[AudioClip], at: u64, tempo: &TempoMap) -> Option<Vec<A
     })
 }
 
+/// How an earlier recording joins the take list of a new one.
+struct StackedTakes {
+    takes: Vec<MidiTake>,
+    sources: Vec<MidiSource>,
+    color: Option<u8>,
+}
+
+impl StackedTakes {
+    /// The takes of one clip that starts with the new one.
+    fn of_clip(old: Clip) -> Self {
+        let sources = (0..old.takes.len().max(1)).map(|i| old.source(i)).collect();
+        let mut takes = old.takes;
+        if takes.is_empty() {
+            takes.push(MidiTake {
+                name: numbered(0),
+                ..MidiTake::default()
+            });
+        }
+        let active = old.active_take.min(takes.len() - 1);
+        takes[active].notes = old.notes;
+        takes[active].control_events = old.control_events;
+        Self {
+            takes,
+            sources,
+            color: old.color,
+        }
+    }
+
+    /// The takes of a comp, which is several clips cut from the same takes,
+    /// put together again between `start` and `end`.
+    fn of_comp(pieces: &[Clip], start: u64, end: u64, allocate: &mut impl FnMut() -> u64) -> Self {
+        let mut stacked = Self {
+            takes: Vec::new(),
+            sources: Vec::new(),
+            color: pieces
+                .iter()
+                .min_by_key(|c| c.start_tick)
+                .and_then(|c| c.color),
+        };
+        for JoinedTake { source, take } in
+            joined_midi_takes(pieces, start..end, &HashSet::new(), allocate)
+        {
+            stacked.sources.push(source);
+            stacked.takes.push(take);
+        }
+        rename_doubles(&mut stacked.takes);
+        stacked
+    }
+}
+
 impl Clip {
     /// Whether a `MidiTake` (visible notes and controllers) describes this
     /// clip completely, with nothing hidden behind a trimmed edge.
@@ -126,7 +176,104 @@ impl Clip {
     }
 }
 
+/// Where an overdub over several clips went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverdubbedComp {
+    /// There is no comp under it.
+    NoComp,
+    /// Some of it was played where the comp has no clip. Nothing changed.
+    Outside,
+    /// Into the clips of the comp, this one first.
+    Into(u64),
+}
+
 impl Project {
+    /// Adds notes and controllers, in song ticks, to the clips of a MIDI comp
+    /// where they were played during `window`. A note held from one clip into
+    /// the next is cut there, as comping does.
+    pub fn overdub_midi_comp(
+        &mut self,
+        track_id: u64,
+        window: (u64, u64),
+        notes: &[MidiNote],
+        points: &[MidiControlPoint],
+    ) -> OverdubbedComp {
+        let Some(track) = self.track(track_id).filter(|t| !t.is_frozen()) else {
+            return OverdubbedComp::NoComp;
+        };
+        let end = |c: &Clip| c.start_tick.saturating_add(c.length_ticks);
+        let mut pieces: Vec<(u64, u64, u64)> = track
+            .clips
+            .iter()
+            .filter(|c| !c.muted && c.pattern.is_none() && !c.looped && c.takes.len() > 1)
+            .filter(|c| c.start_tick < window.1 && window.0 < end(c))
+            .map(|c| (c.start_tick, end(c), c.id))
+            .collect();
+        pieces.sort_unstable();
+        if pieces.len() < 2 || pieces.windows(2).any(|p| p[1].0 < p[0].1) {
+            return OverdubbedComp::NoComp;
+        }
+        let piece_at = |tick: u64| pieces.iter().find(|(a, b, _)| (*a..*b).contains(&tick));
+        let mut parts: Vec<(u64, MidiNote)> = Vec::new();
+        for note in notes {
+            let (mut from, to) = (note.start_tick, note.end_tick());
+            while from < to {
+                let Some(&(start, end, clip)) = piece_at(from) else {
+                    return OverdubbedComp::Outside;
+                };
+                let until = to.min(end);
+                parts.push((
+                    clip,
+                    MidiNote {
+                        start_tick: from - start,
+                        duration_ticks: until - from,
+                        ..*note
+                    },
+                ));
+                from = until;
+            }
+        }
+        if points.iter().any(|p| piece_at(p.tick).is_none()) {
+            return OverdubbedComp::Outside;
+        }
+        let first = parts
+            .iter()
+            .map(|(clip, _)| *clip)
+            .chain(points.iter().filter_map(|p| Some(piece_at(p.tick)?.2)))
+            .min_by_key(|clip| pieces.iter().position(|p| p.2 == *clip));
+        let Some(first) = first else {
+            return OverdubbedComp::NoComp;
+        };
+        let points: Vec<(u64, MidiControlPoint)> = points
+            .iter()
+            .filter_map(|p| {
+                let &(start, _, clip) = piece_at(p.tick)?;
+                let tick = p.tick - start;
+                Some((clip, MidiControlPoint { tick, ..*p }))
+            })
+            .collect();
+        for (clip, n) in parts {
+            self.add_note_with_channel(
+                track_id,
+                clip,
+                n.pitch,
+                n.velocity,
+                n.start_tick,
+                n.duration_ticks,
+                n.channel,
+            );
+        }
+        for (clip, p) in points {
+            self.add_control_point_with_channel(track_id, clip, p.kind, p.tick, p.value, p.channel);
+        }
+        for &(_, _, clip) in &pieces {
+            if let Some(clip) = self.clip_mut(track_id, clip) {
+                clip.notes.sort_by_key(|n| (n.start_tick, n.pitch));
+            }
+        }
+        OverdubbedComp::Into(first)
+    }
+
     /// Makes the just-recorded audio clip `clip_id` replace the audible audio
     /// clips it covers. Clips crossing its edges are cut there and keep
     /// playing outside it. An earlier recording that starts with the new one
@@ -276,6 +423,8 @@ impl Project {
     /// absolute span actually performed: the new clip is padded to whole bars,
     /// so notes already in that padding are copied into the new take rather
     /// than silenced. Step patterns are a separate layer and keep playing.
+    /// A comp made of several clips joins the take list as a single clip does,
+    /// and is kept as a version, so its choices are not lost.
     pub fn replace_midi_under(
         &mut self,
         track_id: u64,
@@ -283,6 +432,9 @@ impl Project {
         recorded: (u64, u64),
     ) -> ReplacedClips {
         let mut result = ReplacedClips::default();
+        self.name_midi_recordings(&[track_id]);
+        // Cutting strikes held notes again, so a comp is kept uncut.
+        let uncut = self.clone();
         let Some(new) = self.clip(track_id, clip_id) else {
             return result;
         };
@@ -308,6 +460,39 @@ impl Project {
                 }
             }
         }
+        // Recorded over a comp: whether it could be kept.
+        let is_comp = |t: &Track| {
+            let covered = || {
+                t.clips
+                    .iter()
+                    .filter(|c| replaceable(c) && c.start_tick >= start && c.start_tick < end)
+            };
+            let alone = covered().count() == 1
+                && covered().all(|c| c.start_tick == start && c.is_plain_take());
+            !alone && covered().any(|c| c.takes.len() > 1)
+        };
+        let comp_kept = self
+            .track(track_id)
+            .is_some_and(|t| !t.is_frozen() && is_comp(t))
+            && {
+                let mut kept = uncut;
+                let takes = kept.track(track_id).map_or(0, |t| {
+                    let under = t.clips.iter().filter(|c| {
+                        replaceable(c)
+                            && c.start_tick < end
+                            && start < c.start_tick.saturating_add(c.length_ticks)
+                    });
+                    under.map(|c| c.takes.len()).max().unwrap_or(0)
+                });
+                let done = kept.keep_comp_before_take(track_id, clip_id, takes + 1);
+                let versions = kept.track(track_id).map(|t| t.take_versions.clone());
+                if done && let (Some(track), Some(versions)) = (self.track_mut(track_id), versions)
+                {
+                    track.take_versions = versions;
+                }
+                self.next_id = self.next_id.max(kept.next_id);
+                done
+            };
         let mut next_id = self.next_id.max(1);
         let mut allocate = || {
             let id = next_id;
@@ -384,11 +569,16 @@ impl Project {
         }
 
         let stack = match &covered[..] {
-            [old] if old.start_tick == start && old.is_plain_take() => Some(old.clone()),
+            [old] if old.start_tick == start && old.is_plain_take() => {
+                Some(StackedTakes::of_clip(old.clone()))
+            }
+            pieces if comp_kept => Some(StackedTakes::of_comp(pieces, start, end, &mut allocate)),
             _ => None,
         };
-        if let Some(old) = &stack {
-            track.clips.retain(|c| c.id != old.id);
+        if stack.is_some() {
+            track
+                .clips
+                .retain(|c| covered.iter().all(|old| old.id != c.id));
         } else {
             for clip in &mut track.clips {
                 if covered.iter().any(|old| old.id == clip.id) {
@@ -407,17 +597,14 @@ impl Project {
                 active.control_events = new.control_events.clone();
             }
             if let Some(old) = stack {
-                let mut takes = old.takes;
-                if takes.is_empty() {
-                    takes.push(MidiTake {
-                        name: numbered(0),
-                        ..MidiTake::default()
-                    });
-                }
-                let active = old.active_take.min(takes.len() - 1);
-                takes[active].notes = old.notes;
-                takes[active].control_events = old.control_events;
+                let StackedTakes {
+                    mut takes,
+                    mut sources,
+                    color,
+                } = old;
                 result.stacked_takes = takes.len();
+                sources.resize(takes.len(), MidiSource::default());
+                sources.extend((0..new.takes.len().max(1)).map(|i| new.source(i)));
                 if new.takes.is_empty() {
                     new.takes.push(MidiTake {
                         name: String::new(),
@@ -432,7 +619,8 @@ impl Project {
                     takes.push(take);
                 }
                 new.takes = takes;
-                new.color = old.color;
+                new.sources = sources;
+                new.color = color;
             }
         }
         self.next_id = next_id;

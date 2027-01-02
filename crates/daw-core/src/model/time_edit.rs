@@ -61,7 +61,7 @@ impl Project {
     /// refused before anything mutates.
     fn loop_edit_refused(&self, start_tick: u64, end_tick: u64) -> bool {
         for track in &self.tracks {
-            for clip in &track.clips {
+            for clip in track.clips.iter().chain(track.version_midi()) {
                 if !clip.looped
                     || clip.start_tick >= end_tick
                     || clip.start_tick.saturating_add(clip.length_ticks) <= start_tick
@@ -86,6 +86,161 @@ impl Project {
             }
         }
         false
+    }
+
+    /// `clips` with `length_ticks` of silence put in at `at_tick`. Adds the
+    /// clips it had to cut to `split`.
+    fn midi_after_insert(
+        clips: Vec<Clip>,
+        at_tick: u64,
+        length_ticks: u64,
+        split: &mut Vec<u64>,
+        allocate: &mut impl FnMut() -> u64,
+    ) -> Vec<Clip> {
+        let mut out = Vec::new();
+        for clip in clips {
+            let end = clip.start_tick.saturating_add(clip.length_ticks);
+            if end <= at_tick {
+                out.push(clip);
+            } else if clip.start_tick >= at_tick {
+                let mut clip = clip;
+                clip.start_tick = clip.start_tick.saturating_add(length_ticks);
+                out.push(clip);
+            } else {
+                let Some((left, right)) =
+                    Self::split_midi_at(allocate, &clip, at_tick - clip.start_tick)
+                else {
+                    // Preflight refused this edit; keep the clip intact.
+                    out.push(clip);
+                    continue;
+                };
+                split.push(left.id);
+                out.push(left);
+                let mut right = right;
+                right.start_tick = right.start_tick.saturating_add(length_ticks);
+                out.push(right);
+            }
+        }
+        out
+    }
+
+    /// `clips` without what `range` held, closed up.
+    fn midi_after_delete(
+        clips: Vec<Clip>,
+        range: std::ops::Range<u64>,
+        allocate: &mut impl FnMut() -> u64,
+    ) -> Vec<Clip> {
+        let (start_tick, end_tick) = (range.start, range.end);
+        let removed = end_tick - start_tick;
+        let mut out = Vec::new();
+        for clip in clips {
+            let clip_end = clip.start_tick.saturating_add(clip.length_ticks);
+            if clip_end <= start_tick {
+                out.push(clip);
+                continue;
+            }
+            if clip.start_tick >= end_tick {
+                let mut clip = clip;
+                clip.start_tick -= removed;
+                out.push(clip);
+                continue;
+            }
+            // Overlapping the deleted range: keep the surviving edges.
+            // Looped patterns are materialised first so later cycles
+            // survive the ripple exactly as played.
+            let mut clip = clip;
+            if !clip.materialize_loop(allocate) {
+                debug_assert!(false, "loop preflight must prevent this");
+                out.push(clip);
+                continue;
+            }
+            if clip.start_tick < start_tick {
+                let cut = start_tick - clip.start_tick;
+                let mut left = clip.clone();
+                left.length_ticks = cut;
+                left.notes = Self::notes_in_range(&clip.notes, 0, cut);
+                left.control_events = Self::controls_in_range(&clip.control_events, 0, cut);
+                left.takes = clip
+                    .takes
+                    .iter()
+                    .map(|take| MidiTake {
+                        name: take.name.clone(),
+                        notes: Self::notes_in_range(&take.notes, 0, cut),
+                        control_events: Self::controls_in_range(&take.control_events, 0, cut),
+                    })
+                    .collect();
+                left.active_take = if left.takes.is_empty() {
+                    0
+                } else {
+                    clip.active_take.min(left.takes.len() - 1)
+                };
+                left.looped = false;
+                left.loop_length_ticks = None;
+                out.push(left);
+            }
+            if clip_end > end_tick {
+                let cut = end_tick - clip.start_tick;
+                let mut right = clip.clone();
+                right.advance_sources(clip.offset_ticks.saturating_add(cut) as i64);
+                if clip.start_tick >= start_tick {
+                    // No left survivor: the right part keeps the clip ID.
+                } else {
+                    right.id = allocate();
+                }
+                right.start_tick = end_tick - removed;
+                right.length_ticks = clip_end - end_tick;
+                right.notes = Self::notes_in_range(&clip.notes, cut, clip.length_ticks);
+                if clip.start_tick < start_tick {
+                    for note in &mut right.notes {
+                        note.id = allocate();
+                    }
+                }
+                right.control_events =
+                    Self::controls_in_range(&clip.control_events, cut, clip.length_ticks);
+                if clip.start_tick < start_tick {
+                    for point in &mut right.control_events {
+                        point.id = allocate();
+                    }
+                }
+                right.trimmed_notes.clear();
+                right.trimmed_control_events.clear();
+                right.trim_chase_ids.clear();
+                right.trimmed_takes.clear();
+                right.takes = clip
+                    .takes
+                    .iter()
+                    .map(|take| MidiTake {
+                        name: take.name.clone(),
+                        notes: Self::notes_in_range(&take.notes, cut, clip.length_ticks),
+                        control_events: Self::controls_in_range(
+                            &take.control_events,
+                            cut,
+                            clip.length_ticks,
+                        ),
+                    })
+                    .collect();
+                if clip.start_tick < start_tick {
+                    for take in &mut right.takes {
+                        for note in &mut take.notes {
+                            note.id = allocate();
+                        }
+                        for point in &mut take.control_events {
+                            point.id = allocate();
+                        }
+                    }
+                }
+                right.active_take = if right.takes.is_empty() {
+                    0
+                } else {
+                    clip.active_take.min(right.takes.len() - 1)
+                };
+                right.offset_ticks = 0;
+                right.looped = false;
+                right.loop_length_ticks = None;
+                out.push(right);
+            }
+        }
+        out
     }
 
     /// `clips` with `length_ticks` of silence put in at `at_tick`.
@@ -200,31 +355,18 @@ impl Project {
             };
             let track = &mut *self.tracks[track_idx];
 
-            let mut clips = Vec::new();
-            for clip in std::mem::take(&mut track.clips) {
-                let end = clip.start_tick.saturating_add(clip.length_ticks);
-                if end <= at_tick {
-                    clips.push(clip);
-                } else if clip.start_tick >= at_tick {
-                    let mut clip = clip;
-                    clip.start_tick = clip.start_tick.saturating_add(length_ticks);
-                    clips.push(clip);
-                } else {
-                    let Some((left, right)) =
-                        Self::split_midi_at(&mut allocate, &clip, at_tick - clip.start_tick)
-                    else {
-                        // Preflight refused this edit; keep the clip intact.
-                        clips.push(clip);
-                        continue;
-                    };
-                    split.push(left.id);
-                    clips.push(left);
-                    let mut right = right;
-                    right.start_tick = right.start_tick.saturating_add(length_ticks);
-                    clips.push(right);
-                }
-            }
-            track.clips = clips;
+            let clips = std::mem::take(&mut track.clips);
+            track.clips =
+                Self::midi_after_insert(clips, at_tick, length_ticks, &mut split, &mut allocate);
+            track.change_version_midi(|clips| {
+                Self::midi_after_insert(
+                    clips,
+                    at_tick,
+                    length_ticks,
+                    &mut Vec::new(),
+                    &mut allocate,
+                )
+            });
 
             track.change_audio_clips(|clips| {
                 Self::audio_after_insert(clips, at_tick, length_ticks, &tempo, &mut allocate)
@@ -375,114 +517,11 @@ impl Project {
             };
             let track = &mut *self.tracks[track_idx];
 
-            let mut clips = Vec::new();
-            for clip in std::mem::take(&mut track.clips) {
-                let clip_end = clip.start_tick.saturating_add(clip.length_ticks);
-                if clip_end <= start_tick {
-                    clips.push(clip);
-                    continue;
-                }
-                if clip.start_tick >= end_tick {
-                    let mut clip = clip;
-                    clip.start_tick -= removed;
-                    clips.push(clip);
-                    continue;
-                }
-                // Overlapping the deleted range: keep the surviving edges.
-                // Looped patterns are materialised first so later cycles
-                // survive the ripple exactly as played.
-                let mut clip = clip;
-                if !clip.materialize_loop(&mut allocate) {
-                    debug_assert!(false, "loop preflight must prevent this");
-                    clips.push(clip);
-                    continue;
-                }
-                if clip.start_tick < start_tick {
-                    let cut = start_tick - clip.start_tick;
-                    let mut left = clip.clone();
-                    left.length_ticks = cut;
-                    left.notes = Self::notes_in_range(&clip.notes, 0, cut);
-                    left.control_events = Self::controls_in_range(&clip.control_events, 0, cut);
-                    left.takes = clip
-                        .takes
-                        .iter()
-                        .map(|take| MidiTake {
-                            name: take.name.clone(),
-                            notes: Self::notes_in_range(&take.notes, 0, cut),
-                            control_events: Self::controls_in_range(&take.control_events, 0, cut),
-                        })
-                        .collect();
-                    left.active_take = if left.takes.is_empty() {
-                        0
-                    } else {
-                        clip.active_take.min(left.takes.len() - 1)
-                    };
-                    left.looped = false;
-                    left.loop_length_ticks = None;
-                    clips.push(left);
-                }
-                if clip_end > end_tick {
-                    let cut = end_tick - clip.start_tick;
-                    let mut right = clip.clone();
-                    if clip.start_tick >= start_tick {
-                        // No left survivor: the right part keeps the clip ID.
-                    } else {
-                        right.id = allocate();
-                    }
-                    right.start_tick = end_tick - removed;
-                    right.length_ticks = clip_end - end_tick;
-                    right.notes = Self::notes_in_range(&clip.notes, cut, clip.length_ticks);
-                    if clip.start_tick < start_tick {
-                        for note in &mut right.notes {
-                            note.id = allocate();
-                        }
-                    }
-                    right.control_events =
-                        Self::controls_in_range(&clip.control_events, cut, clip.length_ticks);
-                    if clip.start_tick < start_tick {
-                        for point in &mut right.control_events {
-                            point.id = allocate();
-                        }
-                    }
-                    right.trimmed_notes.clear();
-                    right.trimmed_control_events.clear();
-                    right.trim_chase_ids.clear();
-                    right.trimmed_takes.clear();
-                    right.takes = clip
-                        .takes
-                        .iter()
-                        .map(|take| MidiTake {
-                            name: take.name.clone(),
-                            notes: Self::notes_in_range(&take.notes, cut, clip.length_ticks),
-                            control_events: Self::controls_in_range(
-                                &take.control_events,
-                                cut,
-                                clip.length_ticks,
-                            ),
-                        })
-                        .collect();
-                    if clip.start_tick < start_tick {
-                        for take in &mut right.takes {
-                            for note in &mut take.notes {
-                                note.id = allocate();
-                            }
-                            for point in &mut take.control_events {
-                                point.id = allocate();
-                            }
-                        }
-                    }
-                    right.active_take = if right.takes.is_empty() {
-                        0
-                    } else {
-                        clip.active_take.min(right.takes.len() - 1)
-                    };
-                    right.offset_ticks = 0;
-                    right.looped = false;
-                    right.loop_length_ticks = None;
-                    clips.push(right);
-                }
-            }
-            track.clips = clips;
+            let clips = std::mem::take(&mut track.clips);
+            track.clips = Self::midi_after_delete(clips, start_tick..end_tick, &mut allocate);
+            track.change_version_midi(|clips| {
+                Self::midi_after_delete(clips, start_tick..end_tick, &mut allocate)
+            });
 
             track.change_audio_clips(|clips| {
                 Self::audio_after_delete(
@@ -728,6 +767,7 @@ impl Project {
                     debug_assert!(false, "loop preflight must prevent this");
                     continue;
                 }
+                copy.advance_sources(from as i64 - clip.content_start());
                 copy.id = 0;
                 copy.start_tick = shift(from);
                 copy.length_ticks = to - from;

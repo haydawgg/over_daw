@@ -441,6 +441,43 @@ impl Project {
             for clip in track.version_clips_mut() {
                 time.move_audio(clip);
             }
+            // A version stays where the part it is a version of is.
+            let stay: Vec<(u64, bool)> = track
+                .clips
+                .iter()
+                .flat_map(|c| {
+                    let takes = 0..c.takes.len().max(1);
+                    let stays = on_bars.contains(&c.id);
+                    takes.map(move |i| (c.source(i).id, stays))
+                })
+                .collect();
+            let phrases: HashSet<u64> = track
+                .take_versions
+                .saved
+                .iter()
+                .flat_map(|v| v.phrases.iter().flat_map(|p| &p.clips))
+                .copied()
+                .collect();
+            track.change_version_midi(|mut clips| {
+                for clip in &mut clips {
+                    let now = (0..clip.takes.len().max(1)).find_map(|i| {
+                        let id = clip.source(i).id;
+                        stay.iter().find(|(other, _)| *other == id && id != 0)
+                    });
+                    let stays = now.map_or_else(
+                        || {
+                            plan.others == OtherParts::OnBars
+                                || clip.looped
+                                || phrases.contains(&clip.id)
+                        },
+                        |(_, stays)| *stays,
+                    );
+                    if !stays {
+                        time.move_midi(clip);
+                    }
+                }
+                clips
+            });
             for clip in &mut track.clips {
                 if !on_bars.contains(&clip.id) {
                     time.move_midi(clip);
@@ -761,6 +798,9 @@ impl Moments<'_> {
         for take in &mut clip.trimmed_takes {
             notes(&mut take.notes, &hidden);
             controls(&mut take.control_events, &hidden);
+        }
+        for source in &mut clip.sources {
+            source.start = new_origin - self.tick_before(origin - source.start);
         }
         clip.offset_ticks = hidden(clip.offset_ticks);
         clip.start_tick = start;

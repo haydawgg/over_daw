@@ -293,6 +293,9 @@ impl Project {
                         max_id = max_id.max(point.id);
                     }
                 }
+                for source in &clip.sources {
+                    max_id = max_id.max(source.id);
+                }
             }
             for audio_clip in track.media_clips() {
                 max_id = max_id.max(audio_clip.id);
@@ -1019,6 +1022,13 @@ fn repair_track(
         for clip in track.version_clips_mut() {
             repair_audio_clip(clip, &mut IdRepairer::default(), loaded_format, tempo);
         }
+        track.change_version_midi(|mut clips| {
+            for clip in &mut clips {
+                repair_midi_clip(clip, &mut IdRepairer::default());
+                clip.pattern = None;
+            }
+            clips
+        });
         track.take_versions.tidy();
     }
     counts.orphan_param_lanes += repair_track_plugins(track);
@@ -1256,6 +1266,7 @@ fn repair_midi_clip(clip: &mut Clip, ids: &mut IdRepairer) {
     clip.active_take = clip.active_take.min(clip.takes.len().saturating_sub(1));
     let active = clip.active_take;
     clip.trimmed_takes.truncate(clip.takes.len());
+    clip.sources.truncate(clip.takes.len().max(1));
     if let Some(prefix) = clip.trimmed_takes.get_mut(active) {
         *prefix = MidiTake::default();
     }

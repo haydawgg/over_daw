@@ -236,6 +236,7 @@ impl Project {
         let full_takes = full.takes.clone();
 
         let mut right = full;
+        right.advance_sources((clip.offset_ticks.saturating_add(cut)) as i64);
         right.id = allocate();
         right.start_tick = clip.start_tick.saturating_add(cut);
         right.length_ticks = original_length - cut;

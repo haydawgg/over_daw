@@ -21,7 +21,7 @@ Links are the arrangement's linked phrases, described in [Using OverDAW](../usin
 
 ## Third pass · recording
 
-Saved take choices are no longer in Song Lab. They are versions on the track now, above its take lanes; [Using OverDAW](../using-overdaw.md#versions-of-a-vocal) explains them. A song saved with the first prototype's comps gets them as versions when it opens.
+Saved take choices are no longer in Song Lab. They are versions on the track now, above its take lanes; [Using OverDAW](../using-overdaw.md#versions-of-a-part) explains them. A song saved with the first prototype's comps gets them as versions when it opens.
 
 - **Tempo** opens **Tempo from Recording** for the selected take, the same window as **Clip → Set Tempo from Recording…**. Try a take of your own played without a click, with a pickup, a pause or a tempo that drifts. Listen with clicks, fix a beat, set the tempo and then play the metronome against it. Linked phrases and parts from the chord lane stay on their bars. `docs/using-overdaw.md` has the steps.
 - **Pitch** works best on an isolated, sustained voice. Detect notes, select one by time and pitch, adjust centering and optionally shift by up to two semitones. Apply and compare the boundaries with Undo. The tuner estimates median pitch over a stable region. OverDAW splits the clip and uses its spectral shift on the middle slice. Listen for consonant, vibrato, formant and split artifacts. This first pass handles a single correction per scan.

@@ -708,11 +708,38 @@ impl Track {
         versions.tidy();
     }
 
+    /// MIDI clips inside the saved take versions.
+    pub fn version_midi(&self) -> impl Iterator<Item = &Clip> {
+        self.take_versions.saved.iter().flat_map(|v| &v.midi)
+    }
+
+    /// [`Self::change_version_clips`] for the MIDI clips.
+    pub(super) fn change_version_midi(&mut self, mut change: impl FnMut(Vec<Clip>) -> Vec<Clip>) {
+        if self.version_midi().next().is_none() {
+            return;
+        }
+        let versions = &mut *self.take_versions;
+        for version in &mut versions.saved {
+            version.midi = change(std::mem::take(&mut version.midi));
+        }
+        versions.tidy();
+    }
+
+    /// Whether any clip, audio or MIDI, offers two or more takes.
+    #[must_use]
+    pub fn has_take_choice(&self) -> bool {
+        self.audio_clips.iter().any(|c| c.takes.len() > 1)
+            || self.clips.iter().any(|c| c.takes.len() > 1)
+    }
+
     pub(super) fn max_version_id(&self) -> u64 {
-        self.take_versions
-            .saved
-            .iter()
-            .flat_map(|v| std::iter::once(v.id).chain(v.clips.iter().map(|c| c.id)))
+        let clips = self.take_versions.saved.iter().flat_map(|v| {
+            std::iter::once(v.id)
+                .chain(v.clips.iter().map(|c| c.id))
+                .chain(v.phrases.iter().map(|p| p.id))
+        });
+        clips
+            .chain(self.version_midi().flat_map(Clip::ids))
             .max()
             .unwrap_or(0)
     }

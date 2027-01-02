@@ -469,8 +469,7 @@ pub(super) fn clip_menu(
             action = Some(ClipAction::FlattenTake);
         }
     }
-    if matches!(clip, SelectedClip::Audio(_))
-        && let Some(row) = project.track(track)
+    if let Some(row) = project.track(track)
         && (versions::has_row(row) || !row.take_versions.saved.is_empty())
     {
         ui.menu_button("Take Versions", |ui| {
