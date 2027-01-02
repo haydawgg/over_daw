@@ -959,6 +959,27 @@ impl AudioClip {
         f32::from(self.pitch_semitones) + self.detune_cents * 0.01
     }
 
+    /// How much faster than its nominal position a repitched clip runs through
+    /// its file, so how much further on a cut of it starts. Only for telling
+    /// where such a cut belongs; see [`Self::edit_source_origin`]. A clip that
+    /// follows tempo changes inside it has no single rate, and gives 1.
+    pub(super) fn cut_rate(&self, tempo: &TempoMap) -> f64 {
+        if self.stretch_mode == StretchMode::Repitch
+            && self.warp_markers.is_empty()
+            && !(self.follow_tempo
+                && tempo
+                    .change_ticks_between(self.start_tick, self.end_tick())
+                    .next()
+                    .is_some())
+        {
+            2.0_f64
+                .powf(f64::from(self.total_pitch_semitones()) / 12.0)
+                .clamp(0.125, 8.0)
+        } else {
+            1.0
+        }
+    }
+
     /// Source seconds per timeline second for a cycle scheduled without an offline
     /// render. The renderer and non-destructive editing must use identical limits.
     #[must_use]

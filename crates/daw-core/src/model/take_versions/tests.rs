@@ -920,3 +920,99 @@ fn restoring_comp_keeps_newer_recording_at_its_playing_cursor() {
         );
     }
 }
+
+#[test]
+fn a_repitched_take_comes_back_in_time_and_in_one_piece() {
+    for semitones in [-12, -7, 0, 7, 12] {
+        for from in [0, 2] {
+            let (mut p, t) = session();
+            let set_pitch = |p: &mut Project| {
+                for clip in &mut p.track_mut(t).unwrap().audio_clips {
+                    clip.stretch_mode = StretchMode::Repitch;
+                    clip.pitch_semitones = semitones;
+                }
+            };
+            record(&mut p, t, "copper.wav", from, from + 4);
+            record(&mut p, t, "cedar.wav", from, from + 4);
+            set_pitch(&mut p);
+            let whole = p.save_take_version(t, "Whole").unwrap();
+            let saved = clips(&p, t).to_vec();
+
+            // Choosing the same take again in a bar changes nothing heard.
+            swipe(&mut p, t, 0, from + 1, from + 2);
+            swipe(&mut p, t, 1, from + 1, from + 2);
+            assert_eq!(p.playing_take_version(t), Some((whole, false)));
+
+            // A comp of few or many pieces, and back.
+            swipe(&mut p, t, 0, from, from + 1);
+            let comp = p.save_take_version(t, "Comp").unwrap();
+            switch(&mut p, t, whole);
+            let placed = |p: &Project| {
+                let place = |c: &AudioClip| (c.start_tick, c.length_ticks, c.offset_secs);
+                clips(p, t).iter().map(place).collect::<Vec<_>>()
+            };
+            let original = [(saved[0].start_tick, saved[0].length_ticks, 0.0)];
+            assert_eq!(placed(&p), original, "{semitones} semitones");
+
+            // A newer take, comped against an old one, leaves no extra cut.
+            record(&mut p, t, "glass.wav", from, from + 4);
+            set_pitch(&mut p);
+            swipe(&mut p, t, 0, from + 2, from + 4);
+            switch(&mut p, t, whole);
+            assert_eq!(placed(&p), original, "{semitones} semitones");
+            switch(&mut p, t, comp);
+            assert_eq!(clips(&p, t)[0].start_tick, from * BAR);
+        }
+    }
+}
+
+#[test]
+fn versions_of_stretched_takes_keep_their_place() {
+    for mode in [StretchMode::Repitch, StretchMode::Spectral] {
+        for (semitones, follow, ratio) in [
+            (0, true, 0.8),
+            (-12, true, 1.25),
+            (-12, false, 1.0),
+            (7, true, 1.0),
+        ] {
+            for (tempo_change, moved) in [(false, 0), (true, 0), (false, 3)] {
+                let (mut p, t) = session();
+                if tempo_change {
+                    p.tempo_points.push(TempoPoint {
+                        tick: 2 * BAR,
+                        bpm: 90.0,
+                    });
+                }
+                record(&mut p, t, "copper.wav", 0, 4);
+                record(&mut p, t, "cedar.wav", 0, 4);
+                let length = p.tempo_map().tick_to_seconds(4 * BAR);
+                for clip in &mut p.track_mut(t).unwrap().audio_clips {
+                    clip.stretch_mode = mode;
+                    clip.pitch_semitones = semitones;
+                    clip.follow_tempo = follow;
+                    clip.source_window_secs = Some(length * ratio);
+                }
+                // Where everything is once it was all moved by whole bars.
+                let placed = |p: &Project, by: u64| {
+                    let place = |c: &AudioClip| (c.start_tick + by, c.length_ticks, c.offset_secs);
+                    clips(p, t).iter().map(place).collect::<Vec<_>>()
+                };
+                let whole = p.save_take_version(t, "Whole").unwrap();
+                let whole_places = placed(&p, moved * BAR);
+                swipe(&mut p, t, 0, 1, 2);
+                let comp = p.save_take_version(t, "Comp").unwrap();
+                let comp_places = placed(&p, moved * BAR);
+                for clip in &mut p.track_mut(t).unwrap().audio_clips {
+                    clip.start_tick += moved * BAR;
+                }
+                let case = format!("{mode:?} {semitones} {follow} {tempo_change} {moved}");
+                for _ in 0..2 {
+                    switch(&mut p, t, whole);
+                    assert_eq!(placed(&p, 0), whole_places, "{case}");
+                    switch(&mut p, t, comp);
+                    assert_eq!(placed(&p, 0), comp_places, "{case}");
+                }
+            }
+        }
+    }
+}
