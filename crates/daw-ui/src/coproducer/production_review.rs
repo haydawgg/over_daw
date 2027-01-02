@@ -2,6 +2,13 @@
 //! proposal and comparison paths, including freshness and approval checks.
 use super::*;
 
+/// Whether a failed plug-in is missing from the measured mix.
+fn mix_incomplete(report: &Value) -> bool {
+    report["not_measured"]
+        .as_array()
+        .is_some_and(|gaps| gaps.iter().any(|gap| gap["missing_from_mix"] == true))
+}
+
 /// The answer first: how many things to look at, then what was covered. An
 /// unfinished check never reads as a clean one.
 fn verdict(report: &Value, measured: usize, eligible: u64) -> (String, String) {
@@ -15,8 +22,11 @@ fn verdict(report: &Value, measured: usize, eligible: u64) -> (String, String) {
     let over = report["mix"]["true_peak_dbtp"]
         .as_f64()
         .is_some_and(|db| db > 0.);
+    // Levels that leave out a plug-in say nothing about the real mix.
+    let over = over && !mix_incomplete(report);
     let headline = match (found + u64::from(over), partial) {
         (0, _) if eligible == 0 => "No tracks to compare".to_owned(),
+        (0, true) if measured == 0 => "Nothing could be measured".to_owned(),
         (0, false) => "Nothing stood out".to_owned(),
         (0, true) => "Nothing stood out so far".to_owned(),
         (1, _) => "1 thing to check".to_owned(),
@@ -85,7 +95,9 @@ impl DawApp {
             if pending {
                 ui.ctx()
                     .request_repaint_after(std::time::Duration::from_millis(250));
-                let caption = if all == 0 {
+                let caption = if self.recording.timing_locked() {
+                    "Carries on when you finish recording".into()
+                } else if all == 0 {
                     "Checking the master…".into()
                 } else {
                     format!(
@@ -119,7 +131,12 @@ impl DawApp {
                 .filter(|ids| !ids.is_empty())
                 && state != "stale"
             {
-                ui.collapsing("Still to measure", |ui| {
+                let title = if pending {
+                    "Still to measure"
+                } else {
+                    "Not measured"
+                };
+                ui.collapsing(title, |ui| {
                     for track in ids
                         .iter()
                         .filter_map(Value::as_u64)
@@ -133,6 +150,18 @@ impl DawApp {
                 let (headline, detail) = verdict(&report, count, all);
                 ui.label(theme::heading(headline));
                 ui.label(detail);
+                for gap in report["not_measured"].as_array().into_iter().flatten() {
+                    ui.colored_label(
+                        theme::role::SOLO,
+                        gap["message"].as_str().unwrap_or_default(),
+                    )
+                    .on_hover_text(gap["reason"].as_str().unwrap_or_default());
+                }
+                if mix_incomplete(&report) {
+                    ui.label(
+                        "The mix levels below leave that out, so don't judge loudness by them.",
+                    );
+                }
                 ui.weak("Last rendered snapshot · listen in context before changing a layer.");
                 let review = &report["musical_review"];
                 if let Some(questions) = review["highlights"].as_array().filter(|q| !q.is_empty()) {

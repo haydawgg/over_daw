@@ -40,7 +40,7 @@ use clack_host::events::{
 use clack_host::utils::{BeatTime, SecondsTime};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
@@ -91,6 +91,63 @@ const MAX_CHILD_PARAMS: usize = 1 << 14;
 const MAX_PARAM_LABELS: usize = 1 << 10;
 /// The longest unit template or value text kept, in bytes.
 pub(crate) const MAX_PARAM_TEXT: usize = 64;
+/// Longest an offline block may take, in milliseconds. 0 means no limit.
+static OFFLINE_BLOCK_LIMIT_MS: AtomicU64 = AtomicU64::new(0);
+
+/// Ends a plug-in helper that works on one offline block for longer than
+/// `limit`, for every offline helper this process starts from now on. The
+/// render then fails and names that plug-in, as after a crash. Without a
+/// limit, offline rendering waits for as long as the plug-in takes.
+pub fn limit_offline_blocks(limit: Duration) {
+    let ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+    OFFLINE_BLOCK_LIMIT_MS.store(ms, Ordering::Relaxed);
+}
+
+/// Times each block of an offline helper from another thread: the rendering
+/// thread itself waits on the pipe and could not.
+struct BlockClock {
+    epoch: std::time::Instant,
+    /// Milliseconds since `epoch` when the current block started, plus one.
+    /// 0 between blocks.
+    started: AtomicU64,
+}
+
+impl BlockClock {
+    fn now(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX - 1)
+    }
+
+    /// Kills `child` when one block takes longer than `limit_ms`. The blocked
+    /// read then ends, which marks the plug-in as crashed.
+    fn watch(child: &Arc<Mutex<Option<std::process::Child>>>, limit_ms: u64) -> Option<Arc<Self>> {
+        let clock = Arc::new(Self {
+            epoch: std::time::Instant::now(),
+            started: AtomicU64::new(0),
+        });
+        let (timer, child) = (Arc::downgrade(&clock), Arc::downgrade(child));
+        std::thread::Builder::new()
+            .name("plugin-host-clock".into())
+            .spawn(move || {
+                while let Some(clock) = timer.upgrade() {
+                    let started = clock.started.load(Ordering::Acquire);
+                    if started != 0 && clock.now().saturating_sub(started - 1) > limit_ms {
+                        if let Some(child) = child.upgrade()
+                            && let Ok(mut slot) = child.lock()
+                            && let Some(child) = slot.as_mut()
+                        {
+                            let _ = child.kill();
+                        }
+                        return;
+                    }
+                    drop(clock);
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            })
+            .ok()?;
+        Some(clock)
+    }
+}
+
 /// How long a bundle scan may take before the helper is killed.
 const SCAN_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -849,6 +906,7 @@ impl Drop for IsolatedBackend {
 /// Runs on the host thread; between block request/response pairs it
 /// services queued control requests (state save/load).
 struct PipeHostProcessor<W: Write + Send + 'static, R: Read + Send + 'static> {
+    clock: Option<Arc<BlockClock>>,
     transport: Option<TransportEvent>,
     writer: std::io::BufWriter<W>,
     reader: std::io::BufReader<R>,
@@ -1009,6 +1067,9 @@ impl<W: Write + Send + 'static, R: Read + Send + 'static> HostProcessor
         if self.crashed.load(Ordering::Acquire) {
             return;
         }
+        if let Some(clock) = &self.clock {
+            clock.started.store(clock.now() + 1, Ordering::Release);
+        }
         let frames = input_l.len() as u32;
         let send = (|| -> std::io::Result<()> {
             let tag = if sidechain_l.is_empty() {
@@ -1054,6 +1115,9 @@ impl<W: Write + Send + 'static, R: Read + Send + 'static> HostProcessor
             let latency = read_u32(&mut self.reader)?;
             Ok((out_l, out_r, flag[0], latency))
         })();
+        if let Some(clock) = &self.clock {
+            clock.started.store(0, Ordering::Release);
+        }
         match read_back {
             Ok((child_l, child_r, flags, latency)) => {
                 self.plugin_latency.store(latency, Ordering::Release);
@@ -1395,7 +1459,11 @@ fn spawn_child_from(
     let editor_open = Arc::new(AtomicBool::new(false));
     let plugin_latency = Arc::new(AtomicU32::new(reply.latency));
     let reload = Arc::new(AtomicBool::new(false));
+    let block_limit = OFFLINE_BLOCK_LIMIT_MS.load(Ordering::Relaxed);
     let processor = PipeHostProcessor {
+        clock: (mode == ChildMode::Offline && block_limit > 0)
+            .then(|| BlockClock::watch(&child_slot, block_limit))
+            .flatten(),
         reload: Arc::clone(&reload),
         editor_open: Arc::clone(&editor_open),
         plugin_latency: Arc::clone(&plugin_latency),
@@ -2564,6 +2632,7 @@ mod tests {
         let param_output = Arc::new(AtomicBool::new(false));
         let plugin_latency = Arc::new(AtomicU32::new(7));
         let mut processor = PipeHostProcessor {
+            clock: None,
             reload: Arc::new(AtomicBool::new(false)),
             transport: None,
             writer: std::io::BufWriter::new(req_w),
@@ -2615,6 +2684,7 @@ mod tests {
         let (_control_tx, control_rx) = mpsc::channel();
         let reload = Arc::new(AtomicBool::new(false));
         let mut processor = PipeHostProcessor {
+            clock: None,
             reload: Arc::clone(&reload),
             transport: None,
             writer: std::io::BufWriter::new(req_w),
@@ -2656,6 +2726,7 @@ mod tests {
         let (control_tx, control_rx) = mpsc::channel();
         let editor_open = Arc::new(AtomicBool::new(false));
         let mut processor = PipeHostProcessor {
+            clock: None,
             reload: Arc::new(AtomicBool::new(false)),
             transport: None,
             writer: std::io::BufWriter::new(req_w),

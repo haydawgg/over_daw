@@ -83,6 +83,9 @@ pub(crate) struct CoProducerState {
     checked_media: Option<Arc<audition::media::Media>>,
     highlight: Option<(u64, u64, Vec<u32>, f64)>,
     memory: daw_mcp::tools::SessionMemory,
+    /// Shared with the checks that render other companies' plug-ins, which
+    /// stop while the user records.
+    recording: Arc<std::sync::atomic::AtomicBool>,
     preview: Option<daw_mcp::tools::BatchPreview>,
     server: Option<LiveHttpServer>,
     generation: u64,
@@ -139,6 +142,7 @@ impl CoProducerState {
             propose_only: settings.coproducer_propose_only,
             panel_open: false,
             last_error: None,
+            recording: Arc::default(),
             activity_log: VecDeque::new(),
             audition: None,
             reference: None,
@@ -306,6 +310,10 @@ impl DawApp {
     }
 
     pub(crate) fn poll_coproducer(&mut self, ctx: &egui::Context, ui_time: f64) {
+        self.coproducer.recording.store(
+            self.recording.timing_locked(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         self.poll_coproducer_bounce();
         self.poll_audition();
         if self.coproducer.reference.is_some()
@@ -967,15 +975,34 @@ impl LiveHostBackend for DawAppMcpAdapter<'_> {
 
     fn prepare_preview(&mut self) -> Result<(), String> {
         self.app.coproducer_mutation_guard()?;
-        self.prepare_analysis()
-    }
-    fn prepare_analysis(&mut self) -> Result<(), String> {
         self.app.coproducer_snapshot_guard()?;
         let failures = self.app.snapshot_all_clap_states_into_project();
         if let Some(message) = crate::clap_sync::snapshot_abort_message(&failures) {
             return Err(message);
         }
         Ok(())
+    }
+    fn prepare_analysis(&mut self) -> Result<(), String> {
+        self.app.coproducer_snapshot_guard()?;
+        let mut failures = self.app.snapshot_all_clap_states_into_project();
+        // A plug-in that crashed while the song played can't say how it is
+        // set now. Measure it as reloading it would bring it back, instead of
+        // refusing to measure the other tracks.
+        let gone = self.app.exited_plugins();
+        failures.retain(|failure| !gone.contains(&failure.plugin_id));
+        match failures.first() {
+            Some(failure) => Err(format!(
+                "{} isn't ready to be measured: {}. Try again in a moment.",
+                failure.plugin_id, failure.error
+            )),
+            None => Ok(()),
+        }
+    }
+
+    fn outside_renderer(&self) -> Option<Arc<dyn daw_mcp::analysis::outside::OutsideRenderer>> {
+        Some(Arc::new(crate::plugin_worker::CheckRenderer {
+            recording: Arc::clone(&self.app.coproducer.recording),
+        }))
     }
 
     fn discovered_plugins(&self) -> &[DiscoveredClapPlugin] {
@@ -1996,5 +2023,7 @@ mod automation_tests;
 mod expression_placement_tests;
 #[cfg(test)]
 mod history_rpc_tests;
+#[cfg(test)]
+mod outside_check_tests;
 #[cfg(test)]
 mod recorded_take_tests;

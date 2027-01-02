@@ -252,11 +252,28 @@ Follow coverage, cancel or resume a run, jump to a listening cue and stage a
 cut at an editable depth. Compare at matched loudness before deciding. An
 intentional blend can produce the same measurements as a conflict.
 
-These checks don't work with other companies' plug-ins yet, even bypassed
-ones. Use **Bounce in Place** in a track's right-click menu to turn it into
-audio without its plug-ins, and remove any on a group, a return or the master.
-Undo restores them afterwards. A connected AI app can also use
-`bounce_and_analyze`, which renders those plug-ins on desktop.
+Other companies' plug-ins are measured too. A second copy of each one runs in
+a separate program at low priority, without its window, from the settings the
+song has when the check starts. Playback and your song aren't touched. If you
+start recording, those renders stop and start over when you finish.
+
+- A plug-in that doesn't open, crashes or hangs is left out. The check then
+  says which track it couldn't measure, never calls the song clean, and gives
+  no verdict on loudness, because the levels lack that sound.
+- A track that should sound but renders silent through such a plug-in counts
+  as not measured. Trial versions and missing sound files often do that.
+- A plug-in with a licence for one copy at a time may refuse the second copy.
+  Use **Bounce in Place** in the track's right-click menu to check that track
+  as audio. Undo restores it.
+- Some plug-ins sound a little different on every pass, for example with a
+  free-running LFO. Two checks of the same song can then differ slightly.
+- While an automated plug-in of another company plays, its saved settings
+  move with the automation. A change in its own window then only expires the
+  check if it moves one of its parameters. Run the check again after loading
+  a new sound into it.
+
+Building a new instrument from a track, and comparing with a saved version of
+the song, still need songs without running plug-ins of other companies.
 
 For timing, articulation and interaction between parts, see
 [Audition a groove with an AI client](co-producer-guide.md#audition-a-groove-with-an-ai-client).

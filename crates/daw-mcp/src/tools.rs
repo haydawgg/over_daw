@@ -227,6 +227,11 @@ pub trait LiveHostBackend {
     fn prepare_analysis(&mut self) -> Result<(), String> {
         self.prepare_preview()
     }
+    /// Lets checks measure other companies' plug-ins. Hosts that can't keep
+    /// a failing plug-in away from themselves offer none.
+    fn outside_renderer(&self) -> Option<Arc<dyn crate::analysis::outside::OutsideRenderer>> {
+        None
+    }
     fn discovered_plugins(&self) -> &[DiscoveredClapPlugin];
     /// Whether installed plug-ins have been scanned. Hosts that are handed
     /// their plug-in list up front report `Done`.

@@ -836,6 +836,20 @@ fn vst3_effect_round_trips_audio_parameters_and_state() {
         );
         assert!(!node.processing_failed());
 
+        // A bypass and a stop tell every plug-in to end its notes, this one
+        // without an event input too. It must go on processing.
+        node.set_bypassed(true);
+        render(&mut node, 0.25, blocks);
+        node.set_bypassed(false);
+        node.queue_all_notes_off();
+        let (left, _) = render(&mut node, 0.25, blocks);
+        assert!(!node.processing_failed());
+        assert!(
+            tail(&left).iter().all(|s| (s - 0.125).abs() < 1e-6),
+            "still processing (live={live}): {:?}",
+            tail(&left)[..4].to_vec()
+        );
+
         // The auxiliary input bus is the sidechain: a routed key is added
         // to the output side by side, an unrouted one is silence.
         assert!(loaded.has_sidechain() && node.has_sidechain());
