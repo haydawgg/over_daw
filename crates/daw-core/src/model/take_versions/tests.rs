@@ -769,6 +769,80 @@ fn seeds() -> u64 {
 }
 
 #[test]
+fn a_whole_copy_does_not_draw_a_cut_version_away() {
+    let (mut p, t) = session();
+    for file in ["one.wav", "two.wav"] {
+        record(&mut p, t, file, 0, 8);
+    }
+    swipe(&mut p, t, 0, 1, 2);
+    let a = p.save_take_version(t, "A").unwrap();
+    let sound = heard_through(&p, t);
+    // One take through the whole part, copied to a later chorus.
+    record(&mut p, t, "four.wav", 0, 8);
+    let whole = clips(&p, t)[0].id;
+    for bar in [16, 24] {
+        p.place_timeline_clip(
+            t,
+            TimelineClip::Audio(whole),
+            t,
+            bar * BAR,
+            ClipPlacement::Copy,
+        )
+        .unwrap();
+    }
+    switch(&mut p, t, a);
+    for (n, (now, then)) in heard_through(&p, t).iter().zip(&sound).enumerate() {
+        if n < 8 * 16 {
+            assert_eq!(now, then, "at 1/16 {n}");
+        }
+    }
+    assert_eq!(heard_at(&p, t, 17 * BAR)[0].0, "four.wav");
+}
+
+#[test]
+fn a_copy_does_not_draw_a_shortened_part_away() {
+    let (mut p, t) = session();
+    for file in ["one.wav", "two.wav"] {
+        record(&mut p, t, file, 0, 8);
+    }
+    let first = clips(&p, t)[0].id;
+    let a = p.save_take_version(t, "A").unwrap();
+    let sound = heard_through(&p, t);
+    p.place_timeline_clip(
+        t,
+        TimelineClip::Audio(first),
+        t,
+        16 * BAR,
+        ClipPlacement::Copy,
+    )
+    .unwrap();
+    assert!(p.trim_audio_clip_start(t, first, BAR).is_some());
+    switch(&mut p, t, a);
+    assert_eq!(heard_through(&p, t)[..8 * 16], sound[..8 * 16]);
+}
+
+#[test]
+fn a_copy_right_after_the_part_goes_on_playing() {
+    let (mut p, t) = session();
+    record(&mut p, t, "one.wav", 0, 4);
+    record(&mut p, t, "two.wav", 0, 4);
+    let a = p.save_take_version(t, "A").unwrap();
+    record(&mut p, t, "three.wav", 0, 4);
+    let last = clips(&p, t)[0].id;
+    p.place_timeline_clip(
+        t,
+        TimelineClip::Audio(last),
+        t,
+        4 * BAR,
+        ClipPlacement::Copy,
+    )
+    .unwrap();
+    switch(&mut p, t, a);
+    assert_eq!(heard_at(&p, t, BAR)[0].0, "two.wav");
+    assert_eq!(heard_at(&p, t, 5 * BAR)[0].0, "three.wav");
+}
+
+#[test]
 fn a_later_copy_of_a_short_take_keeps_its_own_choice() {
     for len in [BEAT as u64 / 4, BEAT as u64, BAR] {
         let (mut p, t) = session();

@@ -356,23 +356,28 @@ impl Project {
 
     /// Links the clips of a duplicated track with each other as their
     /// originals are, but not with the originals: the new track is usually
-    /// there to be played differently.
-    pub(super) fn mirror_phrase_links(&mut self, copies: &[(u64, u64)]) {
+    /// there to be played differently. Returns the new link for each old one.
+    pub(super) fn mirror_phrase_links(&mut self, copies: &[(u64, u64)]) -> HashMap<u64, u64> {
         if self.phrase_links.is_empty() {
-            return;
+            return HashMap::new();
         }
         let copies: HashMap<u64, u64> = copies.iter().copied().collect();
-        let sets: Vec<Vec<u64>> = self
+        let sets: Vec<(u64, Vec<u64>)> = self
             .phrase_links
             .iter()
-            .map(|l| l.clips.iter().filter_map(|c| copies.get(c)).copied())
-            .map(Iterator::collect)
-            .filter(|set: &Vec<u64>| set.len() > 1)
+            .map(|l| {
+                let clips = l.clips.iter().filter_map(|c| copies.get(c)).copied();
+                (l.id, clips.collect())
+            })
+            .filter(|(_, set): &(u64, Vec<u64>)| set.len() > 1)
             .collect();
-        for clips in sets {
+        let mut links = HashMap::new();
+        for (old, clips) in sets {
             let id = self.new_phrase_id();
+            links.insert(old, id);
             self.phrase_links.push(PhraseLink { id, clips });
         }
+        links
     }
 
     /// After an edit from `before`, carries a change to one copy of a phrase
@@ -545,7 +550,12 @@ impl Project {
     /// Gives the clip at `place` the phrase of `source`, which was `previous`
     /// before the edit. Events that already existed keep the IDs they have in
     /// this copy. Returns `false` if the phrase grew and the copy could not.
-    fn take_over_phrase(&mut self, place: (usize, usize), source: &Clip, previous: &Clip) -> bool {
+    pub(super) fn take_over_phrase(
+        &mut self,
+        place: (usize, usize),
+        source: &Clip,
+        previous: &Clip,
+    ) -> bool {
         let target = self.clip_at(place);
         let known: HashMap<u64, u64> = previous.phrase_ids().zip(target.phrase_ids()).collect();
         let mut next_id = self.next_id.max(1);
@@ -601,6 +611,10 @@ impl Project {
         clip.trim_chase_ids = phrase.trim_chase_ids;
         clip.trimmed_takes = phrase.trimmed_takes;
         clip.control_events = phrase.control_events;
+        // A clip without takes keeps saying where it comes from itself.
+        if !(clip.takes.is_empty() && phrase.takes.is_empty()) {
+            clip.sources = phrase.sources;
+        }
         clip.takes = phrase.takes;
         clip.active_take = phrase.active_take;
         clip.loop_length_ticks = window.cycle;

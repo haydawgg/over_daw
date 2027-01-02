@@ -555,6 +555,14 @@ impl DawApp {
             .is_some_and(|lock| lock.punch_region.punch_in)
     }
 
+    /// Puts a new MIDI take in the place of what it was recorded over, and
+    /// says what became of that.
+    fn replace_under(project: &mut Project, track: u64, clip: u64, span: (u64, u64)) -> String {
+        let versions = super::takes::version_count(project, track);
+        let replaced = project.replace_midi_under(track, clip, span);
+        super::takes::replaced_text(replaced) + &super::takes::kept_text(project, track, versions)
+    }
+
     /// Puts one track's MIDI take into `project`. Each clip it became is
     /// returned as `(track, clip, message)`, or why there was no room for it.
     /// Empty when nothing was played.
@@ -745,7 +753,7 @@ impl DawApp {
                 String::new()
             } else {
                 let span = (region.start_tick, region.end_tick);
-                super::takes::replaced_text(project.replace_midi_under(track_id, clip_id, span))
+                Self::replace_under(project, track_id, clip_id, span)
             };
             let message = format!(
                 "Recorded {}{replaced}",
@@ -793,7 +801,37 @@ impl DawApp {
                             .iter()
                             .any(|p| p.tick >= clip.length_ticks))
             };
+            // A part built from several takes is several clips. Each gets what
+            // was played over it.
+            let in_song = |tick: u64| clip_start.saturating_add(tick);
+            let song_notes: Vec<MidiNote> = notes
+                .iter()
+                .map(|n| MidiNote {
+                    start_tick: in_song(n.start_tick),
+                    ..*n
+                })
+                .collect();
+            let song_points: Vec<MidiControlPoint> = control_events
+                .iter()
+                .map(|p| MidiControlPoint {
+                    tick: in_song(p.tick),
+                    ..*p
+                })
+                .collect();
+            let window = (start_tick, take_end);
+            let comp = project.overdub_midi_comp(track_id, window, &song_notes, &song_points);
+            if let OverdubbedComp::Into(clip) = comp {
+                let message = format!(
+                    "Overdubbed {} into the takes you chose",
+                    crate::theme::counted(note_count, "MIDI note")
+                );
+                return vec![Ok((track_id, clip, message))];
+            }
             let existing = project.track(track_id).and_then(|track| {
+                if comp == OverdubbedComp::Outside {
+                    // Growing one clip of the comp would cover the next.
+                    return None;
+                }
                 track
                     .clips
                     .iter()
@@ -896,7 +934,7 @@ impl DawApp {
                     start_tick,
                     start_tick.saturating_add(rel_end.max(captured_end)),
                 );
-                super::takes::replaced_text(project.replace_midi_under(track_id, clip_id, span))
+                Self::replace_under(project, track_id, clip_id, span)
             };
             let message = format!(
                 "Recorded {}{replaced}",

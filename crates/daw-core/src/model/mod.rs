@@ -42,7 +42,7 @@ mod split;
 pub use song_lab::*;
 pub use split::RangePiece;
 mod take_stack;
-pub use take_stack::ReplacedClips;
+pub use take_stack::{OverdubbedComp, ReplacedClips};
 mod take_versions;
 pub use take_versions::*;
 mod time_edit;
@@ -560,6 +560,7 @@ impl Project {
             loop_length_ticks: None,
             takes: Vec::new(),
             active_take: 0,
+            sources: Vec::new(),
             muted: false,
             color: None,
         };

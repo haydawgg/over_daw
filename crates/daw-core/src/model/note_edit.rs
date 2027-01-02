@@ -931,6 +931,7 @@ impl Project {
         joined.trimmed_control_events.clear();
         joined.trim_chase_ids.clear();
         joined.trimmed_takes.clear();
+        joined.sources.clear();
         joined.offset_ticks = 0;
         // A joined clip is no longer the earliest clip's loop: keeping its
         // cycle would silently drop every note past the old cycle length.
@@ -1111,6 +1112,7 @@ impl Project {
         clip.trimmed_control_events.clear();
         clip.trim_chase_ids.clear();
         clip.trimmed_takes.clear();
+        clip.sources.clear();
         clip.control_events.clear();
         // Takes hold full-pattern snapshots; leaving them would resurrect
         // every note on the next sanitize/take switch.

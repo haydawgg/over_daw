@@ -123,6 +123,22 @@ impl TimelineView {
                 *selected_clip = Some(pill_clip);
                 self.selection = vec![(pill_track, pill_clip)];
                 self.take_menu = Some((pill_track, pill_clip));
+            } else if lane_resp.clicked()
+                && let Some(pos) = lane_resp.interact_pointer_pos()
+                && let Some(&(pill_track, pill_clip, _)) = self
+                    .take_pill_rects
+                    .iter()
+                    .find(|(_, _, rect)| rect.contains(pos))
+            {
+                *editor_focus = EditorFocus::Timeline;
+                ui.ctx().memory_mut(|m| m.stop_text_input());
+                *selected_track_id = Some(pill_track);
+                *selected_clip = Some(pill_clip);
+                self.selection = vec![(pill_track, pill_clip)];
+                // The second click of a double-click would close them again.
+                if !lane_resp.double_clicked() {
+                    self.toggle_take_lanes(pill_track);
+                }
             } else if self.edit_mode == EditMode::Range
                 && lane_resp.drag_started()
                 && let Some(pos) = ui
@@ -157,13 +173,9 @@ impl TimelineView {
                     *selected_track_id = Some(pill_track);
                     *selected_clip = Some(pill_clip);
                     self.selection = vec![(pill_track, pill_clip)];
-                    // Left-click toggles vertical take lanes;
-                    // right-click opens the quick switcher.
-                    if self.expanded_takes.contains(&pill_track) {
-                        self.expanded_takes.remove(&pill_track);
-                    } else {
-                        self.expanded_takes.insert(pill_track);
-                    }
+                    // A click with a shaky hand. Right-click opens the quick
+                    // switcher.
+                    self.toggle_take_lanes(pill_track);
                 } else if let Some((clip_id, fade_out)) =
                     fade_handle_hit(&project.tracks[track_idx], lane_rect, px_per_tick, pos)
                 {

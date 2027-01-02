@@ -300,7 +300,12 @@ impl Project {
         copy.name = self.unique_track_name(&format!("{} copy", copy.name));
         copy.armed = false;
         let mut clip_copies = Vec::with_capacity(copy.clips.len());
+        let has_versions = !copy.take_versions.saved.is_empty();
         for clip in &mut copy.clips {
+            if has_versions && clip.takes.is_empty() {
+                // Its versions know it by the ID it has now.
+                clip.sources = vec![clip.source(0)];
+            }
             let original = std::mem::replace(&mut clip.id, self.allocate_id());
             clip_copies.push((original, clip.id));
             clip.reassign_note_ids(|| self.allocate_id());
@@ -314,9 +319,24 @@ impl Project {
         for clip in copy.version_clips_mut() {
             clip.id = *new_ids.entry(clip.id).or_insert_with(|| self.allocate_id());
         }
+        new_ids.extend(clip_copies.iter().copied());
+        // The links of the copy are its own, like its clips.
+        let mut links = self.mirror_phrase_links(&clip_copies);
+        if has_versions {
+            for version in &mut copy.take_versions.saved {
+                for clip in &mut version.midi {
+                    clip.id = *new_ids.entry(clip.id).or_insert_with(|| self.allocate_id());
+                }
+                for link in &mut version.phrases {
+                    link.id = *links.entry(link.id).or_insert_with(|| self.allocate_id());
+                    for clip in &mut link.clips {
+                        *clip = *new_ids.entry(*clip).or_insert_with(|| self.allocate_id());
+                    }
+                }
+            }
+        }
         let id = copy.id;
         self.tracks.insert(pos + 1, copy.into());
-        self.mirror_phrase_links(&clip_copies);
         Some(id)
     }
 

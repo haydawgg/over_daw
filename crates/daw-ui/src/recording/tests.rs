@@ -1428,6 +1428,27 @@ pub(crate) fn midi_recording_session(track_id: u64) -> RecordSession {
     }
 }
 
+/// Records `notes` from song tick `start` to `end` on `track`, as pressing
+/// Record, playing and pressing Stop does.
+pub(crate) fn record_midi_take(
+    app: &mut DawApp,
+    track: u64,
+    (start, end): (u64, u64),
+    notes: Vec<MidiNote>,
+) {
+    let mut session = midi_recording_session(track);
+    session.midi[0].notes = notes;
+    if let RecordPhase::Recording { start_tick, .. } = &mut session.phase {
+        *start_tick = start;
+    }
+    app.recording.session = Some(session);
+    // The clock runs on, so stop shortly before the end. Bars fill up.
+    set_midi_clock(app, end - u64::from(daw_core::PPQ) / 2);
+    app.latest_telemetry.as_mut().unwrap().published_at_ns = monotonic_ns();
+    app.finish_recording(2.0, true);
+    app.latest_telemetry = None;
+}
+
 fn midi_test_app() -> (DawApp, u64) {
     let mut app = DawApp::new();
     app.project.transport.bpm = 120.0;

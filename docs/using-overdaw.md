@@ -170,7 +170,8 @@ or slow 6/8 can fool it, so listen before you set the tempo.
   setup, or turn off **Track → Arm Follows Selection**.
 - Recording over a clip replaces it for that stretch. A clip with the same
   start becomes an earlier take you can switch back to, and so do the takes of a
-  vocal built from several; anything else covered is cut or muted, not deleted. MIDI **Overdub** still merges instead.
+  vocal or keyboard part built from several; anything else covered is cut or muted, not
+  deleted. MIDI **Overdub** merges instead: what you play goes into the takes you hear.
 - With an audio track selected and no clip, the editor shows the take while you
   record: its time, input level, loudest point and waveform.
 - Select an audio clip to edit it. Drag the flags at the ends of the waveform for
@@ -190,9 +191,10 @@ or slow 6/8 can fool it, so listen before you set the tempo.
 
 On a Mac, use **⌘** for Ctrl and **⌥** for Alt.
 
-## Versions of a vocal
+## Versions of a part
 
-Sing a few takes over the same bars, then click the **Take** label on the clip to
+This works for anything you record, from a microphone or from a MIDI keyboard.
+Sing or play a few takes over the same bars, then click the **Take** label on the clip to
 open its lanes. Drag across a lane to use that take there, or click it to use it
 for the whole clip.
 
@@ -203,21 +205,30 @@ for the whole clip.
   **Save to A** keeps the change, and clicking the button drops it.
 - Right-click a version to rename or delete it. The takes stay either way. The
   same choices are in the tag's menu and under **Take Versions** in the clip menu.
-- A version remembers every audio clip on its track: which take plays where, with
-  its cuts, fades, gain, stretch and mutes. It doesn't cover MIDI, effects, the
-  fader or automation.
+- A version remembers the clips on its track: which take plays where, with its cuts
+  and mutes, and for audio its fades, gain and stretch too. It doesn't cover effects,
+  the fader, automation or step patterns.
 - A take you record later shows up in the lanes of older versions as well. If it
   sits where an older version has no room for it, it is muted, not removed.
-- Record over a vocal built from several takes before saving it, and it is kept
+- Record over a part built from several takes before saving it, and it is kept
   for you as **Before take 4**.
-- Move or copy whole bars and the versions go along. Tracks in one **Edit Group**
-  save and switch together.
+- Move or copy whole bars and the versions go along. Audio tracks in one **Edit
+  Group** save and switch together.
 - If a recording is missing, nothing switches, and the message names the bars
   and the file.
 
-MIDI takes have lanes to pick from, but no versions yet. A song with versions opens
-in OverDAW 1.3 and 1.4 with all its clips and takes; saving it there drops the
-saved versions.
+With a MIDI keyboard there is a little more to know:
+
+- If you overdub or edit notes after saving, those notes are in no version yet. Switching
+  keeps them for you as **A edited**, so nothing you played is lost. With 32 versions
+  already there is no room for that, and the switch says so instead.
+- A MIDI clip with only one take has nothing to choose between. Switching leaves its
+  notes as you last edited them.
+- Switching changes linked copies of the part as well, on any track, like every other
+  edit to a linked clip. To keep a copy as it is, choose **Make Independent** first.
+
+A song with versions opens in OverDAW 1.3 and 1.4 with all its clips and takes; saving
+it there drops the saved versions.
 
 ## Choosing a color theme
 

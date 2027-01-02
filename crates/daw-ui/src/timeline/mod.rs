@@ -199,7 +199,7 @@ pub struct TimelineView {
     marquee_base: Vec<ClipRef>,
     /// Take-pill rects from the previous frame (click targets), and the
     /// rects being collected for the next frame while painting.
-    take_pill_rects: Vec<(u64, SelectedClip, egui::Rect)>,
+    pub(crate) take_pill_rects: Vec<(u64, SelectedClip, egui::Rect)>,
     take_pill_rects_next: Vec<(u64, SelectedClip, egui::Rect)>,
     /// Open take-switcher menu for this clip, if any.
     take_menu: Option<(u64, SelectedClip)>,
@@ -534,6 +534,13 @@ impl TimelineView {
         self.fit_row_height = ((room - fixed) / rows.max(1) as f32)
             .floor()
             .clamp(MIN_FIT_ROW_HEIGHT, TRACK_ROW_HEIGHT);
+    }
+
+    /// Opens or closes the take lanes of `track`.
+    fn toggle_take_lanes(&mut self, track: u64) {
+        if !self.expanded_takes.remove(&track) {
+            self.expanded_takes.insert(track);
+        }
     }
 
     /// Height of `track`'s take lanes and versions row while they are open.

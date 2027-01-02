@@ -7,8 +7,8 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use daw_core::{
-    Command, LiveMidiEvent, MidiControlKind, MidiControlPoint, MidiNote, MidiTake, Project,
-    TaggedMidiEvent, TelemetrySnapshot, TempoMap, monotonic_ns,
+    Command, LiveMidiEvent, MidiControlKind, MidiControlPoint, MidiNote, MidiTake, OverdubbedComp,
+    Project, TaggedMidiEvent, TelemetrySnapshot, TempoMap, monotonic_ns,
 };
 use daw_engine::clap_host::ClapTrackCommand;
 use eframe::egui;

@@ -442,8 +442,15 @@ fn describe_take_versions(b: &Track, a: &Track) -> Option<&'static str> {
     if old == new {
         return None;
     }
-    let same_clips = b.audio_clips == a.audio_clips;
+    let same_clips = b.audio_clips == a.audio_clips && b.clips == a.clips;
     match new.saved.len().cmp(&old.saved.len()) {
+        // What played before was kept as a version of its own.
+        std::cmp::Ordering::Greater
+            if new.playing != old.playing
+                && new.playing.is_some_and(|id| old.get(id).is_some()) =>
+        {
+            return Some("Switch Version");
+        }
         std::cmp::Ordering::Greater => return same_clips.then_some("Save Version"),
         std::cmp::Ordering::Less => return same_clips.then_some("Delete Version"),
         std::cmp::Ordering::Equal => {}
@@ -458,7 +465,7 @@ fn describe_take_versions(b: &Track, a: &Track) -> Option<&'static str> {
         .saved
         .iter()
         .zip(&new.saved)
-        .all(|(x, y)| x.id == y.id && x.clips == y.clips);
+        .all(|(x, y)| x.id == y.id && x.clips == y.clips && x.midi == y.midi);
     Some(if renamed {
         "Rename Version"
     } else {

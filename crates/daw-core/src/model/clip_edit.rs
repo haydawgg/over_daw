@@ -180,6 +180,7 @@ impl Project {
             loop_length_ticks: None,
             takes: Vec::new(),
             active_take: 0,
+            sources: Vec::new(),
             muted: false,
             color: None,
         });

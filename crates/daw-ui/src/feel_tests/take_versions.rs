@@ -1,7 +1,8 @@
 //! A vocal session in the real window: record takes, swipe the best parts,
 //! save them as version A, record again, save B and go back.
 use super::*;
-use daw_core::PPQ;
+use crate::recording::tests::record_midi_take;
+use daw_core::{MidiNote, PPQ};
 use std::path::PathBuf;
 
 const BEAT: u64 = PPQ as u64;
@@ -61,6 +62,36 @@ impl Session {
         assert!(landed.is_ok());
         app.commit_frame_edits(false, true);
         self.step();
+    }
+
+    /// Plays `pitch` on every beat of `bars` bars from `bar`.
+    fn play(&mut self, bar: u64, bars: u64, pitch: u8) {
+        let notes = (0..bars * 4)
+            .map(|beat| MidiNote {
+                id: 0,
+                pitch,
+                velocity: 100,
+                start_tick: beat * BEAT,
+                duration_ticks: BEAT / 2,
+                channel: None,
+            })
+            .collect();
+        let span = (bar * BAR, (bar + bars) * BAR);
+        let app = &mut self.w.app;
+        app.edits.begin_frame(Some(app.project.clone()));
+        record_midi_take(app, self.track, span, notes);
+        app.commit_frame_edits(false, true);
+        self.step();
+    }
+
+    /// The pitch on every beat of the song, from the compiled sequence.
+    fn pitches(&self) -> Vec<(u64, u8)> {
+        let song = self.w.app.project.compile_sequence();
+        song.events
+            .iter()
+            .filter(|e| e.kind == daw_core::NoteEventKind::NoteOn)
+            .map(|e| (e.tick / BEAT, e.pitch))
+            .collect()
     }
 
     /// Drags across the lane of `take` (counted from 1) over whole beats.
@@ -443,4 +474,212 @@ fn recording_over_an_unsaved_comp_keeps_it_as_a_version() {
     s.step();
     assert!(s.exported().0 == comp);
     assert!(!s.shows("Version Before take 3"));
+}
+
+/// A keyboard part: three takes of four bars, the best bars of each, and A.
+fn keyboard_part() -> Session {
+    let mut s = session(1440., 900.);
+    s.w.app.recording.midi_overdub = false;
+    for pitch in [60, 64, 67] {
+        s.play(0, 4, pitch);
+    }
+    let clips = &s.w.app.project.tracks[0].clips;
+    assert_eq!((clips.len(), clips[0].takes.len()), (1, 3));
+    s.swipe(1, 4..8);
+    s.swipe(2, 12..16);
+    assert!(s.shows("Not saved"));
+    s.click("Save as version A");
+    assert!(s.shows("Playing A"), "{:?}", s.message());
+    s
+}
+
+fn bars(pitches: [u8; 4]) -> Vec<(u64, u8)> {
+    (0..16).map(|n| (n, pitches[n as usize / 4])).collect()
+}
+
+#[test]
+fn a_keyboard_part_has_versions_like_a_vocal() {
+    let mut s = keyboard_part();
+    assert_eq!(s.pitches(), bars([67, 60, 67, 64]));
+    let (a_file, a_levels) = s.exported();
+    assert!(a_levels.iter().all(|level| *level > 0.01), "{a_levels:?}");
+
+    s.play(0, 4, 71);
+    assert!(s.shows("Playing A, edited"));
+    assert!(s.shows("Take 4"), "in a lane under the other three");
+    assert!(
+        s.message()
+            .contains("3 previous takes are in the clip's take menu"),
+        "{}",
+        s.message()
+    );
+    s.swipe(3, 0..8);
+    s.click("Save as version B");
+    assert_eq!(s.pitches(), bars([67, 67, 71, 71]));
+    let b_file = s.exported().0;
+    assert!(a_file != b_file);
+
+    s.click("Version A");
+    assert!(s.shows("Playing A"), "{:?}", s.message());
+    assert_eq!(s.pitches(), bars([67, 60, 67, 64]));
+    assert!(s.exported().0 == a_file, "A sounds as it was saved");
+    assert!(s.shows("Take 4"), "take 4 is still there to choose");
+    s.w.app.perform_undo(0.);
+    s.step();
+    assert!(s.shows("Playing B"));
+    assert!(s.exported().0 == b_file);
+    s.w.app.perform_redo(0.);
+    s.step();
+    assert!(s.shows("Playing A"));
+
+    let path = s.w.app.doc.path.clone().unwrap();
+    s.w.app.project.save_to_file(&path).unwrap();
+    s.w.app.project = daw_core::Project::load_from_file(&path).unwrap();
+    s.step();
+    assert!(s.shows("Playing A"));
+    s.click("Version B");
+    assert_eq!(s.pitches(), bars([67, 67, 71, 71]));
+    assert!(s.exported().0 == b_file);
+}
+
+#[test]
+fn a_click_on_the_take_label_opens_and_closes_the_lanes() {
+    for audio in [true, false] {
+        let mut s = session(1440., 900.);
+        s.w.app.recording.midi_overdub = false;
+        s.w.app.timeline.expanded_takes.clear();
+        for take in 0..2 {
+            if audio {
+                s.record(0, 4, 0.2 + 0.2 * take as f32);
+            } else {
+                s.play(0, 4, 60 + take);
+            }
+        }
+        for open in [true, false, true] {
+            let label = s.w.app.timeline.take_pill_rects[0].2;
+            s.w.click_at(label.center());
+            s.step();
+            assert_eq!(s.shows("Save as version A"), open, "audio: {audio}");
+            // Two separate clicks, not a double-click.
+            for _ in 0..40 {
+                s.step();
+            }
+        }
+    }
+}
+
+#[test]
+fn recording_over_a_keyboard_comp_keeps_it_as_a_version() {
+    let mut s = keyboard_part();
+    let comp = s.pitches();
+    s.click("Version A");
+    s.w.app
+        .project
+        .delete_take_version(s.track, s.w.app.project.tracks[0].take_versions.saved[0].id);
+    s.step();
+    s.play(0, 4, 71);
+    let message = s.message();
+    assert!(
+        message.contains("what you had is kept as version “Before take 4”"),
+        "{message}"
+    );
+    assert_eq!(s.pitches(), bars([71; 4]));
+    s.click("Version Before take 4");
+    assert_eq!(s.pitches(), comp);
+}
+
+#[test]
+fn an_overdub_goes_into_the_chosen_takes_and_is_never_lost() {
+    let mut s = keyboard_part();
+    let a = s.pitches();
+    s.w.app.recording.midi_overdub = true;
+    s.play(0, 3, 40);
+    assert_eq!(
+        s.w.app.project.tracks[0].clips.len(),
+        4,
+        "no clip on top of another"
+    );
+    assert!(s.message().contains("Overdubbed 12"), "{}", s.message());
+    let overdubbed = s.pitches();
+    assert_eq!(overdubbed.len(), 28);
+    assert!(s.shows("Playing A, edited"));
+
+    s.click("Version A");
+    assert_eq!(s.pitches(), a);
+    let message = s.message();
+    assert!(
+        message.contains("What you had is kept as version “A edited”"),
+        "{message}"
+    );
+    s.click("Version A edited");
+    assert_eq!(s.pitches(), overdubbed);
+    // The switch and the version it made are one undo step.
+    s.w.app.perform_undo(0.);
+    s.w.app.perform_undo(0.);
+    s.step();
+    assert!(!s.shows("Version A edited"));
+    assert_eq!(s.pitches(), overdubbed);
+}
+
+#[test]
+fn the_keyboard_part_that_plays_is_the_version_on_screen() {
+    let mut s = session(1440., 900.);
+    s.w.app.recording.midi_overdub = false;
+    // Take 1 rests in the second bar, take 2 in the first.
+    s.play(0, 2, 60);
+    let clip = s.w.app.project.tracks[0].clips[0].id;
+    let clip = s.w.app.project.clip_mut(s.track, clip).unwrap();
+    clip.notes.retain(|n| n.start_tick < BAR);
+    s.play(0, 2, 72);
+    let clip = s.w.app.project.tracks[0].clips[0].id;
+    let clip = s.w.app.project.clip_mut(s.track, clip).unwrap();
+    clip.notes.retain(|n| n.start_tick >= BAR);
+    s.w.app.project.normalize_derived_state();
+    s.step();
+    s.click("Save as version A");
+    s.swipe(1, 0..8);
+    s.click("Save as version B");
+    let mut engine = crate::edit::tests::attach_engine(&mut s.w.app);
+    s.step();
+    s.click("Version A");
+    engine.render_interleaved_f32(&mut [0.; 512], 2);
+    s.step();
+    s.w.app.toggle_play_or_finish_recording(0.);
+    let mut played = Vec::new();
+    let mut block = [0.; 512];
+    while played.len() < 4 * 48_000 {
+        engine.render_interleaved_f32(&mut block, 2);
+        played.extend(block.iter().step_by(2));
+    }
+    let loud = |samples: &[f32]| samples.iter().fold(0_f32, |a, b| a.max(b.abs())) > 0.01;
+    // Left alone for a beat, so that what was still ringing is gone.
+    assert!(!loud(&played[..95_000]), "take 2 rests here");
+    assert!(loud(&played[96_000..]));
+}
+
+#[test]
+fn a_keyboard_clip_has_take_versions_in_its_menu() {
+    let mut s = keyboard_part();
+    let lanes = &s.w.app.timeline.last_lane_rects;
+    let lane = lanes.iter().find(|l| l.0 == s.track).unwrap().1;
+    let pos = lane.left_center() + egui::vec2(50., 0.);
+    for pressed in [true, false] {
+        s.w.step(vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Secondary,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ]);
+    }
+    s.step();
+    assert!(
+        s.w.nodes
+            .iter()
+            .any(|(text, _, _)| text.starts_with("Take Versions")),
+        "{:?}",
+        s.w.nodes.iter().map(|n| &n.0).collect::<Vec<_>>()
+    );
 }
