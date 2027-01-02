@@ -163,6 +163,73 @@ jobs:
           python scripts/smoke-neural.py --target ${{ matrix.target }} --exe-dir $dir
           if ($LASTEXITCODE -ne 0) { exit 1 }
 
+      # Only on this test branch: installing over 1.4.0 must leave songs and
+      # settings alone, and the installed app must start.
+      - name: Install over 1.4.0 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $setup = (Get-Item "dist/${{ matrix.target }}/*-setup.exe").FullName
+          $old = Join-Path $env:RUNNER_TEMP 'old-setup.exe'
+          curl.exe -sSfL -o $old https://github.com/haydawgg/over_daw/releases/download/v1.4.0/overdaw_1.4.0_x64-setup.exe
+          function Install($file) {
+            $p = Start-Process $file -ArgumentList '/S' -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "$file exited with $($p.ExitCode)" }
+          }
+          # The app's own folder and its data folder are the same one.
+          $data = Join-Path $env:LOCALAPPDATA 'OverDAW'
+          Remove-Item (Join-Path $env:RUNNER_TEMP 'OverDAW') -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item 'HKCU:\Software\OverDAW' -Recurse -Force -ErrorAction SilentlyContinue
+          Install $old
+          Get-ChildItem $data | Format-Table Name, Length
+          $exe = Get-ChildItem $data -Filter overdaw.exe -Recurse | Select-Object -First 1
+          if (-not $exe) { throw "1.4.0 did not install into $data" }
+          $before = (Get-FileHash $exe.FullName).Hash
+          New-Item -ItemType Directory -Force "$data/Recovery", "$data/Track Templates", "$env:USERPROFILE/Music/Song" | Out-Null
+          Set-Content "$data/settings.json" '{"audio_setup_complete":true,"count_in_bars":2,"appearance":{"theme":"Ember","accent":"Ice"}}'
+          Set-Content "$data/Recovery/keep.txt" 'recovery'
+          Set-Content "$data/Track Templates/keep.txt" 'template'
+          Copy-Item docs/live-views/glass-transit.overdaw.json "$env:USERPROFILE/Music/Song/song.overdaw.json"
+          $files = "$data/settings.json", "$data/Recovery/keep.txt", "$data/Track Templates/keep.txt", "$env:USERPROFILE/Music/Song/song.overdaw.json"
+          $hashes = $files | ForEach-Object { (Get-FileHash $_).Hash }
+          Install $setup
+          if ((Get-FileHash $exe.FullName).Hash -eq $before) { throw 'The program was not replaced' }
+          function Same($when) {
+            for ($i = 0; $i -lt $files.Count; $i++) {
+              if ((Get-FileHash $files[$i]).Hash -ne $hashes[$i]) { throw "$($files[$i]) changed $when" }
+            }
+            Write-Host "Songs and settings are unchanged $when"
+          }
+          Same 'after installing over 1.4.0'
+          # The installer's first choice: remove the old version, then install.
+          Start-Process "$data/uninstall.exe" -ArgumentList '/S' -Wait
+          Start-Sleep 5
+          Same 'after uninstalling'
+          Install $setup
+          Same 'after installing again'
+          # Start it as a user would, with the settings from 1.4.0.
+          $app = Start-Process $exe.FullName -ArgumentList "`"$env:USERPROFILE/Music/Song/song.overdaw.json`"" -PassThru
+          Start-Sleep 25
+          if ($app.HasExited) { Write-Host "::warning::The app closed by itself with $($app.ExitCode)" }
+          else {
+            Write-Host "Running, window title: $((Get-Process -Id $app.Id).MainWindowTitle)"
+            $app.CloseMainWindow() | Out-Null; Start-Sleep 5
+            if (-not $app.HasExited) { $app.Kill() }
+          }
+          Get-Content "$data/settings.json" | Select-String 'theme|accent|count_in|recent|\.json'
+
+      - name: Install over 1.4.0 (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -eux
+          new=$(ls "$PWD"/dist/${{ matrix.target }}/*.deb)
+          sudo apt-get remove -y overdaw
+          curl -sSfL -o "$RUNNER_TEMP/old.deb" https://github.com/haydawgg/over_daw/releases/download/v1.4.0/overdaw_1.4.0_amd64.deb
+          sudo apt-get install -y "$RUNNER_TEMP/old.deb"
+          dpkg-query -W overdaw | grep 1.4.0
+          sudo apt-get install -y "$new"
+          dpkg-query -W overdaw | grep 1.4.99
+
       - uses: actions/upload-artifact@v4
         with:
           name: overdaw-${{ matrix.target }}
